@@ -32,7 +32,7 @@ impl MyNoteApp {
         let bounds = window.viewport_size();
         let (menu_w, menu_h) = match &menu.kind {
             ContextMenuKind::Note { .. } if self.is_trash_view() => (px(176.), px(90.)),
-            ContextMenuKind::Note { .. } => (px(220.), px(360.)),
+            ContextMenuKind::Note { .. } => (px(220.), px(430.)),
             ContextMenuKind::Folder { .. } => (px(188.), px(210.)),
             ContextMenuKind::FolderSection => (px(164.), px(56.)),
             ContextMenuKind::Tag { .. } => (px(168.), px(136.)),
@@ -349,7 +349,11 @@ impl MyNoteApp {
                                     .xsmall()
                                     .text_color(t::fg3()),
                             )
-                            .child("在资源管理器中显示")
+                            .child(if cfg!(target_os = "macos") {
+                                "在访达中显示"
+                            } else {
+                                "在资源管理器中显示"
+                            })
                             .into_any_element(),
                     );
 

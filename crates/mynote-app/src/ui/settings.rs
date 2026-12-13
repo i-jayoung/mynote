@@ -8,7 +8,8 @@ use crate::theme as t;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
-    SharedString, SpringAnimation, SpringConfig, StatefulInteractiveElement, Styled, div, px,
+    SharedString, SpringAnimation, SpringConfig, StatefulInteractiveElement, Styled, Window, div,
+    px,
 };
 use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement as _;
@@ -41,6 +42,7 @@ impl MyNoteApp {
     pub(super) fn render_settings_modal(
         &self,
         tab: SettingsTab,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let local = super::show_local_storage(&self.config);
@@ -261,7 +263,11 @@ impl MyNoteApp {
                     sample_host, self.config.api_port, self.config.api_token
                 );
                 let curl_cp = curl.clone();
-                let curl = curl.replace(&self.config.api_token, &tok_view);
+                let curl = if self.config.api_token.is_empty() {
+                    curl
+                } else {
+                    curl.replace(&self.config.api_token, &tok_view)
+                };
 
                 v_flex()
                     .w_full()
@@ -503,7 +509,11 @@ impl MyNoteApp {
                 let stdio_cp = stdio_json.clone();
                 let http_json = self.mcp_info.http_config_json.clone();
                 let http_cp = http_json.clone();
-                let http_json = http_json.replace(&self.config.api_token, "••••••••");
+                let http_json = if self.config.api_token.is_empty() {
+                    http_json
+                } else {
+                    http_json.replace(&self.config.api_token, "••••••••")
+                };
                 v_flex()
                     .w_full()
                     .min_w(px(0.))
@@ -622,9 +632,13 @@ impl MyNoteApp {
             }
         };
 
+        let vp = window.viewport_size();
+        let modal_w = (vp.width - px(48.)).min(px(820.)).max(px(600.));
+        let modal_h = (vp.height - px(96.)).min(px(580.)).max(px(380.));
+
         v_flex()
-            .w(px(820.))
-            .h(px(580.))
+            .w(modal_w)
+            .h(modal_h)
             .rounded(px(12.))
             .bg(t::bg2())
             .border_1()

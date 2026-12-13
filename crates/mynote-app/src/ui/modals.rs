@@ -17,7 +17,11 @@ use gpui_component::{h_flex, v_flex, Icon, IconName, Sizable as _};
 use std::time::Duration;
 
 impl MyNoteApp {
-    pub(super) fn render_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let (target_overlay, closing) = if self.overlay != ActiveOverlay::None {
             (&self.overlay, false)
         } else if let Some(ref c) = self.closing_overlay {
@@ -40,15 +44,20 @@ impl MyNoteApp {
             ActiveOverlay::ConfirmDelete(target) => {
                 self.render_confirm_delete_modal(target, cx).into_any_element()
             }
-            ActiveOverlay::ConfirmBackup | ActiveOverlay::BackupExitFailed => self.render_backup_confirmation(cx).into_any_element(),
+            ActiveOverlay::ConfirmBackup | ActiveOverlay::BackupExitFailed => {
+                self.render_backup_confirmation(cx).into_any_element()
+            }
             ActiveOverlay::ConfirmClose => self.render_confirm_close_modal(cx).into_any_element(),
-            ActiveOverlay::Settings(tab) => self.render_settings_modal(*tab, cx).into_any_element(),
+            ActiveOverlay::Settings(tab) => {
+                self.render_settings_modal(*tab, window, cx).into_any_element()
+            }
         };
 
         let anim_id: SharedString = format!("overlay-anim-{}", self.overlay_seq).into();
         let bg_anim_id: SharedString = format!("overlay-bg-{}", self.overlay_seq).into();
         let card_dur = if closing { 170 } else { 260 };
         let bg_dur = if closing { 160 } else { 180 };
+        let top_pad = (window.viewport_size().height * 0.08).clamp(px(44.), px(72.));
 
         Some(
             deferred(
@@ -60,7 +69,7 @@ impl MyNoteApp {
                     .flex()
                     .justify_center()
                     .items_start()
-                    .pt(px(72.))
+                    .pt(top_pad)
                     .when(!closing, |s| {
                         s.occlude()
                             .cursor_default()
@@ -274,8 +283,12 @@ impl MyNoteApp {
                                 "cmd-sim",
                                 "模拟 AI 写入一条笔记",
                                 "",
-                                Box::new(|t, _, _cx| {
-                                    let _ = t.backend.simulate_api_write();
+                                Box::new(|t, _, cx| {
+                                    if let Err(e) = t.backend.simulate_api_write() {
+                                        t.show_toast(e.to_string(), true, cx);
+                                    } else {
+                                        t.refresh_vault_data(cx);
+                                    }
                                 }),
                                 cx,
                             )),
@@ -330,7 +343,10 @@ impl MyNoteApp {
                         div()
                             .text_size(px(11.5))
                             .text_color(t::fg3())
-                            .child("Ctrl Enter 保存 · Esc 取消"),
+                            .child(format!(
+                                "{} 保存 · Esc 取消",
+                                mynote_core::format_shortcut_display("secondary-enter")
+                            )),
                     )
                     .child(
                         div()
@@ -629,7 +645,11 @@ impl MyNoteApp {
                 div()
                     .text_size(px(12.5))
                     .text_color(t::fg2())
-                    .child("最小化到系统托盘后，全局快捷键、本地 API 和 MCP 服务将继续在后台运行；点击右下角托盘图标可随时恢复窗口。"),
+                    .child(if cfg!(target_os = "macos") {
+                        "隐藏到顶部菜单栏后，全局快捷键、本地 API 和 MCP 服务将继续在后台运行；点击顶部菜单栏图标或程序坞图标可随时恢复窗口。"
+                    } else {
+                        "最小化到系统托盘后，全局快捷键、本地 API 和 MCP 服务将继续在后台运行；点击右下角托盘图标可随时恢复窗口。"
+                    }),
             )
             .child(
                 h_flex()
@@ -671,7 +691,11 @@ impl MyNoteApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.minimize_to_tray(cx);
                             }))
-                            .child("最小化到托盘"),
+                            .child(if cfg!(target_os = "macos") {
+                                "隐藏到菜单栏"
+                            } else {
+                                "最小化到托盘"
+                            }),
                     )
                     .child(
                         div()
@@ -728,7 +752,11 @@ impl MyNoteApp {
             ),
             DeleteTarget::Folder(path) => (
                 format!("确认删除文件夹「{}」？", path),
-                "该文件夹及其中的所有笔记都将移入系统回收站。".to_string(),
+                if cfg!(target_os = "macos") {
+                    "该文件夹及其中的所有笔记都将移入废纸篓。".to_string()
+                } else {
+                    "该文件夹及其中的所有笔记都将移入系统回收站。".to_string()
+                },
             ),
             DeleteTarget::Tag(tag) => (
                 format!("确认删除标签 #{}？", tag),

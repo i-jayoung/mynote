@@ -88,6 +88,34 @@ impl Entry {
                 .into())
         }
     }
+    fn try_merge(&self, base: &Self, remote: &Self) -> Option<Self> {
+        if !self.note()
+            || !remote.note()
+            || !base.note()
+            || self.path.starts_with(".trash/")
+            || remote.path.starts_with(".trash/")
+            || base.path.starts_with(".trash/")
+        {
+            return None;
+        }
+        let merged_path = if self.path == remote.path {
+            self.path.clone()
+        } else if self.path == base.path {
+            remote.path.clone()
+        } else if remote.path == base.path {
+            self.path.clone()
+        } else {
+            return None;
+        };
+        let base_str = std::str::from_utf8(base.data.as_ref()?).ok()?;
+        let local_str = std::str::from_utf8(self.data.as_ref()?).ok()?;
+        let remote_str = std::str::from_utf8(remote.data.as_ref()?).ok()?;
+        let merged_md = crate::merge::three_way_merge_markdown(base_str, local_str, remote_str)?;
+        Some(Self {
+            path: merged_path,
+            data: Some(merged_md.into_bytes()),
+        })
+    }
     fn conflict(&mut self, k: &KeyManager) -> Result<String> {
         let pos = self
             .path
@@ -155,13 +183,16 @@ impl SyncEngine {
             "PRAGMA journal_mode=WAL;
     CREATE TABLE IF NOT EXISTS sync_state(vault TEXT PRIMARY KEY,cursor INTEGER,last INTEGER);
     CREATE TABLE IF NOT EXISTS objects(id TEXT PRIMARY KEY,rev INTEGER,tag TEXT);
+    CREATE TABLE IF NOT EXISTS bases(id TEXT PRIMARY KEY,data BLOB);
     CREATE TABLE IF NOT EXISTS inbox(seq INTEGER PRIMARY KEY,op TEXT,data BLOB);
-    CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY,op TEXT,tag TEXT,data BLOB);
+    CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY,op TEXT,tag TEXT,data BLOB,base_data BLOB);
     CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY,op TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS scanned(slot INTEGER PRIMARY KEY,signature TEXT);
     CREATE TABLE IF NOT EXISTS identities(id TEXT PRIMARY KEY,path_tag TEXT,content_tag TEXT);
     CREATE TABLE IF NOT EXISTS conflicts(id TEXT PRIMARY KEY,ts INTEGER);",
         )?;
+        // Upgrade older databases created before `outbox.base_data` existed.
+        let _ = db.execute("ALTER TABLE outbox ADD COLUMN base_data BLOB", []);
         db.execute(
             "INSERT INTO sync_state SELECT ?,0,0 WHERE NOT EXISTS (SELECT * FROM sync_state)",
             [vault],
@@ -243,15 +274,20 @@ impl SyncEngine {
     }
     pub fn push(&mut self, r: &dyn Remote) -> Result<usize> {
         let mut sent = 0;
-        while let Some((s, tag, data)) = self
+        while let Some((s, tag, data, base_data)) = self
             .db
-            .query_row("SELECT op,tag,data FROM outbox LIMIT 1", [], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })
+            .query_row(
+                "SELECT op,tag,data,base_data FROM outbox LIMIT 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, Option<Vec<u8>>>(3)?,
+                    ))
+                },
+            )
             .optional()?
         {
             let o: SyncOperation = serde_json::from_str(&s)?;
@@ -268,6 +304,16 @@ impl SyncEngine {
                 "INSERT OR REPLACE INTO objects VALUES(?,?,?)",
                 params![o.object, o.base + 1, tag],
             )?;
+            if o.deleted {
+                tx.execute("DELETE FROM bases WHERE id=?", [&o.object])?;
+            } else if let Some(base_blob) = base_data
+                && !base_blob.is_empty()
+            {
+                tx.execute(
+                    "INSERT OR REPLACE INTO bases VALUES(?,?)",
+                    params![o.object, base_blob],
+                )?;
+            }
             tx.execute("DELETE FROM attempts WHERE id=?", [&o.object])?;
             tx.execute("DELETE FROM outbox WHERE id=?", [o.object])?;
             tx.commit()?;
@@ -387,30 +433,52 @@ impl SyncEngine {
                         .optional()?
                         .and_then(|s| serde_json::from_str::<SyncOperation>(&s).ok())
                         .is_some_and(|x| x.op == o.op);
+                let remote_base = remote
+                    .as_ref()
+                    .filter(|e| e.note())
+                    .map(|e| k.seal("sync-base", &o.object, &e.pack()))
+                    .transpose()?;
                 if ack {
                     if let Some(e) = present {
                         local.insert(o.object.clone(), e);
                     }
                 } else if current != tag && current != next {
-                    // A deletion wins the original ID. Keep the edited body under a fresh ID.
-                    let local_removed = present
-                        .as_ref()
-                        .is_none_or(|e| e.path.starts_with(".trash/"));
-                    let (copy, original) = if local_removed {
-                        (remote, present)
+                    // Attempt clean 3-way merge for concurrent non-overlapping Markdown edits
+                    // before falling back to a conflict copy.
+                    let merged = if let (Some(local_e), Some(remote_e)) = (&present, &remote) {
+                        tx.query_row("SELECT data FROM bases WHERE id=?", [&o.object], |r| {
+                            r.get::<_, Vec<u8>>(0)
+                        })
+                        .optional()?
+                        .and_then(|blob| k.open("sync-base", &o.object, &blob).ok())
+                        .and_then(|raw_base| Entry::unpack(&raw_base).ok())
+                        .and_then(|base_e| local_e.try_merge(&base_e, remote_e))
                     } else {
-                        (present, remote)
+                        None
                     };
-                    if let Some(mut copy) = copy {
-                        let cid = copy.conflict(k)?;
-                        tx.execute(
-                            "INSERT OR REPLACE INTO conflicts VALUES(?,?)",
-                            params![cid, now()],
-                        )?;
-                        local.insert(cid, copy);
-                    }
-                    if let Some(e) = original {
-                        local.insert(o.object.clone(), e);
+                    if let Some(merged_entry) = merged {
+                        local.insert(o.object.clone(), merged_entry);
+                    } else {
+                        // A deletion wins the original ID. Keep the edited body under a fresh ID.
+                        let local_removed = present
+                            .as_ref()
+                            .is_none_or(|e| e.path.starts_with(".trash/"));
+                        let (copy, original) = if local_removed {
+                            (remote, present)
+                        } else {
+                            (present, remote)
+                        };
+                        if let Some(mut copy) = copy {
+                            let cid = copy.conflict(k)?;
+                            tx.execute(
+                                "INSERT OR REPLACE INTO conflicts VALUES(?,?)",
+                                params![cid, now()],
+                            )?;
+                            local.insert(cid, copy);
+                        }
+                        if let Some(e) = original {
+                            local.insert(o.object.clone(), e);
+                        }
                     }
                 } else if let Some(e) = remote {
                     local.insert(o.object.clone(), e);
@@ -419,6 +487,14 @@ impl SyncEngine {
                     "INSERT OR REPLACE INTO objects VALUES(?,?,?)",
                     params![o.object, o.base + 1, next],
                 )?;
+                if let Some(base_blob) = remote_base {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO bases VALUES(?,?)",
+                        params![o.object, base_blob],
+                    )?;
+                } else {
+                    tx.execute("DELETE FROM bases WHERE id=?", [&o.object])?;
+                }
                 tx.execute("DELETE FROM attempts WHERE id=?", [&o.object])?;
                 tx.execute("DELETE FROM outbox WHERE id=?", [&o.object])?;
                 base.insert(o.object, (o.base + 1, next));
@@ -505,10 +581,14 @@ impl SyncEngine {
                     &aad(&o),
                     &entry.map(Entry::pack).unwrap_or_default(),
                 )?;
+                let base_blob = entry
+                    .filter(|e| e.note())
+                    .map(|e| k.seal("sync-base", oid, &e.pack()))
+                    .transpose()?;
                 o.digest = digest(&data);
                 tx.execute(
-                    "INSERT OR REPLACE INTO outbox VALUES(?,?,?,?)",
-                    params![oid, serde_json::to_string(&o)?, current, data],
+                    "INSERT OR REPLACE INTO outbox(id,op,tag,data,base_data) VALUES(?,?,?,?,?)",
+                    params![oid, serde_json::to_string(&o)?, current, data, base_blob],
                 )?;
             }
             let mut identities = Vec::new();
@@ -595,15 +675,30 @@ impl SyncEngine {
         if broken {
             self.db.execute("DELETE FROM inbox", [])?;
         }
-        let mut changed = stage(self)?;
-        self.pull(r)?;
-        if self.counts()?.incoming > 0 {
+        let mut changed = false;
+        let mut sent = 0usize;
+        for attempt in 0..3 {
             changed |= stage(self)?;
+            self.pull(r)?;
             if self.counts()?.incoming > 0 {
-                return self.counts();
+                changed |= stage(self)?;
+                if self.counts()?.incoming > 0 {
+                    return self.counts();
+                }
+            }
+            match self.push(r) {
+                Ok(n) => {
+                    sent += n;
+                    break;
+                }
+                Err(e) if crate::client::is_conflict_error(&e) && attempt < 2 => {
+                    // Server accepted a concurrent commit from another device.
+                    // Immediately re-pull, 3-way merge in `stage`, and retry push.
+                    continue;
+                }
+                Err(e) => return Err(e),
             }
         }
-        let sent = self.push(r)?;
         Ok(Report {
             changed,
             sent,

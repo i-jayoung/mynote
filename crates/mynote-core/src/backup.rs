@@ -156,11 +156,13 @@ pub(crate) fn vault_entries(root: &Path, trash: bool) -> Result<Vec<(String, boo
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
-            anyhow::ensure!(
-                e.metadata()?.file_attributes() & 0x400 == 0,
-                "无法安全备份重解析点：{}",
-                rel.display()
-            );
+            if e.metadata()?.file_attributes() & 0x400 != 0 {
+                anyhow::ensure!(
+                    !is_unsafe_windows_reparse_point(e.path()),
+                    "无法安全备份重解析点：{}",
+                    rel.display()
+                );
+            }
         }
         let dir = e.file_type().is_dir();
         if !dir && (!e.file_type().is_file() || !managed_file(rel)) {
@@ -452,8 +454,38 @@ fn parse_backup_time_from_name(name: &str) -> Option<i64> {
     Some(
         Local
             .from_local_datetime(&naive)
-            .earliest()?
-            .timestamp_millis(),
+            .earliest()
+            .map(|dt| dt.timestamp_millis())
+            .unwrap_or_else(|| naive.and_utc().timestamp_millis()),
+    )
+}
+
+#[cfg(windows)]
+fn is_unsafe_windows_reparse_point(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindFirstFileW, WIN32_FIND_DATAW,
+    };
+    // Only reject symlinks and directory junctions/mount points; permit cloud placeholders (OneDrive/Dropbox/iCloud).
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE_VALUE {
+        return true;
+    }
+    unsafe {
+        FindClose(handle);
+    }
+    matches!(
+        data.dwReserved0,
+        IO_REPARSE_TAG_MOUNT_POINT | IO_REPARSE_TAG_SYMLINK
     )
 }
 
@@ -503,7 +535,16 @@ pub trait BackupProvider {
         if keep_count == 0 {
             return Ok(0);
         }
+        let ext = Path::new(newest).extension().and_then(|s| s.to_str());
         let mut items = self.list()?;
+        if let Some(ext) = ext {
+            items.retain(|item| {
+                Path::new(&item.name)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+            });
+        }
         sort_backups_newest_first(&mut items);
         // Never prune the just-uploaded archive, even if a clock was reset.
         anyhow::ensure!(
@@ -622,8 +663,8 @@ impl LocalProvider {
         let target = PathBuf::from(raw);
         if let Some(ref vr) = self.vault_root {
             let vault = vr.canonicalize()?;
-            let target = std::path::absolute(&target)?;
-            let ancestor = target
+            let abs = std::path::absolute(&target)?;
+            let ancestor = abs
                 .ancestors()
                 .find(|p| p.exists())
                 .context("找不到备份目录所在磁盘")?;
@@ -631,11 +672,12 @@ impl LocalProvider {
                 !ancestor.canonicalize()?.starts_with(&vault),
                 "本地备份目录不能设置在当前笔记库内部"
             );
-            fs::create_dir_all(&target)?;
-            anyhow::ensure!(
-                !target.canonicalize()?.starts_with(&vault),
-                "本地备份目录不能设置在当前笔记库内部"
-            );
+            if abs.exists() {
+                anyhow::ensure!(
+                    !abs.canonicalize()?.starts_with(&vault),
+                    "本地备份目录不能设置在当前笔记库内部"
+                );
+            }
         }
         Ok(target)
     }
@@ -998,21 +1040,20 @@ impl S3Provider {
 
     /// Computes `(full_url, host_header, canonical_uri)` for either path-style or virtual-hosted-style S3.
     fn resolve_target(&self, key: Option<&str>) -> Result<(String, String, String)> {
-        let ep = self.cfg.endpoint.trim().trim_end_matches('/');
-        let (scheme, rest) = if let Some(r) = ep.strip_prefix("https://") {
-            ("https", r)
-        } else if let Some(r) = ep.strip_prefix("http://") {
-            ("http", r)
+        let raw = self.cfg.endpoint.trim();
+        let with_scheme = if raw.contains("://") {
+            raw.to_string()
         } else {
-            ("https", ep)
+            format!("https://{raw}")
         };
-        let (host_port, base_path) = match rest.find('/') {
-            Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/')),
-            None => (rest, ""),
+        let parsed = reqwest::Url::parse(&with_scheme).context("无效的 S3 Endpoint 地址")?;
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host_str = parsed.host_str().context("无效的 S3 Endpoint 地址")?;
+        let host_port = match parsed.port() {
+            Some(p) => format!("{}:{}", host_str, p),
+            None => host_str.to_string(),
         };
-        if host_port.is_empty() {
-            return Err(anyhow!("无效的 S3 Endpoint 地址"));
-        }
+        let base_path = parsed.path().trim_end_matches('/');
 
         let bucket = self.cfg.bucket.trim();
         let encoded_key = key.map(|k| {
@@ -1033,7 +1074,7 @@ impl S3Provider {
             } else {
                 uri.push('/');
             }
-            (host_port.to_string(), uri)
+            (host_port, uri)
         } else {
             let vhost = format!("{}.{}", bucket, host_port);
             let uri = match encoded_key {
@@ -1196,7 +1237,7 @@ impl BackupProvider for S3Provider {
         let prefix = self.normalized_prefix();
         let mut items = Vec::new();
         let mut token = String::new();
-        loop {
+        for _ in 0..1000 {
             let mut query = vec![("list-type", "2"), ("prefix", prefix.as_str())];
             if !token.is_empty() {
                 query.push(("continuation-token", &token));
@@ -1408,19 +1449,29 @@ impl GitProvider {
 
     fn file_sha(&self, name: &str) -> Result<String> {
         let response = self.read_contents(name, false)?;
-        anyhow::ensure!(
-            response.status().is_success(),
-            "查询快照失败（HTTP {}）",
-            response.status()
-        );
-        let entry: GitContentEntry = response.json().context("无法解析文件信息")?;
-        anyhow::ensure!(
-            entry.name == name
-                && !entry.sha.is_empty()
-                && entry.sha.bytes().all(|b| b.is_ascii_hexdigit()),
-            "快照信息无效"
-        );
-        Ok(entry.sha)
+        if response.status().is_success() {
+            let entry: GitContentEntry = response.json().context("无法解析文件信息")?;
+            anyhow::ensure!(
+                entry.name == name
+                    && !entry.sha.is_empty()
+                    && entry.sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                "快照信息无效"
+            );
+            return Ok(entry.sha);
+        }
+        // GitHub Contents API returns 403 too_large for files > 1 MB; fall back to directory listing.
+        let status = response.status();
+        if let Ok(items) = self.list()
+            && let Some(sha) = items
+                .into_iter()
+                .find(|it| it.name == name)
+                .and_then(|it| it.remote_id)
+            && !sha.is_empty()
+            && sha.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Ok(sha);
+        }
+        Err(anyhow!("查询快照失败（HTTP {}）", status))
     }
 }
 
@@ -1478,7 +1529,12 @@ impl BackupProvider for GitProvider {
             "查询仓库失败（HTTP {}）",
             resp.status()
         );
-        let entries: Vec<GitContentEntry> = resp.json().context("无法解析仓库目录")?;
+        let value: serde_json::Value = resp.json().context("无法解析仓库目录")?;
+        if value.is_object() && value.as_object().is_some_and(|m| m.is_empty()) {
+            return Ok(vec![]);
+        }
+        let entries: Vec<GitContentEntry> =
+            serde_json::from_value(value).context("无法解析仓库目录")?;
         Ok(entries
             .into_iter()
             .filter(|e| (e.kind.is_empty() || e.kind == "file") && is_backup_filename(&e.name))
@@ -1518,8 +1574,21 @@ impl BackupProvider for GitProvider {
     }
 
     fn delete(&self, name: &str) -> Result<()> {
-        let payload = serde_json::json!({"message":format!("Prune MyNote backup {name}"),"sha":self.file_sha(name)?,"branch":self.branch()});
-        let resp = self.send(Method::DELETE, &self.contents(name), Some(payload), false)?;
+        let sha = self.file_sha(name)?;
+        let msg = format!("Prune MyNote backup {name}");
+        let resp = if self.cfg.host == GitHostKind::Gitee {
+            let url = format!(
+                "{}?sha={}&message={}&branch={}",
+                self.contents(name),
+                url_encode_segment(&sha),
+                url_encode_segment(&msg),
+                url_encode_segment(self.branch())
+            );
+            self.send(Method::DELETE, &url, None, false)?
+        } else {
+            let payload = serde_json::json!({"message":msg,"sha":sha,"branch":self.branch()});
+            self.send(Method::DELETE, &self.contents(name), Some(payload), false)?
+        };
         anyhow::ensure!(
             resp.status().is_success(),
             "删除快照失败（HTTP {}）",

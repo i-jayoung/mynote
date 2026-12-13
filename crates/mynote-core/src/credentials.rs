@@ -87,6 +87,10 @@ fn protect(data: &[u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
         if ok == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
+        if output.pbData.is_null() {
+            ensure!(output.cbData == 0, "凭据解密缓冲区无效");
+            return Ok(Zeroizing::new(Vec::new()));
+        }
         let buffer = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
         let result = Zeroizing::new(buffer.to_vec());
         buffer.zeroize();

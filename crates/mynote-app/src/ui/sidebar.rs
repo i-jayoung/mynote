@@ -251,6 +251,25 @@ impl MyNoteApp {
                             );
                         }),
                     )
+                    .when(cfg!(target_os = "macos"), |el| {
+                        let f_ctx2 = f.path.clone();
+                        el.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                if ev.modifiers.control {
+                                    cx.stop_propagation();
+                                    this.open_context_menu(
+                                        ContextMenuKind::Folder {
+                                            path: f_ctx2.clone(),
+                                            can_delete: can_del,
+                                        },
+                                        ev.position,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.view = format!("f:{}", f_path);
                         this.view_switch_seq = this.view_switch_seq.wrapping_add(1);
@@ -387,6 +406,24 @@ impl MyNoteApp {
                             );
                         }),
                     )
+                    .when(cfg!(target_os = "macos"), |el| {
+                        let tag_ctx2 = tag.name.clone();
+                        el.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                if ev.modifiers.control {
+                                    cx.stop_propagation();
+                                    this.open_context_menu(
+                                        ContextMenuKind::Tag {
+                                            name: tag_ctx2.clone(),
+                                        },
+                                        ev.position,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.view = format!("t:{}", tag_name);
                         this.view_switch_seq = this.view_switch_seq.wrapping_add(1);

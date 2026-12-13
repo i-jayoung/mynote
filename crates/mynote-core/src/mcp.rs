@@ -53,6 +53,16 @@ pub fn handle_mcp_payload(vault: &Vault, payload: &Value) -> (Option<Value>, Vec
 /// Returns `Some(response)` for requests (with `id`), `None` for notifications.
 /// Also returns an optional `VaultEvent` if the tool mutated the vault.
 pub fn handle_mcp_request(vault: &Vault, req: &Value) -> (Option<Value>, Option<VaultEvent>) {
+    if !req.is_object() {
+        return (
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "Invalid Request" }
+            })),
+            None,
+        );
+    }
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(json!({}));
@@ -598,16 +608,17 @@ fn call_tool(
             }
         }
         "delete_folder" => {
-            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let path = crate::vault::normalize_folder(raw);
             if path == "收件箱" {
                 return (tool_err("无法删除默认文件夹「收件箱」".into()), None);
             }
-            match vault.delete_folder(path) {
+            match vault.delete_folder(&path) {
                 Ok(()) => {
                     let ev = VaultEvent {
                         kind: "folders_changed".to_string(),
                         note_id: None,
-                        title: Some(path.to_string()),
+                        title: Some(path.clone()),
                         source: Some("mcp".to_string()),
                     };
                     (tool_ok(json!({ "deleted": path })), Some(ev))
@@ -659,22 +670,25 @@ fn call_tool(
             }
         }
         "get_vault_info" => {
-            let notes = vault.list_notes(&SearchFilter::default()).unwrap_or_default();
-            let encrypted_count = notes.iter().filter(|n| n.encrypted).count();
-            let trash = vault.list_trash().unwrap_or_default();
-            let folders = vault.list_folders().unwrap_or_default();
-            let tags = vault.list_tags().unwrap_or_default();
-            (
-                tool_ok(json!({
+            let info = (|| -> anyhow::Result<Value> {
+                let notes = vault.list_notes(&SearchFilter::default())?;
+                let encrypted_count = notes.iter().filter(|n| n.encrypted).count();
+                let trash = vault.list_trash()?;
+                let folders = vault.list_folders()?;
+                let tags = vault.list_tags()?;
+                Ok(json!({
                     "vaultPath": vault.root().to_string_lossy(),
                     "noteCount": notes.len(),
                     "encryptedCount": encrypted_count,
                     "trashCount": trash.len(),
                     "folderCount": folders.len(),
                     "tagCount": tags.len()
-                })),
-                None,
-            )
+                }))
+            })();
+            match info {
+                Ok(v) => (tool_ok(v), None),
+                Err(e) => (tool_err(e.to_string()), None),
+            }
         }
         _ => (Err((-32602, format!("Unknown tool: {}", name))), None),
     }

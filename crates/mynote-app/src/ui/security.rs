@@ -14,6 +14,7 @@ use gpui_component::{
     v_flex,
 };
 use mynote_core::{AppConfig, key_manager::Header};
+use mynote_sync::realtime::{RealtimeHandle, RealtimeSignal, RealtimeState, spawn_realtime_listener};
 use std::{
     collections::HashMap,
     sync::mpsc,
@@ -27,10 +28,11 @@ pub(super) struct Guard {
     pub next: Instant,
     pub activity: Instant,
     pub status: String,
-    tick: Instant,
+    pub tick: Instant,
     active: bool,
     failures: u32,
     dirty_during_sync: bool,
+    realtime: Option<RealtimeHandle>,
     inputs: HashMap<&'static str, Entity<InputState>>,
     pub running: Option<(Cmd, mpsc::Receiver<anyhow::Result<Outcome>>)>,
     pub code: Option<Zeroizing<String>>,
@@ -96,7 +98,40 @@ impl Guard {
             menu: "",
             failures: 0,
             dirty_during_sync: false,
+            realtime: None,
             quitting: None,
+        }
+    }
+    fn ensure_realtime(&mut self, config: &AppConfig) {
+        let target = (!self.locked
+            && !config.username.is_empty()
+            && !config.paused.contains(&config.vault_path)
+            && !config.server.is_empty())
+        .then(|| config.linked.get(&config.vault_path).cloned())
+        .flatten();
+        match (target, &self.realtime) {
+            (Some(vault_id), Some(rt))
+                if rt.vault_id == vault_id && rt.server == config.server => {}
+            (Some(vault_id), _) => {
+                self.realtime = Some(spawn_realtime_listener(config.server.clone(), vault_id));
+            }
+            (None, Some(_)) => {
+                self.realtime = None;
+            }
+            (None, None) => {}
+        }
+    }
+    pub fn realtime_connected(&self) -> bool {
+        self.realtime
+            .as_ref()
+            .is_some_and(|rt| rt.state() == RealtimeState::Connected)
+    }
+    pub fn clear_restore_inputs(&mut self, window: &mut Window, cx: &mut Context<MyNoteApp>) {
+        for (key, hint) in [
+            ("pass", "主密码或恢复密钥"),
+            ("new", "新主密码（至少 10 个字符）"),
+        ] {
+            self.inputs.insert(key, field(hint, "", true, window, cx));
         }
     }
     pub(super) fn input(&self, key: &str) -> impl IntoElement + use<> {
@@ -115,7 +150,7 @@ impl Guard {
             cx.listener(move |this, _, window, cx| this.dispatch_security(cmd.clone(), window, cx)),
         )
     }
-    pub fn local_change(&mut self, config: &AppConfig) {
+    pub fn local_change(&mut self, config: &AppConfig, immediate: bool) {
         if config.username.is_empty()
             || !config.linked.contains_key(&config.vault_path)
             || config.paused.contains(&config.vault_path)
@@ -123,7 +158,19 @@ impl Guard {
             return;
         }
         self.dirty_during_sync = true;
-        self.next = Instant::now() + Duration::from_secs(3);
+        let now = Instant::now();
+        self.activity = now;
+        let target = now
+            + if immediate {
+                Duration::from_millis(150)
+            } else {
+                Duration::from_millis(600)
+            };
+        self.next = if immediate {
+            self.next.min(target)
+        } else {
+            target
+        };
         if self.failures == 0 && !self.status.contains("冲突副本") {
             self.status = "待同步".into();
         }
@@ -189,14 +236,16 @@ impl MyNoteApp {
         }
         let mut folder = Default::default();
         if matches!(cmd, Cmd::Switch | Cmd::RestoreCopy(_)) {
-            let Some(p) = rfd::FileDialog::new()
+            let picked = rfd::FileDialog::new()
                 .set_title(if matches!(cmd, Cmd::Switch) {
                     "选择已有库"
                 } else {
                     "选择独立空目录"
                 })
-                .pick_folder()
-            else {
+                .pick_folder();
+            self.guard.tick = Instant::now();
+            self.guard.activity = Instant::now();
+            let Some(p) = picked else {
                 return;
             };
             folder = p;
@@ -296,15 +345,32 @@ impl MyNoteApp {
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
-    pub fn poll_security(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Returns `true` if the root `MyNoteApp` state was replaced (vault switch or lock),
+    /// signalling callers to skip processing any queued events from the previous vault.
+    pub fn poll_security(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let now = Instant::now();
         let gap = now.duration_since(self.guard.tick);
         self.guard.tick = now;
+        // Always drain OS session-lock signals so stale macOS notifications cannot lock a
+        // vault opened or unlocked later.
+        let os_locked = session_locked();
         let active = window.is_window_active();
         if active && !self.guard.active {
             self.guard.next = now;
         }
         self.guard.active = active;
+        self.guard.ensure_realtime(&self.config);
+        if let Some(ref rt) = self.guard.realtime {
+            let mut remote_changed = false;
+            while let Ok(RealtimeSignal::RemoteChanged) = rt.rx.try_recv() {
+                remote_changed = true;
+            }
+            if remote_changed {
+                self.guard.activity = now;
+                self.guard.next = now;
+            }
+        }
+        let mut replaced = false;
         if let Some((cmd, rx)) = &self.guard.running {
             let res = match rx.try_recv() {
                 Ok(r) => Some(r),
@@ -325,8 +391,11 @@ impl MyNoteApp {
                             self.guard.menu = "";
                         }
                         if result.switched {
+                            let quitting = self.guard.quitting.take();
                             *self = Self::new(self.backend.clone(), window, cx);
+                            self.guard.quitting = quitting;
                             self.guard.locked = self.backend.vault.read().unwrap().locked();
+                            replaced = true;
                             if logged_out && !self.guard.locked {
                                 self.show_toast(result.message.clone(), false, cx);
                             } else if !account_switch && !self.guard.locked {
@@ -364,15 +433,20 @@ impl MyNoteApp {
                         }
                         if result.refresh {
                             self.guard.locked = self.backend.vault.read().unwrap().locked();
-                            if !self.guard.locked && !self.saving {
-                                let id = self.active_note.as_ref().map(|n| n.id.clone());
+                            if !self.guard.locked {
                                 self.refresh_vault_data(cx);
-                                self.select_note(
-                                    id.filter(|i| self.notes.iter().any(|n| &n.id == i))
-                                        .or_else(|| self.notes.first().map(|n| n.id.clone())),
-                                    window,
-                                    cx,
-                                );
+                                if !self.saving {
+                                    let id = self.active_note.as_ref().map(|n| n.id.clone());
+                                    let pool = if self.is_trash_view() {
+                                        &self.trash_notes
+                                    } else {
+                                        &self.notes
+                                    };
+                                    let target = id
+                                        .filter(|i| pool.iter().any(|n| &n.id == i))
+                                        .or_else(|| pool.first().map(|n| n.id.clone()));
+                                    self.select_note(target, window, cx);
+                                }
                             }
                         }
                     }
@@ -394,15 +468,16 @@ impl MyNoteApp {
                                 self.guard.status = "需要重新登录".into();
                                 self.guard.message = "登录已失效，请重新输入密码。".into();
                                 cx.notify();
-                                return;
+                                return true;
                             }
                         }
                         if sync {
                             // Pull may have committed locally before a later upload failed.
-                            if !self.saving && !self.guard.locked {
-                                let id = self.active_note.as_ref().map(|n| n.id.clone());
+                            if !self.guard.locked {
                                 self.refresh_vault_data(cx);
-                                if let Some(id) = id {
+                                if !self.saving
+                                    && let Some(id) = self.active_note.as_ref().map(|n| n.id.clone())
+                                {
                                     let changed = self.active_note.as_ref().is_some_and(|old| {
                                         let v = self.backend.vault.read().unwrap();
                                         let fresh = if self.is_trash_view() {
@@ -422,7 +497,7 @@ impl MyNoteApp {
                                 }
                             }
                             self.guard.status = format!("同步失败 · {e}");
-                            self.guard.failures = (self.guard.failures + 1).min(6);
+                            self.guard.failures = (self.guard.failures + 1).min(5);
                         } else {
                             self.guard.message = e.to_string();
                             if restore || !account_switch {
@@ -435,16 +510,22 @@ impl MyNoteApp {
                     if self.guard.status == "已同步" {
                         self.guard.status = "待同步".into();
                     }
-                    // Keep the debounce deadline from the newer edit.
+                    // Immediately follow up any local change made while sync was in-flight.
+                    self.guard.next = self.guard.next.min(now + Duration::from_millis(200));
                 } else if sync {
-                    self.guard.next = now
-                        + Duration::from_secs(if self.guard.failures > 0 {
-                            5 << self.guard.failures
-                        } else if active {
-                            30
-                        } else {
-                            120
-                        });
+                    let ws_connected = self.guard.realtime_connected();
+                    let secs = if self.guard.failures > 0 {
+                        3 << self.guard.failures
+                    } else if ws_connected {
+                        if active { 60 } else { 180 }
+                    } else if active && self.guard.activity.elapsed().as_secs() < 120 {
+                        3
+                    } else if active {
+                        5
+                    } else {
+                        20
+                    };
+                    self.guard.next = now + Duration::from_secs(secs);
                 }
                 cx.notify();
             }
@@ -454,10 +535,10 @@ impl MyNoteApp {
             if self.guard.pending
                 || gap.as_secs() > 5
                 || (idle > 0 && self.guard.activity.elapsed().as_secs() >= idle as u64 * 60)
-                || session_locked()
+                || os_locked
             {
                 self.lock_vault(window, cx);
-                return;
+                return true;
             }
         }
         if let Some(start) = self.guard.quitting {
@@ -465,7 +546,7 @@ impl MyNoteApp {
                 self.guard.quitting = None;
                 self.close_backup(true, cx);
             }
-            return;
+            return replaced;
         }
         if now >= self.guard.next
             && self.guard.running.is_none()
@@ -478,6 +559,7 @@ impl MyNoteApp {
         {
             self.dispatch_security(Cmd::Sync(false), window, cx);
         }
+        replaced
     }
 
     pub fn recovery_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -535,7 +617,14 @@ impl MyNoteApp {
                         .max_w(px(360.))
                         .gap(px(10.))
                         .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                            if ev.keystroke.key == "enter" && this.guard.running.is_none() {
+                            let no_mods = !ev.keystroke.modifiers.control
+                                && !ev.keystroke.modifiers.alt
+                                && !ev.keystroke.modifiers.shift
+                                && !ev.keystroke.modifiers.platform;
+                            if ev.keystroke.key == "enter"
+                                && no_mods
+                                && this.guard.running.is_none()
+                            {
                                 cx.stop_propagation();
                                 this.dispatch_security(Cmd::Login, window, cx);
                             }
@@ -599,7 +688,14 @@ impl MyNoteApp {
                                         t::amber()
                                     }),
                             )
-                            .child(section_hint(status)),
+                            .child(section_hint(status))
+                            .when(!paused, |r| {
+                                r.child(section_hint(if g.realtime_connected() {
+                                    "· 实时推送已连接"
+                                } else {
+                                    "· 高速自动同步"
+                                }))
+                            }),
                     )
                     .child(
                         row()
@@ -701,39 +797,45 @@ impl MyNoteApp {
         }
         p
     }
-    pub fn lock_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn lock_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         v_flex()
             .size_full()
             .bg(t::bg0())
             .text_color(t::fg())
-            .items_center()
-            .justify_center()
+            .child(self.render_minimal_titlebar(window, true, cx))
             .child(
                 v_flex()
-                    .w(px(392.))
-                    .p(px(24.))
-                    .bg(t::bg1())
-                    .rounded(px(15.))
-                    .gap(px(12.))
-                    .child(if self.config.local_path.is_some() {
-                        self.account_panel(cx).into_any_element()
-                    } else {
-                        let g = &self.guard;
+                    .flex_1()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .child(
                         v_flex()
+                            .w(px(392.))
+                            .p(px(24.))
+                            .bg(t::bg1())
+                            .rounded(px(15.))
                             .gap(px(12.))
-                            .child(section_h3("解锁已有笔记库"))
-                            .child(section_hint(&g.message))
-                            .child(g.input("pass"))
-                            .child(
-                                h_flex()
-                                    .gap(px(8.))
-                                    .child(g.button("解锁", Cmd::Unlock, true, cx))
-                                    .child(g.button("切换笔记库", Cmd::Switch, false, cx)),
-                            )
-                            .child(g.input("new"))
-                            .child(g.button("使用恢复密钥", Cmd::Recover, false, cx))
-                            .into_any_element()
-                    }),
+                            .child(if self.config.local_path.is_some() {
+                                self.account_panel(cx).into_any_element()
+                            } else {
+                                let g = &self.guard;
+                                v_flex()
+                                    .gap(px(12.))
+                                    .child(section_h3("解锁已有笔记库"))
+                                    .child(section_hint(&g.message))
+                                    .child(g.input("pass"))
+                                    .child(
+                                        h_flex()
+                                            .gap(px(8.))
+                                            .child(g.button("解锁", Cmd::Unlock, true, cx))
+                                            .child(g.button("切换笔记库", Cmd::Switch, false, cx)),
+                                    )
+                                    .child(g.input("new"))
+                                    .child(g.button("使用恢复密钥", Cmd::Recover, false, cx))
+                                    .into_any_element()
+                            }),
+                    ),
             )
             .into_any_element()
     }

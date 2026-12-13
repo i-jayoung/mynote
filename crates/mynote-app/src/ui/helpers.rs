@@ -41,6 +41,13 @@ pub fn section_hint(text: &str) -> impl IntoElement {
 }
 
 pub fn code_box(text: String) -> impl IntoElement {
+    let mono_font = if cfg!(target_os = "macos") {
+        "Menlo"
+    } else if cfg!(windows) {
+        "Consolas"
+    } else {
+        "monospace"
+    };
     div()
         .w_full()
         .min_w(px(0.))
@@ -50,6 +57,7 @@ pub fn code_box(text: String) -> impl IntoElement {
         .border_1()
         .border_color(t::line())
         .overflow_hidden()
+        .font_family(mono_font)
         .text_size(px(11.5))
         .line_height(px(18.))
         .text_color(t::fg2())

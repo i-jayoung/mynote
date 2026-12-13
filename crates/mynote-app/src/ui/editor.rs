@@ -16,6 +16,8 @@ use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::text::TextView;
 use gpui_component::{h_flex, v_flex, Icon, IconName, Sizable as _};
 use gpui_kit_assets::IconName as LucideIcon;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
 impl MyNoteApp {
@@ -91,10 +93,15 @@ impl MyNoteApp {
         };
 
         let md_source: SharedString = note.map(|n| n.body.clone()).unwrap_or_default().into();
+        let md_hash = {
+            let mut hasher = DefaultHasher::new();
+            md_source.as_ref().hash(&mut hasher);
+            hasher.finish()
+        };
         let md_id: SharedString = format!(
-            "md-preview-{}-{}",
+            "md-preview-{}-{:x}",
             note.map(|n| n.id.as_str()).unwrap_or("none"),
-            md_source.len()
+            md_hash
         )
         .into();
 
@@ -204,36 +211,38 @@ impl MyNoteApp {
                                     ),
                             )
                         })
-                        .child(
-                            div()
-                                .id("btn-pin")
-                                .w(px(30.))
-                                .h(px(30.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(7.))
-                                .when(pinned, |b| {
-                                    b.bg(t::amber_bg())
-                                        .text_color(t::amber())
-                                        .hover(|h| h.bg(t::amber_bg_hover()))
-                                        .active(|a| a.bg(t::bg4()))
-                                })
-                                .when(!pinned, |b| {
-                                    b.text_color(t::fg3())
-                                        .hover(|h| h.bg(t::bg3()).text_color(t::fg()))
-                                        .active(|a| a.bg(t::bg4()))
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx)))
-                                .child(Icon::new(IconName::Star).xsmall())
-                                .with_animation(
-                                    pin_anim_id,
-                                    Animation::new(Duration::from_millis(220))
-                                        .with_easing(ease_out_cubic),
-                                    |el, d| el.opacity(0.55 + 0.45 * d),
-                                ),
-                        )
+                        .when(!in_trash, |s2| {
+                            s2.child(
+                                div()
+                                    .id("btn-pin")
+                                    .w(px(30.))
+                                    .h(px(30.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(7.))
+                                    .when(pinned, |b| {
+                                        b.bg(t::amber_bg())
+                                            .text_color(t::amber())
+                                            .hover(|h| h.bg(t::amber_bg_hover()))
+                                            .active(|a| a.bg(t::bg4()))
+                                    })
+                                    .when(!pinned, |b| {
+                                        b.text_color(t::fg3())
+                                            .hover(|h| h.bg(t::bg3()).text_color(t::fg()))
+                                            .active(|a| a.bg(t::bg4()))
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx)))
+                                    .child(Icon::new(IconName::Star).xsmall())
+                                    .with_animation(
+                                        pin_anim_id,
+                                        Animation::new(Duration::from_millis(220))
+                                            .with_easing(ease_out_cubic),
+                                        |el, d| el.opacity(0.55 + 0.45 * d),
+                                    ),
+                            )
+                        })
                         .child(
                             div()
                                 .id("btn-focus")
@@ -460,9 +469,11 @@ impl MyNoteApp {
                 let fmt_anim_id: SharedString = format!("fmt-bar-{}", self.mode_switch_seq).into();
                 s.child(
                     h_flex()
-                        .h(px(34.))
+                        .min_h(px(34.))
                         .flex_shrink_0()
+                        .flex_wrap()
                         .px(px(16.))
+                        .py(px(3.))
                         .gap(px(3.))
                         .items_center()
                         .bg(t::bg1())
@@ -683,28 +694,36 @@ impl MyNoteApp {
                                     .child(
                                         div()
                                             .id(("note-tag-name", i))
-                                            .cursor_pointer()
-                                            .hover(|h| h.text_color(t::amber()))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.open_tag_dialog(
-                                                    TagDialogMode::RenameGlobal(t_ren.clone()),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }))
+                                            .when(!in_trash, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(|h| h.text_color(t::amber()))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.open_tag_dialog(
+                                                                TagDialogMode::RenameGlobal(
+                                                                    t_ren.clone(),
+                                                                ),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                            })
                                             .child(format!("#{}", tg)),
                                     )
-                                    .child(
-                                        div()
-                                            .id(("rm-tag", i))
-                                            .text_color(t::fg3())
-                                            .hover(|h| h.text_color(t::red()))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.remove_tag_from_active(&t_rm, cx);
-                                            }))
-                                            .child("×"),
-                                    );
+                                    .when(!in_trash, |pill_row| {
+                                        pill_row.child(
+                                            div()
+                                                .id(("rm-tag", i))
+                                                .text_color(t::fg3())
+                                                .hover(|h| h.text_color(t::red()))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.remove_tag_from_active(&t_rm, cx);
+                                                }))
+                                                .child("×"),
+                                        )
+                                    });
                                 if is_new_tag {
                                     let tag_anim_id: SharedString = format!("new-tag-{}", tg).into();
                                     pill.with_animation(
@@ -803,6 +822,9 @@ impl MyNoteApp {
                                                                      ev: &MouseDownEvent,
                                                                      _,
                                                                      cx| {
+                                                                        if this.is_trash_view() {
+                                                                            return;
+                                                                        }
                                                                         cx.stop_propagation();
                                                                         if this
                                                                             .folder_dropdown
@@ -867,20 +889,22 @@ impl MyNoteApp {
                                                         )
                                                     })
                                                     .children(tag_pills)
-                                                    .child(
-                                                        div()
-                                                            .w(px(108.))
-                                                            .rounded(px(6.))
-                                                            .border_1()
-                                                            .border_color(t::line())
-                                                            .bg(t::bg1())
-                                                            .child(
-                                                                Input::new(&self.tag_input)
-                                                                    .xsmall()
-                                                                    .appearance(false)
-                                                                    .bordered(false),
-                                                            ),
-                                                            ),
+                                                    .when(!in_trash, |meta_row| {
+                                                        meta_row.child(
+                                                            div()
+                                                                .w(px(108.))
+                                                                .rounded(px(6.))
+                                                                .border_1()
+                                                                .border_color(t::line())
+                                                                .bg(t::bg1())
+                                                                .child(
+                                                                    Input::new(&self.tag_input)
+                                                                        .xsmall()
+                                                                        .appearance(false)
+                                                                        .bordered(false),
+                                                                ),
+                                                        )
+                                                    }),
                                                     ),
                                             )
                                             .child(

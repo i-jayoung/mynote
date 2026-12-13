@@ -138,6 +138,12 @@ impl SecureStore {
                 "父路径不是目录"
             );
         }
+        ensure!(
+            entries
+                .get(p)
+                .is_none_or(|x| x.blob.is_none() == data.is_none()),
+            "文件与目录冲突"
+        );
         let entry = if let Some(data) = data {
             let tag = self.keys.fingerprint(data);
             if entries.get(p).is_some_and(|e| e.tag == tag) {
@@ -155,12 +161,6 @@ impl SecureStore {
                 tag: String::new(),
             }
         };
-        ensure!(
-            entries
-                .get(p)
-                .is_none_or(|x| x.blob.is_none() == data.is_none()),
-            "文件与目录冲突"
-        );
         entries.insert(p.into(), entry);
         Ok(())
     }
@@ -193,7 +193,10 @@ impl SecureStore {
     }
     fn replace(&mut self, tree: &Tree) -> Result<()> {
         let mut next = self.entries.clone();
-        next.retain(|p, _| tree.contains_key(p));
+        next.retain(|p, e| {
+            tree.get(p)
+                .is_some_and(|data| data.is_none() == e.blob.is_none())
+        });
         for (p, data) in tree {
             self.put(&mut next, p, data.as_deref())?;
         }
@@ -211,7 +214,7 @@ impl Vault {
     }
     pub fn lock(&self) {
         if let Some(m) = &self.secure {
-            *m.lock().unwrap() = None;
+            *m.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
     pub fn open_cache(path: &Path, mut keys: KeyManager) -> Result<Self> {
@@ -246,7 +249,12 @@ impl Vault {
         Ok(())
     }
     pub(crate) fn with_store<T>(&self, f: impl FnOnce(&mut SecureStore) -> Result<T>) -> Result<T> {
-        let mut guard = self.secure.as_ref().context("不是安全库")?.lock().unwrap();
+        let mut guard = self
+            .secure
+            .as_ref()
+            .context("不是安全库")?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         f(guard.as_mut().context("VAULT_LOCKED")?)
     }
     pub fn with_keys<T>(&self, f: impl FnOnce(&KeyManager) -> Result<T>) -> Result<T> {
@@ -514,7 +522,10 @@ impl Vault {
             );
         }
         if self.secure() {
-            return self.replace_secure(new);
+            return self.with_store(|s| {
+                ensure!(&s.export()? == old, "本地文件已变化，等待重试");
+                s.replace(new)
+            });
         }
         ensure!(&self.export_tree()? == old, "本地文件已变化，等待重试");
         let apply = |from: &Tree, to: &Tree| -> Result<()> {

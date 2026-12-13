@@ -229,7 +229,9 @@ impl Remote for Cloud {
             return Ok(());
         }
         let count = v.iter().filter(|p| p.0.object == op.object).count();
-        anyhow::ensure!(count as i64 == op.base, "stale");
+        if count as i64 != op.base {
+            return Err(crate::client::ConflictError.into());
+        }
         let mut o = op.clone();
         o.seq = v.len() as i64 + 1;
         v.push((o, bytes.to_owned()));
@@ -524,6 +526,110 @@ fn damaged_inbox_refetches_after_restart() -> Result<()> {
     assert_eq!(
         b.read().unwrap().export_tree()?,
         a.read().unwrap().export_tree()?
+    );
+    Ok(())
+}
+
+#[test]
+fn concurrent_non_overlapping_edits_three_way_merge_without_conflict() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let (key, _) = KeyManager::create(VaultMode::Secure, "unit-test-passphrase")?;
+    let id = key.header.id.clone();
+    let p = t.path().join("win");
+    let q = t.path().join("mac");
+    let base_md = "---\nid: note-merge-1\ntitle: Roadmap\ncreated: 2026-01-01T00:00:00.000Z\nupdated: 2026-01-01T00:00:00.000Z\npinned: false\nsource: user\ntags:\n- plan\n---\n\n# Section 1\nOld line A\n\n# Section 2\nMiddle unchanged\n\n# Section 3\nOld line B\n";
+    let a = RwLock::new(Vault::create_secure(
+        &p,
+        key.header.unlock("unit-test-passphrase")?,
+        &Tree::from([("Roadmap.md".to_owned(), Some(base_md.as_bytes().to_vec()))]),
+    )?);
+    let b = RwLock::new(Vault::create_secure(&q, key, &Tree::new())?);
+    let cloud = Cloud::default();
+    let mut x = SyncEngine::open(&t.path().join("x.db"), &id)?;
+    let mut y = SyncEngine::open(&t.path().join("y.db"), &id)?;
+
+    // Initial sync: both devices share the exact base revision.
+    assert_eq!(x.run(&a, &p, &cloud, false)?.sent, 1);
+    assert!(y.run(&b, &q, &cloud, false)?.changed);
+
+    // Device A edits Section 1 and adds tag `win`.
+    let win_md = "---\nid: note-merge-1\ntitle: Roadmap\ncreated: 2026-01-01T00:00:00.000Z\nupdated: 2026-01-02T00:00:00.000Z\npinned: true\nsource: user\ntags:\n- plan\n- win\n---\n\n# Section 1\nWindows updated line A\n\n# Section 2\nMiddle unchanged\n\n# Section 3\nOld line B\n";
+    a.read().unwrap().replace_secure(&Tree::from([(
+        "Roadmap.md".to_owned(),
+        Some(win_md.as_bytes().to_vec()),
+    )]))?;
+
+    // Device B edits Section 3 and adds tag `mac` before pulling Device A's edit.
+    let mac_md = "---\nid: note-merge-1\ntitle: Roadmap\ncreated: 2026-01-01T00:00:00.000Z\nupdated: 2026-01-03T00:00:00.000Z\npinned: false\nsource: user\ntags:\n- plan\n- mac\n---\n\n# Section 1\nOld line A\n\n# Section 2\nMiddle unchanged\n\n# Section 3\nmacOS updated line B\n";
+    b.read().unwrap().replace_secure(&Tree::from([(
+        "Roadmap.md".to_owned(),
+        Some(mac_md.as_bytes().to_vec()),
+    )]))?;
+
+    // Device A pushes first.
+    assert_eq!(x.run(&a, &p, &cloud, false)?.sent, 1);
+    // Device B pulls + 3-way merges + pushes merged note in one run with ZERO conflicts!
+    let rep_b = y.run(&b, &q, &cloud, false)?;
+    assert_eq!(rep_b.conflicts, 0);
+    assert_eq!(rep_b.sent, 1);
+    // Device A pulls the clean merged result.
+    let rep_a = x.run(&a, &p, &cloud, false)?;
+    assert_eq!(rep_a.conflicts, 0);
+    assert!(rep_a.changed);
+
+    assert_eq!(
+        a.read().unwrap().export_tree()?,
+        b.read().unwrap().export_tree()?
+    );
+    let note = a.read().unwrap().get_note("note-merge-1")?;
+    assert!(note.pinned);
+    assert!(note.tags.iter().any(|t| t == "plan"));
+    assert!(note.tags.iter().any(|t| t == "win"));
+    assert!(note.tags.iter().any(|t| t == "mac"));
+    assert!(note.body.contains("Windows updated line A"));
+    assert!(note.body.contains("macOS updated line B"));
+    Ok(())
+}
+
+#[test]
+fn overlapping_same_line_edit_still_preserves_conflict_copy() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let (key, _) = KeyManager::create(VaultMode::Secure, "unit-test-passphrase")?;
+    let id = key.header.id.clone();
+    let p = t.path().join("win");
+    let q = t.path().join("mac");
+    let base_md = "---\nid: note-conflict-1\ntitle: Shared\ncreated: 2026-01-01T00:00:00.000Z\nupdated: 2026-01-01T00:00:00.000Z\npinned: false\nsource: user\n---\n\nSame line\n";
+    let a = RwLock::new(Vault::create_secure(
+        &p,
+        key.header.unlock("unit-test-passphrase")?,
+        &Tree::from([("Shared.md".to_owned(), Some(base_md.as_bytes().to_vec()))]),
+    )?);
+    let b = RwLock::new(Vault::create_secure(&q, key, &Tree::new())?);
+    let cloud = Cloud::default();
+    let mut x = SyncEngine::open(&t.path().join("x.db"), &id)?;
+    let mut y = SyncEngine::open(&t.path().join("y.db"), &id)?;
+    x.run(&a, &p, &cloud, false)?;
+    y.run(&b, &q, &cloud, false)?;
+
+    let win_md = base_md.replace("Same line", "Windows version");
+    let mac_md = base_md.replace("Same line", "macOS version");
+    a.read().unwrap().replace_secure(&Tree::from([(
+        "Shared.md".to_owned(),
+        Some(win_md.as_bytes().to_vec()),
+    )]))?;
+    b.read().unwrap().replace_secure(&Tree::from([(
+        "Shared.md".to_owned(),
+        Some(mac_md.as_bytes().to_vec()),
+    )]))?;
+
+    x.run(&a, &p, &cloud, false)?;
+    let rep_b = y.run(&b, &q, &cloud, false)?;
+    assert_eq!(rep_b.conflicts, 1);
+    x.run(&a, &p, &cloud, false)?;
+    assert_eq!(a.read().unwrap().export_tree()?.len(), 2);
+    assert_eq!(
+        a.read().unwrap().export_tree()?,
+        b.read().unwrap().export_tree()?
     );
     Ok(())
 }

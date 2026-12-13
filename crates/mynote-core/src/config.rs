@@ -5,31 +5,67 @@ use std::fs;
 use std::path::PathBuf;
 
 fn def_quick_capture() -> String {
-    "alt-q".into()
+    if cfg!(target_os = "macos") {
+        "ctrl-alt-q".into()
+    } else {
+        "alt-q".into()
+    }
 }
 fn def_toggle_window() -> String {
-    "alt-e".into()
+    if cfg!(target_os = "macos") {
+        "ctrl-alt-e".into()
+    } else {
+        "alt-e".into()
+    }
 }
 fn def_new_note() -> String {
-    "ctrl-n".into()
+    if cfg!(target_os = "macos") {
+        "cmd-n".into()
+    } else {
+        "ctrl-n".into()
+    }
 }
 fn def_open_palette() -> String {
-    "ctrl-k".into()
+    if cfg!(target_os = "macos") {
+        "cmd-k".into()
+    } else {
+        "ctrl-k".into()
+    }
 }
 fn def_cycle_mode() -> String {
-    "ctrl-e".into()
+    if cfg!(target_os = "macos") {
+        "cmd-e".into()
+    } else {
+        "ctrl-e".into()
+    }
 }
 fn def_toggle_focus() -> String {
-    "ctrl-\\".into()
+    if cfg!(target_os = "macos") {
+        "cmd-\\".into()
+    } else {
+        "ctrl-\\".into()
+    }
 }
 fn def_open_settings() -> String {
-    "ctrl-,".into()
+    if cfg!(target_os = "macos") {
+        "cmd-,".into()
+    } else {
+        "ctrl-,".into()
+    }
 }
 fn def_save_now() -> String {
-    "ctrl-s".into()
+    if cfg!(target_os = "macos") {
+        "cmd-s".into()
+    } else {
+        "ctrl-s".into()
+    }
 }
 fn def_encrypt_note() -> String {
-    "ctrl-shift-s".into()
+    if cfg!(target_os = "macos") {
+        "cmd-shift-s".into()
+    } else {
+        "ctrl-shift-s".into()
+    }
 }
 fn def_next_note() -> String {
     "alt-down".into()
@@ -354,15 +390,56 @@ impl ShortcutConfig {
     }
 }
 
-/// Normalizes a user-typed shortcut like `"Ctrl+Shift+Space"` or `"alt down"`
-/// into GPUI canonical keybinding syntax (`"ctrl-shift-space"`, `"alt-down"`).
+/// Normalizes a user-typed shortcut like `"Ctrl+Shift+Space"`, `"⌘⇧S"`, or `"alt down"`
+/// into GPUI canonical keybinding syntax (`"ctrl-shift-space"`, `"shift-cmd-s"` / `"ctrl-alt-q"`, `"alt-down"`).
 pub fn normalize_shortcut(raw: &str) -> Result<String> {
-    let tokens: Vec<String> = raw
-        .trim()
-        .split(|c: char| c == '+' || c == '-' || c.is_whitespace())
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("快捷键不能为空"));
+    }
+
+    // Preserve a trailing literal `-` or `+` main key (e.g., `"ctrl--"` or `"cmd++"`).
+    let (body, trailing_key): (&str, Option<&str>) = if trimmed == "-" || trimmed == "+" {
+        ("", Some(trimmed))
+    } else if let Some(prefix) = trimmed.strip_suffix("--") {
+        (prefix, Some("-"))
+    } else if let Some(prefix) = trimmed.strip_suffix("+-") {
+        (prefix, Some("-"))
+    } else if let Some(prefix) = trimmed.strip_suffix(" -") {
+        (prefix, Some("-"))
+    } else if let Some(prefix) = trimmed.strip_suffix("++") {
+        (prefix, Some("+"))
+    } else if let Some(prefix) = trimmed.strip_suffix("-+") {
+        (prefix, Some("+"))
+    } else if let Some(prefix) = trimmed.strip_suffix(" +") {
+        (prefix, Some("+"))
+    } else {
+        (trimmed, None)
+    };
+
+    let mut tokens: Vec<String> = Vec::new();
+    for seg in body.split(|c: char| c == '+' || c == '-' || c.is_whitespace()) {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        // Expand compact macOS modifier symbols like `"⌘⇧S"` into individual tokens.
+        let mut rest = seg;
+        while let Some(ch) = rest.chars().next() {
+            if matches!(ch, '⌘' | '⌥' | '⌃' | '⇧') {
+                tokens.push(ch.to_string());
+                rest = &rest[ch.len_utf8()..];
+            } else {
+                break;
+            }
+        }
+        if !rest.is_empty() {
+            tokens.push(rest.to_lowercase());
+        }
+    }
+    if let Some(tk) = trailing_key {
+        tokens.push(tk.to_string());
+    }
 
     if tokens.is_empty() {
         return Err(anyhow!("快捷键不能为空"));
@@ -376,10 +453,17 @@ pub fn normalize_shortcut(raw: &str) -> Result<String> {
 
     for tok in tokens {
         match tok.as_str() {
-            "ctrl" | "control" => ctrl = true,
-            "alt" | "option" => alt = true,
-            "shift" => shift = true,
-            "cmd" | "super" | "win" | "meta" => meta = true,
+            "ctrl" | "control" | "⌃" => ctrl = true,
+            "alt" | "option" | "⌥" => alt = true,
+            "shift" | "⇧" => shift = true,
+            "cmd" | "command" | "super" | "win" | "meta" | "platform" | "⌘" => meta = true,
+            "secondary" => {
+                if cfg!(target_os = "macos") {
+                    meta = true;
+                } else {
+                    ctrl = true;
+                }
+            }
             other => {
                 let mapped = match other {
                     "arrowup" | "↑" => "up".to_string(),
@@ -387,11 +471,13 @@ pub fn normalize_shortcut(raw: &str) -> Result<String> {
                     "arrowleft" | "←" => "left".to_string(),
                     "arrowright" | "→" => "right".to_string(),
                     "esc" => "escape".to_string(),
-                    "return" => "enter".to_string(),
+                    "return" | "↩" => "enter".to_string(),
                     "comma" => ",".to_string(),
                     "period" => ".".to_string(),
                     "backslash" => "\\".to_string(),
                     "slash" => "/".to_string(),
+                    "minus" => "-".to_string(),
+                    "plus" => "+".to_string(),
                     _ => other.to_string(),
                 };
                 if key.is_some() {
@@ -420,24 +506,85 @@ pub fn normalize_shortcut(raw: &str) -> Result<String> {
     Ok(parts.join("-"))
 }
 
-/// Formats `"ctrl-shift-space"` -> `"Ctrl Shift Space"` for UI badges.
+/// Formats canonical GPUI shortcut syntax for UI badges on the current OS.
+/// - Windows/Linux: `"ctrl-shift-s"` -> `"Ctrl Shift S"`, `"cmd-n"` -> `"Win N"`
+/// - macOS: `"cmd-shift-s"` -> `"⇧⌘S"`, `"alt-down"` -> `"⌥↓"`, `"ctrl-alt-q"` -> `"⌃⌥Q"`
 pub fn format_shortcut_display(canonical: &str) -> String {
-    canonical
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .map(|part| match part {
-            "ctrl" => "Ctrl".to_string(),
-            "alt" => "Alt".to_string(),
-            "shift" => "Shift".to_string(),
-            "cmd" => "Win".to_string(),
+    format_shortcut_display_for(canonical, cfg!(target_os = "macos"))
+}
+
+/// Formats canonical GPUI shortcut syntax for UI badges on a specific platform (`is_macos`).
+pub fn format_shortcut_display_for(canonical: &str, is_macos: bool) -> String {
+    let trimmed = canonical.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    // Preserve a trailing literal `-` key (e.g., `"ctrl--"`).
+    let (head, literal_dash) = if trimmed == "-" {
+        ("", true)
+    } else if let Some(prefix) = trimmed.strip_suffix("--") {
+        (prefix, true)
+    } else {
+        (trimmed, false)
+    };
+
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut cmd = false;
+    let mut main_key: Option<String> = None;
+
+    for raw in head.split('-').filter(|s| !s.is_empty()) {
+        match raw.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" | "option" => alt = true,
+            "shift" => shift = true,
+            "cmd" | "command" | "super" | "win" | "meta" | "platform" => cmd = true,
+            "secondary" => {
+                if is_macos {
+                    cmd = true;
+                } else {
+                    ctrl = true;
+                }
+            }
+            other => main_key = Some(other.to_string()),
+        }
+    }
+    if literal_dash {
+        main_key = Some("-".to_string());
+    }
+
+    let fmt_key = |k: &str| -> String {
+        match k {
             "space" => "Space".to_string(),
             "up" => "↑".to_string(),
             "down" => "↓".to_string(),
             "left" => "←".to_string(),
             "right" => "→".to_string(),
-            "enter" => "Enter".to_string(),
+            "enter" => {
+                if is_macos {
+                    "↩".to_string()
+                } else {
+                    "Enter".to_string()
+                }
+            }
             "escape" => "Esc".to_string(),
-            s if s.len() == 1 => s.to_uppercase(),
+            "backspace" => {
+                if is_macos {
+                    "⌫".to_string()
+                } else {
+                    "Backspace".to_string()
+                }
+            }
+            "tab" => {
+                if is_macos {
+                    "⇥".to_string()
+                } else {
+                    "Tab".to_string()
+                }
+            }
+            s if s.chars().count() == 1 => s.to_uppercase(),
             s => {
                 let mut ch = s.chars();
                 match ch.next() {
@@ -445,9 +592,55 @@ pub fn format_shortcut_display(canonical: &str) -> String {
                     None => String::new(),
                 }
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+        }
+    };
+
+    if is_macos {
+        // Apple HIG standard modifier order: Control (⌃), Option (⌥), Shift (⇧), Command (⌘)
+        let mut mods = String::new();
+        if ctrl {
+            mods.push('⌃');
+        }
+        if alt {
+            mods.push('⌥');
+        }
+        if shift {
+            mods.push('⇧');
+        }
+        if cmd {
+            mods.push('⌘');
+        }
+        if let Some(k) = main_key {
+            let disp = fmt_key(&k);
+            if mods.is_empty() {
+                disp
+            } else if disp.chars().count() > 1 {
+                format!("{mods} {disp}")
+            } else {
+                format!("{mods}{disp}")
+            }
+        } else {
+            mods
+        }
+    } else {
+        let mut parts = Vec::new();
+        if ctrl {
+            parts.push("Ctrl".to_string());
+        }
+        if alt {
+            parts.push("Alt".to_string());
+        }
+        if shift {
+            parts.push("Shift".to_string());
+        }
+        if cmd {
+            parts.push("Win".to_string());
+        }
+        if let Some(k) = main_key {
+            parts.push(fmt_key(&k));
+        }
+        parts.join(" ")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -553,7 +746,7 @@ impl AppConfig {
         static REFS: std::sync::LazyLock<
             std::sync::Mutex<std::collections::HashMap<[u8; 32], String>>,
         > = std::sync::LazyLock::new(Default::default);
-        let mut refs = REFS.lock().unwrap();
+        let mut refs = REFS.lock().unwrap_or_else(|e| e.into_inner());
         let mut changed = false;
         let mut fields = vec![&mut self.api_token];
         for c in self.profiles.values_mut().chain([&mut self.backup]) {
@@ -655,22 +848,42 @@ mod tests {
         assert_eq!(normalize_shortcut("alt ↑").unwrap(), "alt-up");
         assert_eq!(normalize_shortcut("CTRL + N").unwrap(), "ctrl-n");
         assert_eq!(normalize_shortcut("Ctrl+Shift+S").unwrap(), "ctrl-shift-s");
+        assert_eq!(normalize_shortcut("⌘⇧S").unwrap(), "shift-cmd-s");
+        assert_eq!(normalize_shortcut("ctrl--").unwrap(), "ctrl--");
+        assert_eq!(normalize_shortcut("cmd++").unwrap(), "cmd-+");
         assert_eq!(
-            format_shortcut_display("ctrl-shift-space"),
+            format_shortcut_display_for("ctrl-shift-space", false),
             "Ctrl Shift Space"
         );
-        assert_eq!(format_shortcut_display("ctrl-shift-s"), "Ctrl Shift S");
-        assert_eq!(format_shortcut_display("alt-down"), "Alt ↓");
+        assert_eq!(
+            format_shortcut_display_for("ctrl-shift-s", false),
+            "Ctrl Shift S"
+        );
+        assert_eq!(format_shortcut_display_for("alt-down", false), "Alt ↓");
+        assert_eq!(format_shortcut_display_for("cmd-k", true), "⌘K");
+        assert_eq!(format_shortcut_display_for("shift-cmd-s", true), "⇧⌘S");
+        assert_eq!(format_shortcut_display_for("ctrl-alt-q", true), "⌃⌥Q");
+        assert_eq!(format_shortcut_display_for("alt-down", true), "⌥↓");
+        assert_eq!(
+            format_shortcut_display_for("cmd-shift-space", true),
+            "⇧⌘ Space"
+        );
+        assert_eq!(format_shortcut_display_for("cmd-enter", true), "⌘↩");
+        assert_eq!(format_shortcut_display_for("ctrl--", false), "Ctrl -");
         assert!(normalize_shortcut("ctrl+shift").is_err());
         assert!(normalize_shortcut("").is_err());
 
         let defaults = ShortcutConfig::default();
-        assert_eq!(defaults.quick_capture, "alt-q");
-        assert_eq!(defaults.toggle_window, "alt-e");
-        assert_eq!(defaults.encrypt_note, "ctrl-shift-s");
+        if cfg!(target_os = "macos") {
+            assert_eq!(defaults.quick_capture, "ctrl-alt-q");
+            assert_eq!(defaults.toggle_window, "ctrl-alt-e");
+            assert_eq!(defaults.encrypt_note, "cmd-shift-s");
+        } else {
+            assert_eq!(defaults.quick_capture, "alt-q");
+            assert_eq!(defaults.toggle_window, "alt-e");
+            assert_eq!(defaults.encrypt_note, "ctrl-shift-s");
+        }
         let parsed: ShortcutConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(parsed.quick_capture, "alt-q");
-        assert_eq!(parsed.toggle_window, "alt-e");
-        assert_eq!(parsed.encrypt_note, "ctrl-shift-s");
+        assert_eq!(parsed, defaults);
     }
 }

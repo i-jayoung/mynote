@@ -118,6 +118,32 @@ impl MyNoteApp {
                             );
                         }),
                     )
+                    .when(cfg!(target_os = "macos"), |el| {
+                        let ctx_id2 = n.id.clone();
+                        let ctx_title2 = n.title.clone();
+                        let ctx_folder2 = n.folder.clone();
+                        let ctx_fp2 = n.file_path.clone();
+                        el.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                if ev.modifiers.control {
+                                    cx.stop_propagation();
+                                    this.open_context_menu(
+                                        ContextMenuKind::Note {
+                                            note_id: ctx_id2.clone(),
+                                            title: ctx_title2.clone(),
+                                            pinned: ctx_pinned,
+                                            encrypted: ctx_encrypted,
+                                            folder: ctx_folder2.clone(),
+                                            file_path: ctx_fp2.clone(),
+                                        },
+                                        ev.position,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.close_context_menu(cx);
                         this.last_created_id = None;

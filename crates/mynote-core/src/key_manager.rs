@@ -113,9 +113,8 @@ impl Header {
             header: self.clone(),
             key: k,
         };
-        if self.generation > 0 {
-            keys.check_header(self)?;
-        }
+        ensure!(self.generation > 0, "密钥封装版本无效");
+        keys.check_header(self)?;
         Ok(keys)
     }
 }
@@ -168,15 +167,21 @@ impl KeyManager {
             h.id == self.header.id
                 && h.version == self.header.version
                 && h.mode == self.header.mode
-                && h.format == 1,
+                && h.format == 1
+                && h.generation > 0,
             "密钥封装不匹配"
         );
         let mut candidate = h.clone();
         let signature = std::mem::take(&mut candidate.signature);
-        ensure!(
-            self.fingerprint(&serde_json::to_vec(&candidate)?) == signature,
-            "密钥封装签名无效"
-        );
+        let expected = self.fingerprint(&serde_json::to_vec(&candidate)?);
+        let eq = expected.len() == signature.len()
+            && expected
+                .as_bytes()
+                .iter()
+                .zip(signature.as_bytes().iter())
+                .fold(0u8, |acc, (&a, &b)| acc | (a ^ b))
+                == 0;
+        ensure!(eq, "密钥封装签名无效");
         Ok(())
     }
     fn sub(&self, domain: &str) -> Zeroizing<[u8; 32]> {
@@ -223,6 +228,8 @@ impl KeyManager {
         ensure!(b.len() == 32, "无效的本机密钥");
         let mut key = Zeroizing::new([0; 32]);
         key.copy_from_slice(&b);
-        Ok(Self { header, key })
+        let keys = Self { header, key };
+        keys.check_header(&keys.header)?;
+        Ok(keys)
     }
 }

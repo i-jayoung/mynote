@@ -40,9 +40,8 @@ pub fn decrypt_into(data: &[u8], keys: &KeyManager, existing: &Tree) -> Result<T
         h.id == keys.header.id && h.mode == keys.header.mode && h.version == keys.header.version,
         "请用原库密码恢复到新库"
     );
-    if h.generation > 0 {
-        keys.check_header(&h)?;
-    }
+    ensure!(h.generation > 0, "快照头版本无效");
+    keys.check_header(&h)?;
     let raw = keys.open("backup", "tree", body)?;
     let (include_trash, mut tree): (bool, Tree) = if raw.first() == Some(&b'[') {
         serde_json::from_slice(&raw)?
@@ -125,15 +124,21 @@ pub fn prepare(mut tree: Tree, cfg: &BackupConfig, keys: &KeyManager) -> Result<
         tree.retain(|p, _| p != ".trash" && !p.starts_with(".trash/"));
     }
     let note_count = tree
-        .keys()
-        .filter(|p| !p.starts_with(".trash/") && p.ends_with(".md"))
+        .iter()
+        .filter(|(p, data)| {
+            data.is_some()
+                && !p.starts_with(".trash/")
+                && !p.starts_with("assets/")
+                && p.to_ascii_lowercase().ends_with(".md")
+        })
         .count();
+    let file_count = tree.values().filter(|v| v.is_some()).count();
     let fingerprint = keys.fingerprint(&Zeroizing::new(serde_json::to_vec(&tree)?));
     Ok(Package {
         data: encode_scope(keys, &tree, cfg.include_trash)?,
         fingerprint,
         note_count,
-        file_count: tree.len(),
+        file_count,
     })
 }
 pub fn upload(

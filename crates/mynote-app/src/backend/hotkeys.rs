@@ -22,7 +22,14 @@ pub fn parse_global_hotkey(spec: &str) -> Option<HotKey> {
             "ctrl" | "control" => mods |= Modifiers::CONTROL,
             "alt" | "option" => mods |= Modifiers::ALT,
             "shift" => mods |= Modifiers::SHIFT,
-            "cmd" | "super" | "win" | "meta" => mods |= Modifiers::META,
+            "cmd" | "command" | "super" | "win" | "meta" | "platform" => mods |= Modifiers::META,
+            "secondary" => {
+                if cfg!(target_os = "macos") {
+                    mods |= Modifiers::META;
+                } else {
+                    mods |= Modifiers::CONTROL;
+                }
+            }
             k => {
                 code = parse_key_code(k);
             }

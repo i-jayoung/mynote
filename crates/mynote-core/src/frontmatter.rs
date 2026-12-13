@@ -26,7 +26,7 @@ fn default_source() -> String {
 }
 
 pub fn parse_markdown(raw: &str) -> (Option<Frontmatter>, String) {
-    let normalized = raw.replace("\r\n", "\n");
+    let normalized = raw.strip_prefix('\u{feff}').unwrap_or(raw).replace("\r\n", "\n");
     if let Some(rest) = normalized.strip_prefix("---\n") {
         if let Some(end_idx) = rest.find("\n---\n") {
             let yaml_part = &rest[..end_idx];
@@ -119,23 +119,30 @@ pub fn normalized(raw: &str, path: &str, force: bool) -> Result<(String, String)
         if let Some((yaml, rest)) = body
             .strip_prefix("---\n")
             .and_then(|s| s.split_once("\n---\n"))
+            && let Ok(map) = serde_yaml::from_str::<serde_yaml::Mapping>(yaml)
         {
-            let map: serde_yaml::Mapping = serde_yaml::from_str(yaml)?;
             if let Some(s) = map.get("title").and_then(|x| x.as_str()) {
                 fallback.title = s.into();
             }
             if let Some(s) = map.get("id").and_then(|x| x.as_str()) {
-                fallback.id = s.into();
+                fallback.id = s.trim().into();
             }
             if let Some(s) = map.get("tags") {
-                fallback.tags = serde_yaml::from_value(s.clone())?;
+                if let Ok(list) = serde_yaml::from_value::<Vec<String>>(s.clone()) {
+                    fallback.tags = list;
+                } else if let Some(single) = s.as_str() {
+                    let trimmed = single.trim();
+                    if !trimmed.is_empty() {
+                        fallback.tags = vec![trimmed.to_string()];
+                    }
+                }
             }
             fallback.pinned = map.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
-            body = rest.to_owned();
+            body = rest.trim_start_matches('\n').to_owned();
         }
         fallback
     };
-    if force || fm.id.is_empty() {
+    if force || fm.id.trim().is_empty() {
         fm.id = crate::key_manager::id();
     }
     Ok((

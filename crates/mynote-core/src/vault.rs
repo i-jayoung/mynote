@@ -57,24 +57,20 @@ impl Vault {
             let _ = fs::create_dir_all(self.root.join(dir));
         }
 
-        let _ = self.create_note(CreateNoteInput {
-            title: Some("欢迎使用 MyNote".to_string()),
-            folder: Some("收件箱".to_string()),
-            pinned: Some(true),
-            source: Some("user".to_string()),
-            tags: Some(vec!["指南".to_string()]),
-            body: Some(
-                r#"MyNote 把每条笔记存成标准的 Markdown (`.md`) 文件，放在你指定的本地文件夹里。
+        let defaults = crate::ShortcutConfig::default();
+        let fmt = crate::format_shortcut_display;
+        let welcome_body = format!(
+            r#"MyNote 把每条笔记存成标准的 Markdown (`.md`) 文件，放在你指定的本地文件夹里。
 
 ## 常用快捷键
-- `Ctrl N` 新建笔记
-- `Alt Q` 全局快速记录（应用在后台也能呼出）
-- `Alt E` 全局显示 / 隐藏窗口
-- `Ctrl K` 命令面板与全局搜索
-- `Ctrl E` 切换编辑 / 分栏 / 预览
-- `Ctrl \` 专注模式，`Esc` 退出
-- `Ctrl Shift S` 加密 / 锁定当前笔记
-- `Alt ↑` / `Alt ↓` 切换上一条 / 下一条笔记
+- `{}` 新建笔记
+- `{}` 全局快速记录（应用在后台也能呼出）
+- `{}` 全局显示 / 隐藏窗口
+- `{}` 命令面板与全局搜索
+- `{}` 切换编辑 / 分栏 / 预览
+- `{}` 专注模式，`Esc` 退出
+- `{}` 加密 / 锁定当前笔记
+- `{}` / `{}` 切换上一条 / 下一条笔记
 
 ## 完整 Markdown 支持
 - [x] GFM 表格、任务列表、删除线、脚注[^1]
@@ -91,7 +87,7 @@ impl Vault {
 | MCP Server & Skill | 让 AI 助手直接读写、整理你的笔记 | 已就绪 |
 
 $$
-\text{知识} = \int \text{记录} \, dt
+\text{{知识}} = \int \text{{记录}} \, dt
 $$
 
 ```mermaid
@@ -102,9 +98,24 @@ flowchart LR
 ```
 
 [^1]: 你可以在任何外部编辑器修改这些 `.md` 文件，MyNote 会自动监听并刷新。
-"#
-                .to_string(),
-            ),
+"#,
+            fmt(&defaults.new_note),
+            fmt(&defaults.quick_capture),
+            fmt(&defaults.toggle_window),
+            fmt(&defaults.open_palette),
+            fmt(&defaults.cycle_mode),
+            fmt(&defaults.toggle_focus),
+            fmt(&defaults.encrypt_note),
+            fmt(&defaults.prev_note),
+            fmt(&defaults.next_note),
+        );
+        let _ = self.create_note(CreateNoteInput {
+            title: Some("欢迎使用 MyNote".to_string()),
+            folder: Some("收件箱".to_string()),
+            pinned: Some(true),
+            source: Some("user".to_string()),
+            tags: Some(vec!["指南".to_string()]),
+            body: Some(welcome_body),
         });
 
         let _ = self.create_note(CreateNoteInput {
@@ -213,9 +224,12 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             return Err(anyhow!("Note ID or title cannot be empty"));
         }
         let notes = self.scan_all_notes()?;
+        if let Some(exact) = notes.iter().position(|n| n.id == key) {
+            return Ok(notes.into_iter().nth(exact).unwrap());
+        }
         notes
             .into_iter()
-            .find(|n| n.id == key || (!n.title.is_empty() && n.title.eq_ignore_ascii_case(key)))
+            .find(|n| !n.title.is_empty() && n.title.eq_ignore_ascii_case(key))
             .ok_or_else(|| anyhow!("Note not found: {}", key))
     }
 
@@ -323,7 +337,18 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         self.mkdir(&target_dir)?;
 
         let title_or_folder_changed = note.title != old_title || note.folder != old_folder;
-        let new_path = if title_or_folder_changed {
+        let case_only_rename = title_or_folder_changed
+            && !self.secure()
+            && {
+                let candidate = target_dir.join(format!("{}.md", sanitize_filename(&note.title)));
+                candidate != old_path
+                    && candidate
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&old_path.to_string_lossy())
+            };
+        let new_path = if case_only_rename {
+            target_dir.join(format!("{}.md", sanitize_filename(&note.title)))
+        } else if title_or_folder_changed {
             let candidate = target_dir.join(format!("{}.md", sanitize_filename(&note.title)));
             if candidate == old_path {
                 old_path.clone()
@@ -344,10 +369,20 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             tags: note.tags.clone(),
             encrypted: note.encrypted,
         };
-        self.write_updated(&old_path, &new_path, &serialize_markdown(&fm, &note.body))?;
-
-        if new_path != old_path && self.exists(&old_path)? {
-            self.move_or_drop(&old_path, None)?;
+        let serialized = serialize_markdown(&fm, &note.body);
+        if case_only_rename {
+            let tmp = target_dir.join(format!(".mynote-case-{}.tmp", crate::key_manager::id()));
+            fs::rename(&old_path, &tmp)?;
+            if let Err(e) = fs::rename(&tmp, &new_path) {
+                let _ = fs::rename(&tmp, &old_path);
+                return Err(e.into());
+            }
+            self.write_updated(&new_path, &new_path, &serialized)?;
+        } else {
+            self.write_updated(&old_path, &new_path, &serialized)?;
+            if new_path != old_path && self.exists(&old_path)? {
+                self.move_or_drop(&old_path, None)?;
+            }
         }
 
         note.file_path = new_path.to_string_lossy().to_string();
@@ -449,7 +484,18 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         self.mkdir(&target_dir)?;
 
         let title_or_folder_changed = note.title != old_title || note.folder != old_folder;
-        let new_path = if title_or_folder_changed {
+        let case_only_rename = title_or_folder_changed
+            && !self.secure()
+            && {
+                let candidate = target_dir.join(format!("{}.md", sanitize_filename(&note.title)));
+                candidate != old_path
+                    && candidate
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&old_path.to_string_lossy())
+            };
+        let new_path = if case_only_rename {
+            target_dir.join(format!("{}.md", sanitize_filename(&note.title)))
+        } else if title_or_folder_changed {
             let candidate = target_dir.join(format!("{}.md", sanitize_filename(&note.title)));
             if candidate == old_path {
                 old_path.clone()
@@ -471,10 +517,20 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             tags: note.tags.clone(),
             encrypted: true,
         };
-        self.write_updated(&old_path, &new_path, &serialize_markdown(&fm, &ciphertext))?;
-
-        if new_path != old_path && self.exists(&old_path)? {
-            self.move_or_drop(&old_path, None)?;
+        let serialized = serialize_markdown(&fm, &ciphertext);
+        if case_only_rename {
+            let tmp = target_dir.join(format!(".mynote-case-{}.tmp", crate::key_manager::id()));
+            fs::rename(&old_path, &tmp)?;
+            if let Err(e) = fs::rename(&tmp, &new_path) {
+                let _ = fs::rename(&tmp, &old_path);
+                return Err(e.into());
+            }
+            self.write_updated(&new_path, &new_path, &serialized)?;
+        } else {
+            self.write_updated(&old_path, &new_path, &serialized)?;
+            if new_path != old_path && self.exists(&old_path)? {
+                self.move_or_drop(&old_path, None)?;
+            }
         }
 
         note.body = plain_body;
@@ -756,19 +812,44 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         if old_norm.is_empty() || new_norm.is_empty() {
             return Err(anyhow!("Folder path cannot be empty"));
         }
+        if old_norm == new_norm {
+            return Ok(new_norm);
+        }
         let src = self.safe_join(&old_norm)?;
         let dst = self.safe_join(&new_norm)?;
         if !self.exists(&src)? {
             return Err(anyhow!("Folder not found: {}", old_norm));
         }
-        if self.exists(&dst)? {
+        if !self.secure() && !src.is_dir() {
+            return Err(anyhow!("Not a folder: {}", old_norm));
+        }
+        let old_lower = old_norm.to_ascii_lowercase();
+        let new_lower = new_norm.to_ascii_lowercase();
+        let is_sub = new_norm.starts_with(&format!("{old_norm}/"))
+            || ((cfg!(windows) || cfg!(target_os = "macos"))
+                && new_lower.starts_with(&format!("{old_lower}/")));
+        anyhow::ensure!(!is_sub, "不能移入子目录");
+
+        let case_only = !self.secure()
+            && (cfg!(windows) || cfg!(target_os = "macos"))
+            && old_lower == new_lower;
+        if !case_only && self.exists(&dst)? {
             return Err(anyhow!("Target folder already exists: {}", new_norm));
         }
         if let Some(parent) = dst.parent() {
             self.mkdir(parent)?;
         }
-        anyhow::ensure!(!dst.starts_with(&src), "不能移入子目录");
-        self.move_or_drop(&src, Some(&dst))?;
+        if case_only {
+            let parent = src.parent().unwrap_or(&self.root);
+            let tmp = parent.join(format!(".mynote-ren-{}", crate::key_manager::id()));
+            fs::rename(&src, &tmp)?;
+            if let Err(e) = fs::rename(&tmp, &dst) {
+                let _ = fs::rename(&tmp, &src);
+                return Err(e.into());
+            }
+        } else {
+            self.move_or_drop(&src, Some(&dst))?;
+        }
         Ok(new_norm)
     }
 
@@ -870,19 +951,30 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
     pub fn save_asset(&self, filename: &str, bytes: &[u8]) -> Result<String> {
         let assets_dir = self.root.join("assets");
         self.mkdir(&assets_dir)?;
-        let ext = Path::new(filename)
+        let ext_raw: String = Path::new(filename)
             .extension()
             .and_then(|s| s.to_str())
-            .unwrap_or("png");
-        let name = format!(
-            "{}_{}.{}",
-            Utc::now().format("%Y%m%d_%H%M%S"),
-            &new_id()[..4],
-            ext
-        );
-        let dst = assets_dir.join(&name);
-        self.write_file(&dst, bytes)?;
-        Ok(format!("assets/{}", name))
+            .unwrap_or("png")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(16)
+            .collect();
+        let ext = if ext_raw.is_empty() {
+            "png".to_string()
+        } else {
+            ext_raw.to_ascii_lowercase()
+        };
+        let ts = Utc::now().format("%Y%m%d_%H%M%S");
+        for _ in 0..32 {
+            let suffix = &crate::key_manager::id()[..8];
+            let name = format!("{}_{}.{}", ts, suffix, ext);
+            let dst = assets_dir.join(&name);
+            if !self.exists(&dst)? {
+                self.write_file(&dst, bytes)?;
+                return Ok(format!("assets/{}", name));
+            }
+        }
+        Err(anyhow!("无法生成唯一的附件文件名"))
     }
 
     fn scan_all_notes(&self) -> Result<Vec<Note>> {
@@ -1039,7 +1131,14 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             match comp {
                 Component::Normal(seg) => {
                     let s = seg.to_string_lossy();
-                    if s.starts_with('.') || IGNORED_DIRS.contains(&s.as_ref()) {
+                    let lower = s.to_ascii_lowercase();
+                    if s.starts_with('.')
+                        || s.ends_with(['.', ' '])
+                        || s.contains([':', '\0', '*', '?', '"', '<', '>', '|'])
+                        || IGNORED_DIRS.iter().any(|d| *d == lower)
+                        || matches!(lower.as_str(), "vault.meta" | "index.enc")
+                        || is_windows_reserved_name(&s)
+                    {
                         return Err(anyhow!("Invalid folder segment: {}", s));
                     }
                     p.push(seg);
@@ -1092,19 +1191,51 @@ fn clean_tags(tags: Vec<String>) -> Vec<String> {
     out
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub fn sanitize_filename(title: &str) -> String {
     let cleaned: String = title
         .trim()
         .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
         .map(|c| match c {
-            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\n' | '\r' => '-',
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\n' | '\r' | '\t' => '-',
             _ => c,
         })
         .take(80)
         .collect();
-    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    let cleaned = cleaned.trim().trim_matches('.').trim().to_string();
     if cleaned.is_empty() {
         "无标题".to_string()
+    } else if is_windows_reserved_name(&cleaned) {
+        format!("_{cleaned}")
     } else {
         cleaned
     }

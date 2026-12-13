@@ -734,9 +734,11 @@ async fn sse_events(
         .map(|tx| tx.subscribe());
     check_auth(&state, &headers, q.token.as_deref()).map_err(|(code, _)| code)?;
     let stream = BroadcastStream::new(rx)
-        .take_while(
-            |msg| matches!(msg,Ok(ev) if ev.kind!="vault_locked" && ev.kind!="vault_changed"),
-        )
+        .take_while(|msg| match msg {
+            Ok(ev) => ev.kind != "vault_locked" && ev.kind != "vault_changed",
+            // Keep the SSE stream alive if a burst caused broadcast lag.
+            Err(_) => true,
+        })
         .filter_map(|msg| match msg {
             Ok(ev) => {
                 let data = serde_json::to_string(&ev).unwrap_or_default();
@@ -830,6 +832,7 @@ mod lock_tests {
             hotkey_rx: Default::default(),
             hotkey_reload_tx: Default::default(),
             tray_rx: Default::default(),
+            last_internal_write_ms: Default::default(),
         });
         spawn_api_server(state.clone());
         let tx = state.api_port_tx.lock().unwrap().as_ref().unwrap().clone();
@@ -903,6 +906,7 @@ mod lock_tests {
             hotkey_rx: Default::default(),
             hotkey_reload_tx: Default::default(),
             tray_rx: Default::default(),
+            last_internal_write_ms: Default::default(),
         });
         let rt = tokio::runtime::Runtime::new()?;
         let mcp = || {

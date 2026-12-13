@@ -31,8 +31,23 @@ fn main() {
             .build()
             .unwrap();
         for line in io::stdin().lock().lines().map_while(Result::ok) {
-            let Ok(req) = serde_json::from_str::<Value>(&line) else {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
                 continue;
+            }
+            let req = match serde_json::from_str::<Value>(trimmed) {
+                Ok(v) => v,
+                Err(e) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": { "code": -32700, "message": format!("Parse error: {}", e) }
+                        })
+                    );
+                    continue;
+                }
             };
             let response = (|| -> anyhow::Result<Option<Value>> {
                 let cfg = AppConfig::load()?;
@@ -59,10 +74,39 @@ fn main() {
             match response {
                 Ok(Some(v)) => println!("{v}"),
                 Ok(None) => (),
-                Err(e) => println!(
-                    "{}",
-                    serde_json::json!({"jsonrpc":"2.0","id":req.get("id"),"error":{"code":-32001,"message":if e.to_string()=="VAULT_LOCKED" {"VAULT_LOCKED"}else{"MyNote desktop unavailable or API disabled"}}})
-                ),
+                Err(e) => {
+                    let msg = if e.to_string() == "VAULT_LOCKED" {
+                        "VAULT_LOCKED"
+                    } else {
+                        "MyNote desktop unavailable or API disabled"
+                    };
+                    if let Some(arr) = req.as_array() {
+                        let errs: Vec<Value> = arr
+                            .iter()
+                            .filter_map(|item| {
+                                item.get("id").map(|id| {
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32001, "message": msg }
+                                    })
+                                })
+                            })
+                            .collect();
+                        if !errs.is_empty() {
+                            println!("{}", Value::Array(errs));
+                        }
+                    } else if let Some(id) = req.get("id") {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32001, "message": msg }
+                            })
+                        );
+                    }
+                }
             }
         }
         return;

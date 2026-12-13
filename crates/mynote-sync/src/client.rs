@@ -16,10 +16,37 @@ use reqwest::{
 };
 use serde_json::{Value as V, json};
 use std::{
-    sync::Mutex,
+    fmt,
+    sync::{LazyLock, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
+
+/// Returned when the sync server rejects a commit with HTTP 409 Conflict.
+#[derive(Debug, Clone, Copy)]
+pub struct ConflictError;
+
+impl fmt::Display for ConflictError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("同步版本冲突，将重新拉取")
+    }
+}
+
+impl std::error::Error for ConflictError {}
+
+pub fn is_conflict_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<ConflictError>().is_some()
+}
+
+static SHARED_HTTP: LazyLock<Client> = LazyLock::new(|| {
+    Client::builder()
+        .timeout(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(4)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build shared sync http client")
+});
 
 pub struct CloudClient {
     base: String,
@@ -37,7 +64,7 @@ fn response(r: Response) -> Result<Response> {
         200..=299 => Ok(r),
         401 => anyhow::bail!("需要重新登录"),
         403 => anyhow::bail!("设备未授权或主密码已更改"),
-        409 => anyhow::bail!("同步版本冲突，将重新拉取"),
+        409 => Err(ConflictError.into()),
         429 => anyhow::bail!("请求过于频繁，请稍后重试"),
         s => anyhow::bail!("同步服务器返回 {s}"),
     }
@@ -58,10 +85,7 @@ impl CloudClient {
         );
         Ok(Self {
             base: format!("{}v1", url),
-            client: Client::builder()
-                .timeout(Duration::from_secs(30))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
+            client: SHARED_HTTP.clone(),
             session: Session {
                 device: String::new(),
                 access: String::new(),
@@ -72,6 +96,21 @@ impl CloudClient {
     }
     pub fn device(&self) -> &str {
         &self.session.device
+    }
+    pub fn ws_endpoint(&self, vault_id: &str) -> Result<(String, String, String)> {
+        ensure!(valid_id(vault_id), "未关联同步库");
+        let ws_base = if let Some(rest) = self.base.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = self.base.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            anyhow::bail!("同步地址无效");
+        };
+        Ok((
+            format!("{ws_base}/vaults/{vault_id}/events"),
+            self.session.access.clone(),
+            self.session.device.clone(),
+        ))
     }
     fn slot(&self) -> String {
         format!("sync-{}", digest(self.base.as_bytes()))

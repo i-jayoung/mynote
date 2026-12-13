@@ -28,9 +28,16 @@ const PBKDF2_ITERS: u32 = 100_000;
 const BLOCK_HEADER: &str = "<!-- mynote:encrypted:v1 -->\n```mynote-encrypted\n";
 const BLOCK_FOOTER: &str = "\n```";
 
-/// Returns `true` if `body` contains a MyNote encrypted payload block.
+/// Returns `true` if `body` contains a valid MyNote encrypted payload block.
 pub fn is_encrypted_payload(body: &str) -> bool {
-    extract_b64_payload(body).is_some()
+    let Some(b64) = extract_b64_payload(body) else {
+        return false;
+    };
+    let compact: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+    let Ok(blob) = B64.decode(compact.as_bytes()) else {
+        return false;
+    };
+    blob.len() >= HEADER_LEN && &blob[..4] == MAGIC
 }
 
 /// Encrypts UTF-8 Markdown `plaintext` with `password` and wraps it in a fenced block.

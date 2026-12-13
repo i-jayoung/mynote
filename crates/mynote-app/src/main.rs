@@ -5,11 +5,18 @@ mod theme;
 mod ui;
 
 use backend::{AppBackend, apply_window_branding, icon_art};
-use gpui::{AppContext as _, AssetSource, Bounds, WindowBounds, WindowOptions, px, size};
+#[cfg(target_os = "macos")]
+use gpui::{KeyBinding, point};
+use gpui::{
+    AppContext as _, AssetSource, Bounds, Menu, MenuItem, WindowBounds, WindowOptions, actions,
+    px, size,
+};
 use gpui_component::{Root, Theme, ThemeMode, TitleBar};
 use gpui_kit_assets::Assets;
 use std::sync::OnceLock;
 use ui::{MyNoteApp, bind_app_shortcuts};
+
+actions!(mynote_app, [HideApp, AppQuit]);
 
 gpui_kit_assets::icon_assets!(ExtraIcons, [Lock, LockOpen, KeyRound]);
 
@@ -47,9 +54,14 @@ impl AssetSource for AppAssets {
 fn main() {
     let backend = AppBackend::start().expect("Failed to start MyNote backend");
 
-    gpui_platform::application()
-        .with_assets(AppAssets)
-        .run(move |cx| {
+    let app = gpui_platform::application().with_assets(AppAssets);
+    app.on_reopen(|cx| {
+        cx.activate(true);
+        if let Some(win) = cx.windows().into_iter().next() {
+            let _ = win.update(cx, |_, window, _| window.activate_window());
+        }
+    });
+    app.run(move |cx| {
             gpui_component::init(cx);
             #[cfg(target_os = "macos")]
             backend::mac::start(backend.clone(), cx);
@@ -59,9 +71,37 @@ fn main() {
             let shortcuts = backend.config.read().unwrap().shortcuts.clone();
             bind_app_shortcuts(None, &shortcuts, cx);
 
+            #[cfg(target_os = "macos")]
+            {
+                cx.bind_keys([
+                    KeyBinding::new("cmd-h", HideApp, None),
+                    KeyBinding::new("cmd-q", AppQuit, None),
+                ]);
+            }
+            cx.on_action(|_: &HideApp, cx| cx.hide());
+            cx.on_action(|_: &AppQuit, cx| cx.quit());
+            cx.set_menus(vec![Menu {
+                name: "MyNote".into(),
+                items: vec![
+                    MenuItem::action("新建笔记", ui::NewNote),
+                    MenuItem::action("命令面板与搜索", ui::OpenPalette),
+                    MenuItem::action("设置…", ui::OpenSettings),
+                    MenuItem::separator(),
+                    MenuItem::action("隐藏 MyNote", HideApp),
+                    MenuItem::action("退出 MyNote", AppQuit),
+                ],
+                disabled: false,
+            }]);
+
             let bounds = Bounds::centered(None, size(px(1240.), px(800.)), cx);
             let mut titlebar = TitleBar::title_bar_options();
             titlebar.title = Some("MyNote".into());
+            titlebar.appears_transparent = true;
+            #[cfg(target_os = "macos")]
+            {
+                // Vertically center native macOS traffic lights inside the 38px custom titlebar.
+                titlebar.traffic_light_position = Some(point(px(12.), px(13.)));
+            }
             let opts = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(titlebar),
@@ -99,13 +139,29 @@ mod tests {
     #[test]
     fn test_encrypt_shortcut_keystroke_parse() {
         let defaults = mynote_core::ShortcutConfig::default();
-        assert_eq!(defaults.quick_capture, "alt-q");
-        assert_eq!(defaults.toggle_window, "alt-e");
-        assert_eq!(defaults.encrypt_note, "ctrl-shift-s");
+        if cfg!(target_os = "macos") {
+            assert_eq!(defaults.quick_capture, "ctrl-alt-q");
+            assert_eq!(defaults.toggle_window, "ctrl-alt-e");
+            assert_eq!(defaults.encrypt_note, "cmd-shift-s");
+        } else {
+            assert_eq!(defaults.quick_capture, "alt-q");
+            assert_eq!(defaults.toggle_window, "alt-e");
+            assert_eq!(defaults.encrypt_note, "ctrl-shift-s");
+        }
         assert!(crate::backend::hotkeys::parse_global_hotkey(&defaults.quick_capture).is_some());
         assert!(crate::backend::hotkeys::parse_global_hotkey(&defaults.toggle_window).is_some());
-        let ks = gpui::Keystroke::parse("ctrl-shift-s").expect("valid GPUI keystroke");
-        assert!(ks.modifiers.control);
+        let spec: &'static str = if cfg!(target_os = "macos") {
+            "cmd-shift-s"
+        } else {
+            "ctrl-shift-s"
+        };
+        assert_eq!(defaults.encrypt_note, spec);
+        let ks = gpui::Keystroke::parse(spec).expect("valid GPUI keystroke");
+        if cfg!(target_os = "macos") {
+            assert!(ks.modifiers.platform);
+        } else {
+            assert!(ks.modifiers.control);
+        }
         assert!(ks.modifiers.shift);
         assert!(!ks.modifiers.alt);
         assert_eq!(ks.key, "s");

@@ -17,6 +17,7 @@ use mynote_core::{
 };
 use serde_json::json;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use tokio::sync::broadcast;
 
@@ -48,6 +49,7 @@ pub struct AppBackend {
     pub hotkey_rx: Mutex<Option<mpsc::Receiver<HotkeySignal>>>,
     pub hotkey_reload_tx: Mutex<Option<mpsc::Sender<(String, String)>>>,
     pub tray_rx: Mutex<Option<mpsc::Receiver<TraySignal>>>,
+    pub last_internal_write_ms: AtomicI64,
 }
 
 impl AppBackend {
@@ -85,6 +87,7 @@ impl AppBackend {
             hotkey_rx: Mutex::new(None),
             hotkey_reload_tx: Mutex::new(None),
             tray_rx: Mutex::new(None),
+            last_internal_write_ms: AtomicI64::new(0),
         });
 
         api::spawn_api_server(backend.clone());
@@ -99,6 +102,22 @@ impl AppBackend {
 
     pub fn emit_event(&self, ev: VaultEvent) {
         let _ = self.events.send(ev);
+    }
+
+    /// Marks an internal write initiated by MyNote so the filesystem watcher
+    /// suppresses self-triggered full-vault rescans and redundant sync resets.
+    pub fn mark_internal_write(&self) {
+        self.last_internal_write_ms
+            .store(Utc::now().timestamp_millis(), Ordering::Release);
+    }
+
+    pub fn is_recent_internal_write(&self, window_ms: i64) -> bool {
+        let last = self.last_internal_write_ms.load(Ordering::Acquire);
+        if last <= 0 {
+            return false;
+        }
+        let now = Utc::now().timestamp_millis();
+        now >= last && (now - last) < window_ms
     }
 
     pub fn record_api_log(&self, method: &str, path: &str, status: u16) {
@@ -331,9 +350,14 @@ pub fn open_in_explorer(path: &str) {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open")
-            .args(["-R", path])
-            .spawn();
+        let p = PathBuf::from(path);
+        if p.is_file() {
+            let _ = std::process::Command::new("open")
+                .args(["-R", path])
+                .spawn();
+        } else {
+            let _ = std::process::Command::new("open").arg(path).spawn();
+        }
     }
     #[cfg(target_os = "linux")]
     {

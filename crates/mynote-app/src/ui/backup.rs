@@ -291,6 +291,7 @@ impl MyNoteApp {
                 self.backup.next_tick = now + 15000;
                 if self.guard.running.is_none()
                     && !self.guard.locked
+                    && !self.saving
                     && due(&self.config.backup, now, self.backup.checked)
                 {
                     self.start_backup_job(Job::Backup { manual: false }, cx);
@@ -465,8 +466,9 @@ impl MyNoteApp {
                     .gap(px(8.))
                     .child(
                         action_btn("cancel-backup", "返回设置", false).on_click(cx.listener(
-                            |this, _, _, cx| {
+                            |this, _, window, cx| {
                                 this.backup.confirm = None;
+                                this.guard.clear_restore_inputs(window, cx);
                                 this.open_overlay(ActiveOverlay::Settings(SettingsTab::Backup), cx);
                             },
                         )),
@@ -605,10 +607,12 @@ impl MyNoteApp {
                         )
                         .child(action_btn("backup-pick", "选择文件夹", false).on_click(
                             cx.listener(|this, _, window, cx| {
-                                if let Some(path) = rfd::FileDialog::new()
+                                let picked = rfd::FileDialog::new()
                                     .set_title("选择备份目录")
-                                    .pick_folder()
-                                {
+                                    .pick_folder();
+                                this.guard.tick = std::time::Instant::now();
+                                this.guard.activity = std::time::Instant::now();
+                                if let Some(path) = picked {
                                     this.backup.inputs["local"].update(cx, |s, cx| {
                                         s.set_value(path.display().to_string(), window, cx)
                                     });
@@ -760,10 +764,12 @@ impl MyNoteApp {
                     row()
                         .child(action_btn("backup-import", "恢复本地 ZIP", false).on_click(
                             cx.listener(|this, _, _, cx| {
-                                if let Some(path) = rfd::FileDialog::new()
+                                let picked = rfd::FileDialog::new()
                                     .add_filter("MyNote", &["zip", "mnbak"])
-                                    .pick_file()
-                                {
+                                    .pick_file();
+                                this.guard.tick = std::time::Instant::now();
+                                this.guard.activity = std::time::Instant::now();
+                                if let Some(path) = picked {
                                     this.confirm_backup(Job::Import(path), cx);
                                 }
                             }),

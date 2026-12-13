@@ -587,6 +587,7 @@ fn desktop_switch() -> Result<()> {
         hotkey_rx: Default::default(),
         hotkey_reload_tx: Default::default(),
         tray_rx: Default::default(),
+        last_internal_write_ms: Default::default(),
     };
     CloudClient::login(
         url,

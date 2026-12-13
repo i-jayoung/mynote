@@ -58,9 +58,38 @@ impl DurableObject for Coordinator {
             Err(_) => Response::error("invalid request", 400),
         }
     }
+    async fn websocket_message(
+        &self,
+        ws: WebSocket,
+        message: WebSocketIncomingMessage,
+    ) -> Result<()> {
+        if let WebSocketIncomingMessage::String(text) = message
+            && text.trim() == "ping"
+        {
+            let _ = ws.send_with_str("pong");
+        }
+        Ok(())
+    }
+    async fn websocket_close(
+        &self,
+        _ws: WebSocket,
+        _code: usize,
+        _reason: String,
+        _was_clean: bool,
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn websocket_error(&self, _ws: WebSocket, _error: Error) -> Result<()> {
+        Ok(())
+    }
 }
 #[derive(serde::Deserialize)]
 struct Row {
+    v: String,
+}
+#[derive(serde::Deserialize)]
+struct CommitRow {
+    seq: i64,
     v: String,
 }
 impl Coordinator {
@@ -120,6 +149,27 @@ impl Coordinator {
         d["expires"] = expires.into();
         self.put(&format!("device:{device}"), d, 2592000)?;
         ok(json!({"access":a,"refresh":r,"device":device,"expires":expires}))
+    }
+    fn close_sockets_with_tag(&self, tag: &str, exclude_device: Option<&str>) {
+        let exclude = exclude_device.map(|d| format!("d:{d}"));
+        for ws in self.state.get_websockets_with_tag(tag) {
+            if let Some(ref ex) = exclude
+                && self.state.get_tags(&ws).iter().any(|t| t == ex)
+            {
+                continue;
+            }
+            let _ = ws.close(Some(1000), Some("session ended"));
+        }
+    }
+    fn notify_vault_change(&self, vault: &str, source_device: &str, seq: i64) {
+        let source_tag = format!("d:{source_device}");
+        let payload = json!({"type":"changed","seq":seq,"device":source_device}).to_string();
+        for ws in self.state.get_websockets_with_tag(&format!("v:{vault}")) {
+            if self.state.get_tags(&ws).iter().any(|t| t == &source_tag) {
+                continue;
+            }
+            let _ = ws.send_with_str(&payload);
+        }
     }
     fn authenticated(&self, device: &str, auth: &str) -> Res<bool> {
         let d = self.get(&format!("device:{device}"))?;
@@ -261,8 +311,9 @@ impl Coordinator {
             self.del(&pending)?;
             self.sql(
                 "DELETE FROM kv WHERE ((k GLOB 'device:*' AND k<>?) OR k GLOB 'login:*') AND coalesce(json_extract(v,'$.scope'),'')=?",
-                vec![format!("device:{device}").into(),scope.into()],
+                vec![format!("device:{device}").into(), scope.clone().into()],
             )?;
+            self.close_sockets_with_tag(&format!("s:{scope}"), Some(device));
             return ok(json!({}));
         }
         if record["user"] != user {
@@ -375,6 +426,7 @@ impl Coordinator {
             }
             (Method::Post, ["v1", "auth", "logout"]) => {
                 self.del(&dev)?;
+                self.close_sockets_with_tag(&format!("d:{device}"), None);
                 return ok(json!({}));
             }
             (Method::Get, ["v1", "devices"]) => {
@@ -393,12 +445,14 @@ impl Coordinator {
                         "DELETE FROM kv WHERE k GLOB 'device:*' AND k<>? AND coalesce(json_extract(v,'$.scope'),'')=?",
                         vec![dev.into(),scope.into()],
                     )?;
+                    self.close_sockets_with_tag(&format!("s:{scope}"), Some(&device));
                 } else {
                     let target = format!("device:{other}");
                     if !owns(&self.get(&target)?) {
                         return reject(403);
                     }
                     self.del(&target)?;
+                    self.close_sockets_with_tag(&format!("d:{other}"), None);
                 }
                 return ok(json!({}));
             }
@@ -489,6 +543,25 @@ impl Coordinator {
         }
         if self.get(&access)? != info["public"] {
             return reject(403);
+        }
+        if *action == "events" && method == Method::Get {
+            let is_ws = req
+                .headers()
+                .get("Upgrade")?
+                .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+            if !is_ws {
+                return reject(426);
+            }
+            if let Ok(pair_resp) = WebSocketRequestResponsePair::new("ping", "pong") {
+                self.state.set_websocket_auto_response(&pair_resp);
+            }
+            let pair = WebSocketPair::new()?;
+            let vault_tag = format!("v:{v}");
+            let dev_tag = format!("d:{device}");
+            let scope_tag = format!("s:{scope}");
+            self.state
+                .accept_websocket_with_tags(&pair.server, &[&vault_tag, &dev_tag, &scope_tag]);
+            return Ok(Response::from_websocket(pair.client)?);
         }
 
         let bucket = self.env.bucket(if *action == "backups" {
@@ -606,17 +679,16 @@ impl Coordinator {
                 vec![v.into(),op.object.clone().into(),op.op.clone().into(),(op.base+1).into(),serde_json::to_string(&op)?.into(),now().into(),v.into(),op.object.clone().into(),op.base.into()])?;
                 let rows = self
                     .sql(
-                        "SELECT v FROM changes WHERE vault=? AND op=?",
+                        "SELECT seq, v FROM changes WHERE vault=? AND op=?",
                         vec![v.into(), op.op.clone().into()],
                     )?
-                    .to_array::<Row>()?;
-                if rows
-                    .first()
-                    .is_none_or(|r| r.v != serde_json::to_string(&op).unwrap_or_default())
-                {
+                    .to_array::<CommitRow>()?;
+                let expected = serde_json::to_string(&op).unwrap_or_default();
+                let Some(committed) = rows.first().filter(|r| r.v == expected) else {
                     return reject(409);
-                }
-                ok(json!({}))
+                };
+                self.notify_vault_change(v, &op.device, committed.seq);
+                ok(json!({"seq": committed.seq}))
             }
             ("changes" | "history" | "snapshot", Method::Get) => {
                 let after = req
