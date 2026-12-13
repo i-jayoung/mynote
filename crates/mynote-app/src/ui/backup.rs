@@ -341,7 +341,8 @@ impl MyNoteApp {
                     refresh = !out.restored;
                 }
                 if out.restored {
-                    self.unlocked_passwords.clear();
+                    self.backend.clear_unlocked_passwords();
+                    super::desktop_card::DesktopCardManager::close_all(&self.backend, false, cx);
                     self.active_note = None;
                     self.view = "all".into();
                     self.search_input

@@ -10,6 +10,7 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEv
 pub enum TraySignal {
     ShowWindow,
     QuickCapture,
+    DesktopCard,
     Quit,
 }
 
@@ -26,10 +27,12 @@ pub fn spawn_tray_icon(backend: Arc<AppBackend>) {
     std::thread::spawn(move || {
         let show_item = MenuItem::with_id("show", "显示 MyNote", true, None);
         let cap_item = MenuItem::with_id("capture", "快速记录", true, None);
+        let card_item = MenuItem::with_id("card", "新建桌面卡片", true, None);
         let quit_item = MenuItem::with_id("quit", "退出 MyNote", true, None);
         let menu = Menu::new();
         let _ = menu.append(&show_item);
         let _ = menu.append(&cap_item);
+        let _ = menu.append(&card_item);
         let _ = menu.append(&quit_item);
 
         let mut builder = TrayIconBuilder::new()
@@ -69,6 +72,9 @@ pub fn spawn_tray_icon(backend: Arc<AppBackend>) {
                             show_current_process_window();
                             let _ = tx.send(TraySignal::QuickCapture);
                         }
+                        "card" => {
+                            let _ = tx.send(TraySignal::DesktopCard);
+                        }
                         "quit" => {
                             let _ = tx.send(TraySignal::Quit);
                         }
@@ -95,13 +101,21 @@ pub fn spawn_tray_icon(backend: Arc<AppBackend>) {
 #[cfg(windows)]
 mod win_vis {
     use super::super::icon_art::render_logo_png;
+    use std::sync::atomic::{AtomicIsize, Ordering};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, CreateIconFromResourceEx, EnumWindows, GW_OWNER, GWL_EXSTYLE,
         GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowThreadProcessId, HICON, ICON_BIG,
-        ICON_SMALL, IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW,
-        SetForegroundWindow, SetWindowTextW, ShowWindow, WM_SETICON, WS_EX_TOOLWINDOW,
+        ICON_SMALL, IsIconic, IsWindow, IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOW,
+        SendMessageW, SetForegroundWindow, SetWindowTextW, ShowWindow, WM_SETICON,
+        WS_EX_TOOLWINDOW,
     };
+
+    static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+    pub fn set_main_hwnd(raw: isize) {
+        MAIN_HWND.store(raw, Ordering::Release);
+    }
 
     unsafe extern "system" fn find_main_hwnd(hwnd: HWND, lparam: LPARAM) -> i32 {
         let target_pid = std::process::id();
@@ -111,7 +125,7 @@ mod win_vis {
             if pid != target_pid {
                 return 1;
             }
-            // Skip owned / tool windows (e.g., tray & hotkey message windows)
+            // Skip owned / tool windows (e.g., tray, hotkey & floating desktop card windows)
             if !GetWindow(hwnd, GW_OWNER).is_null() {
                 return 1;
             }
@@ -126,12 +140,22 @@ mod win_vis {
     }
 
     fn get_main_hwnd() -> Option<HWND> {
+        let cached = MAIN_HWND.load(Ordering::Acquire);
+        if cached != 0 {
+            let hwnd = cached as HWND;
+            if unsafe { IsWindow(hwnd) } != 0 {
+                return Some(hwnd);
+            }
+        }
         let mut found: Option<HWND> = None;
         unsafe {
             EnumWindows(
                 Some(find_main_hwnd),
                 (&mut found as *mut Option<HWND>) as LPARAM,
             );
+        }
+        if let Some(h) = found {
+            MAIN_HWND.store(h as isize, Ordering::Release);
         }
         found
     }
@@ -244,6 +268,22 @@ pub fn toggle_current_process_window() -> bool {
 pub fn apply_window_branding() {
     #[cfg(windows)]
     win_vis::apply_branding();
+}
+
+pub fn register_main_window(window: &gpui::Window) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(h) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(w) = h.as_raw()
+        {
+            win_vis::set_main_hwnd(w.hwnd.get());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+    }
 }
 
 #[cfg(all(test, windows))]

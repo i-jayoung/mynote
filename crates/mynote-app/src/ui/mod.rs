@@ -2,8 +2,10 @@
 
 mod backup;
 mod context_menu;
+pub mod desktop_card;
 mod editor;
 mod helpers;
+mod markdown_ext;
 mod modals;
 mod note_list;
 mod security;
@@ -17,7 +19,7 @@ fn show_local_storage(config: &mynote_core::AppConfig) -> bool {
 }
 
 use crate::backend::{
-    AppBackend, HotkeySignal, McpInfo, TraySignal, apply_window_branding,
+    AppBackend, CardToMainAction, HotkeySignal, McpInfo, TraySignal, apply_window_branding,
     hide_current_process_window, show_current_process_window, toggle_current_process_window,
 };
 use crate::theme as t;
@@ -52,6 +54,7 @@ actions!(
         NewNote,
         OpenPalette,
         OpenQuickCapture,
+        OpenDesktopCard,
         CycleEditorMode,
         ToggleFocusMode,
         OpenSettings,
@@ -84,6 +87,7 @@ pub fn bind_app_shortcuts(prev: Option<&ShortcutConfig>, s: &ShortcutConfig, cx:
             &old.new_note,
             &old.open_palette,
             &old.quick_capture,
+            &old.desktop_card,
             &old.cycle_mode,
             &old.toggle_focus,
             &old.open_settings,
@@ -102,6 +106,7 @@ pub fn bind_app_shortcuts(prev: Option<&ShortcutConfig>, s: &ShortcutConfig, cx:
         KeyBinding::new(intern(&s.new_note), NewNote, Some("MyNote")),
         KeyBinding::new(intern(&s.open_palette), OpenPalette, Some("MyNote")),
         KeyBinding::new(intern(&s.quick_capture), OpenQuickCapture, Some("MyNote")),
+        KeyBinding::new(intern(&s.desktop_card), OpenDesktopCard, Some("MyNote")),
         KeyBinding::new(intern(&s.cycle_mode), CycleEditorMode, Some("MyNote")),
         KeyBinding::new(intern(&s.toggle_focus), ToggleFocusMode, Some("MyNote")),
         KeyBinding::new(intern(&s.open_settings), OpenSettings, Some("MyNote")),
@@ -168,12 +173,17 @@ pub struct MyNoteApp {
     pub(super) toast_seq: usize,
     pub(super) last_created_id: Option<String>,
     pub(super) modal_focus_pending: bool,
-    pub(super) unlocked_passwords: HashMap<String, String>,
     suppress_editor_events: bool,
 
-    // Cached Markdown preview, outline, word counts & unified smooth caret overlays (zero-lag typing)
+    // Cached Markdown preview (LRU), outline/stats cache, lazy Textarea sync & unified smooth caret overlays
     pub(super) preview_state: Entity<TextViewState>,
+    preview_cache: Vec<(u64, Entity<TextViewState>)>,
+    stats_cache: HashMap<u64, (usize, usize, Vec<OutlineHeading>)>,
+    body_input_synced_hash: u64,
     pub(super) preview_scroll: ScrollHandle,
+    pub(super) outline_scroll: ScrollHandle,
+    last_preview_scroll_y: gpui::Pixels,
+    outline_jump_lock_until: Option<std::time::Instant>,
     carets: HashMap<gpui::EntityId, Entity<editor::SmoothCaretOverlay>>,
     pub(super) outline_open_preview: bool,
     pub(super) outline_open_split: bool,
@@ -210,6 +220,7 @@ pub struct MyNoteApp {
     _subs: Vec<Subscription>,
     save_task: Option<Task<()>>,
     preview_sync_task: Option<Task<()>>,
+    preview_load_task: Option<Task<()>>,
     toast_task: Option<Task<()>>,
     overlay_close_task: Option<Task<()>>,
     folder_dropdown_close_task: Option<Task<()>>,
@@ -275,7 +286,7 @@ impl MyNoteApp {
             s
         });
 
-        let preview_state = cx.new(|cx| TextViewState::markdown("", cx));
+        let preview_state = cx.new(|cx| TextViewState::markdown("", cx).hit_testable(true));
         let preview_scroll = ScrollHandle::new();
         let mut carets = HashMap::new();
         for (entity, bg) in [
@@ -533,6 +544,7 @@ impl MyNoteApp {
                     .await;
 
                 let mut got_capture = false;
+                let mut got_desktop_card = false;
                 let mut got_toggle = false;
                 let mut got_show = false;
                 let mut got_quit = false;
@@ -541,6 +553,7 @@ impl MyNoteApp {
                         while let Ok(sig) = rx.try_recv() {
                             match sig {
                                 HotkeySignal::QuickCapture => got_capture = true,
+                                HotkeySignal::DesktopCard => got_desktop_card = true,
                                 HotkeySignal::ToggleWindow => got_toggle = true,
                             }
                         }
@@ -552,8 +565,18 @@ impl MyNoteApp {
                             match sig {
                                 TraySignal::ShowWindow => got_show = true,
                                 TraySignal::QuickCapture => got_capture = true,
+                                TraySignal::DesktopCard => got_desktop_card = true,
                                 TraySignal::Quit => got_quit = true,
                             }
+                        }
+                    }
+                }
+
+                let mut card_actions = Vec::new();
+                if let Ok(guard) = backend_poll.card_action_rx.lock() {
+                    if let Some(ref rx) = *guard {
+                        while let Ok(act) = rx.try_recv() {
+                            card_actions.push(act);
                         }
                     }
                 }
@@ -573,7 +596,7 @@ impl MyNoteApp {
                             return;
                         }
                         if this.guard.locked || this.guard.exclusive() {
-                            if got_show || got_capture || got_toggle {
+                            if got_show || got_capture || got_desktop_card || got_toggle {
                                 show_current_process_window();
                                 window.activate_window();
                             }
@@ -588,10 +611,19 @@ impl MyNoteApp {
                             }
                             return;
                         }
+                        if this.mode != EditorMode::Edit
+                            && this.is_outline_open()
+                            && !this.cached_outline.is_empty()
+                            && this.preview_scroll.offset().y != this.last_preview_scroll_y
+                        {
+                            this.sync_active_outline_from_scroll(cx);
+                        }
                         if !got_capture
+                            && !got_desktop_card
                             && !got_toggle
                             && !got_show
                             && !got_quit
+                            && card_actions.is_empty()
                             && ext_events.is_empty()
                         {
                             return;
@@ -599,6 +631,12 @@ impl MyNoteApp {
                         if got_quit {
                             this.quit_app(cx);
                             return;
+                        }
+                        if got_desktop_card {
+                            desktop_card::DesktopCardManager::summon_from_hotkey(
+                                this.backend.clone(),
+                                cx,
+                            );
                         }
                         if got_capture {
                             show_current_process_window();
@@ -614,9 +652,30 @@ impl MyNoteApp {
                             show_current_process_window();
                             window.activate_window();
                         }
+                        for act in card_actions {
+                            match act {
+                                CardToMainAction::VaultMutated {
+                                    note_id,
+                                    immediate_sync,
+                                } => {
+                                    this.guard.local_change(&this.config, immediate_sync);
+                                    this.refresh_vault_data(cx);
+                                    if !this.saving
+                                        && this.active_note.as_ref().map(|n| n.id.as_str())
+                                            == Some(note_id.as_str())
+                                    {
+                                        this.select_note(Some(note_id), window, cx);
+                                    }
+                                }
+                                CardToMainAction::CardRegistryChanged => {
+                                    cx.notify();
+                                }
+                            }
+                        }
                         for ev in ext_events {
                             let src = ev.source.as_deref().unwrap_or("");
                             if src == "api" || src == "mcp" || src == "fs" {
+                                desktop_card::DesktopCardManager::sync_from_vault_event(&ev, cx);
                                 this.guard.local_change(&this.config, true);
                                 this.refresh_vault_data(cx);
                                 // Reload active note if modified externally and user is not mid-edit
@@ -636,10 +695,8 @@ impl MyNoteApp {
                                         match fetched {
                                             Ok(fresh) => {
                                                 let fresh = if fresh.encrypted {
-                                                    if let Some(pwd) = this
-                                                        .unlocked_passwords
-                                                        .get(&active_id)
-                                                        .cloned()
+                                                    if let Some(pwd) =
+                                                        this.backend.unlocked_password(&active_id)
                                                     {
                                                         match this
                                                             .backend
@@ -653,8 +710,10 @@ impl MyNoteApp {
                                                             ) {
                                                             Ok(dec) => dec,
                                                             Err(_) => {
-                                                                this.unlocked_passwords
-                                                                    .remove(&active_id);
+                                                                this.backend
+                                                                    .remove_unlocked_password(
+                                                                        &active_id,
+                                                                    );
                                                                 fresh
                                                             }
                                                         }
@@ -678,29 +737,42 @@ impl MyNoteApp {
                                                 if changed {
                                                     let body_for_ui = if fresh.encrypted
                                                         && !this
-                                                            .unlocked_passwords
-                                                            .contains_key(&active_id)
+                                                            .backend
+                                                            .is_note_unlocked(&active_id)
                                                     {
                                                         String::new()
                                                     } else {
+                                                        if fresh.encrypted {
+                                                            this.backend.cache_decrypted_body(
+                                                                &active_id,
+                                                                fresh.updated,
+                                                                fresh.body.clone(),
+                                                            );
+                                                        }
                                                         fresh.body.clone()
                                                     };
+                                                    let new_hash = compute_content_hash(&fresh.id, &body_for_ui);
                                                     this.suppress_editor_events = true;
                                                     this.title_input.update(cx, |s, cx| {
                                                         s.set_value(fresh.title.clone(), window, cx)
                                                     });
-                                                    this.body_input.update(cx, |s, cx| {
-                                                        s.set_value(body_for_ui, window, cx)
-                                                    });
+                                                    if this.mode != EditorMode::Preview {
+                                                        this.body_input.update(cx, |s, cx| {
+                                                            s.set_value(body_for_ui, window, cx)
+                                                        });
+                                                        this.body_input_synced_hash = new_hash;
+                                                    } else {
+                                                        this.body_input_synced_hash = 0;
+                                                    }
                                                     this.suppress_editor_events = false;
                                                     this.active_note_base = Some(fresh.clone());
                                                     this.active_note = Some(fresh);
-                                                    this.sync_preview_and_stats(true, cx);
+                                                    this.sync_preview_and_stats(false, cx);
                                                 }
                                             }
                                             Err(_) => {
                                                 // Active note was deleted externally; reselect cleanly.
-                                                this.unlocked_passwords.remove(&active_id);
+                                                this.backend.remove_unlocked_password(&active_id);
                                                 let next = this
                                                     .filtered_notes(cx)
                                                     .first()
@@ -789,10 +861,15 @@ impl MyNoteApp {
             toast_seq: 0,
             last_created_id: None,
             modal_focus_pending: false,
-            unlocked_passwords: HashMap::new(),
             suppress_editor_events: false,
             preview_state,
+            preview_cache: Vec::new(),
+            stats_cache: HashMap::new(),
+            body_input_synced_hash: 0,
             preview_scroll,
+            outline_scroll: ScrollHandle::new(),
+            last_preview_scroll_y: px(0.),
+            outline_jump_lock_until: None,
             carets,
             outline_open_preview: true,
             outline_open_split: false,
@@ -825,6 +902,7 @@ impl MyNoteApp {
             _subs: subs,
             save_task: None,
             preview_sync_task: None,
+            preview_load_task: None,
             toast_task: None,
             overlay_close_task: None,
             folder_dropdown_close_task: None,
@@ -838,6 +916,23 @@ impl MyNoteApp {
         app.refresh_vault_data(cx);
         let first_id = app.notes.first().map(|n| n.id.clone());
         app.select_note(first_id, window, cx);
+        desktop_card::DesktopCardManager::register_main_window(
+            window.window_handle(),
+            cx.weak_entity(),
+            cx,
+        );
+        if !app.guard.locked {
+            let backend_restore = app.backend.clone();
+            cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(140))
+                    .await;
+                let _ = cx.update(|cx| {
+                    desktop_card::DesktopCardManager::restore_persisted(backend_restore, cx);
+                });
+            })
+            .detach();
+        }
         app
     }
 
@@ -943,16 +1038,46 @@ impl MyNoteApp {
         }
     }
 
-    pub(super) fn set_editor_mode(&mut self, next: EditorMode, cx: &mut Context<Self>) {
+    pub(super) fn set_editor_mode(
+        &mut self,
+        next: EditorMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.mode != next {
             self.pull_editor_draft_into_active(cx);
             self.prev_mode = self.mode;
             self.mode = next;
             self.mode_switch_seq = self.mode_switch_seq.wrapping_add(1);
+            if next != EditorMode::Preview {
+                self.ensure_body_input_synced(window, cx);
+            }
             if next != EditorMode::Edit {
                 self.sync_preview_and_stats(true, cx);
             }
             cx.notify();
+        }
+    }
+
+    fn ensure_body_input_synced(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locked = self.is_active_note_locked();
+        let (note_id, body) = match self.active_note.as_ref() {
+            Some(n) if !locked => (n.id.as_str(), n.body.as_str()),
+            Some(n) => (n.id.as_str(), ""),
+            None => ("", ""),
+        };
+        let h = compute_content_hash(note_id, body);
+        if self.body_input_synced_hash == h {
+            return;
+        }
+        let body_owned = body.to_owned();
+        self.suppress_editor_events = true;
+        self.body_input
+            .update(cx, |s, cx| s.set_value(body_owned, window, cx));
+        self.suppress_editor_events = false;
+        self.body_input_synced_hash = h;
+        if let Some(c) = self.caret_for(&self.body_input) {
+            c.update(cx, |c, _| c.reset());
         }
     }
 
@@ -978,6 +1103,9 @@ impl MyNoteApp {
             return;
         };
         self.active_outline_idx = Some(idx);
+        self.outline_jump_lock_until =
+            Some(std::time::Instant::now() + Duration::from_millis(320));
+        self.ensure_outline_item_visible(idx);
         self.preview_state.update(cx, |state, cx| {
             let rendered = state.rendered_text();
             if let Some(range) = rendered.range_for_source(heading.byte_start..heading.byte_end) {
@@ -985,6 +1113,121 @@ impl MyNoteApp {
             }
         });
         cx.notify();
+    }
+
+    pub(super) fn schedule_outline_scroll_sync(&mut self, cx: &mut Context<Self>) {
+        if self.mode == EditorMode::Edit || self.cached_outline.is_empty() || !self.is_outline_open()
+        {
+            return;
+        }
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.sync_active_outline_from_scroll(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn sync_active_outline_from_scroll(&mut self, cx: &mut Context<Self>) {
+        if self.mode == EditorMode::Edit || self.cached_outline.is_empty() || !self.is_outline_open()
+        {
+            return;
+        }
+        let offset_y = self.preview_scroll.offset().y;
+        self.last_preview_scroll_y = offset_y;
+
+        if self
+            .outline_jump_lock_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            return;
+        }
+        self.outline_jump_lock_until = None;
+
+        let viewport = self.preview_scroll.bounds();
+        let scrolled_down = -offset_y;
+        let max_scroll = self.preview_scroll.max_offset().y;
+
+        let next_idx = if scrolled_down <= px(6.) {
+            Some(0)
+        } else if max_scroll > px(24.) && scrolled_down >= max_scroll - px(8.) {
+            Some(self.cached_outline.len() - 1)
+        } else {
+            let threshold = viewport.top() + px(72.);
+            let state = self.preview_state.read(cx);
+            let mut active = 0usize;
+            let mut any_measured = false;
+            for (idx, h) in self.cached_outline.iter().enumerate() {
+                let bounds_opt = state
+                    .bounds_for_source_offset(
+                        h.byte_start,
+                        gpui_component::text::CaretAffinity::Downstream,
+                    )
+                    .or_else(|| {
+                        state.bounds_for_source_offset(
+                            h.byte_end,
+                            gpui_component::text::CaretAffinity::Upstream,
+                        )
+                    });
+                if let Some(b) = bounds_opt {
+                    any_measured = true;
+                    if b.top() <= threshold {
+                        active = idx;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if any_measured {
+                Some(active)
+            } else {
+                let ratio = if max_scroll > px(1.) {
+                    (scrolled_down / max_scroll).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let max_i = self.cached_outline.len().saturating_sub(1);
+                Some(((ratio * max_i as f32).round() as usize).min(max_i))
+            }
+        };
+
+        if next_idx != self.active_outline_idx {
+            self.active_outline_idx = next_idx;
+            if let Some(i) = next_idx {
+                self.ensure_outline_item_visible(i);
+            }
+            cx.notify();
+        }
+    }
+
+    fn ensure_outline_item_visible(&self, idx: usize) {
+        let vp_h = self.outline_scroll.bounds().size.height;
+        if vp_h <= px(1.) {
+            return;
+        }
+        let max_y = self.outline_scroll.max_offset().y;
+        if max_y <= px(0.) {
+            return;
+        }
+        let item_top = px(10.0 + (idx as f32) * 30.0);
+        let item_bottom = item_top + px(28.0);
+        let cur_top = -self.outline_scroll.offset().y;
+        let pad = px(28.0);
+
+        let mut target_top = cur_top;
+        if item_top < cur_top + pad {
+            target_top = (item_top - pad).max(px(0.));
+        } else if item_bottom > cur_top + vp_h - pad {
+            target_top = (item_bottom - vp_h + pad).min(max_y);
+        }
+        if (target_top - cur_top).abs() > px(1.) {
+            let mut off = self.outline_scroll.offset();
+            off.y = -target_top.clamp(px(0.), max_y);
+            self.outline_scroll.set_offset(off);
+        }
     }
 
     /// Pulls any un-flushed title/body text from GPUI input states into `self.active_note`.
@@ -999,47 +1242,120 @@ impl MyNoteApp {
             }
             if self.dirty_body {
                 note.body = self.body_input.read(cx).value().to_string();
+                self.body_input_synced_hash = compute_content_hash(&note.id, &note.body);
                 self.dirty_body = false;
             }
         }
     }
 
     /// Computes cached word/line counts & Markdown outline, and updates `preview_state`
-    /// only when content changed (and preview is visible or forced).
+    /// with an LRU cache of parsed `TextViewState` entities + progressive first-screen loading
+    /// for huge uncached notes so switching notes never freezes the UI thread.
     pub(super) fn sync_preview_and_stats(&mut self, force_preview: bool, cx: &mut Context<Self>) {
+        self.preview_load_task = None;
         let locked = self.is_active_note_locked();
         let (note_id, body) = match self.active_note.as_ref() {
             Some(n) if !locked => (n.id.as_str(), n.body.as_str()),
             _ => ("", ""),
         };
-        self.cached_words = body.chars().filter(|c| !c.is_whitespace()).count();
-        self.cached_lines = if body.is_empty() {
-            0
+
+        let h = compute_content_hash(note_id, body);
+
+        if let Some((words, lines, outline)) = self.stats_cache.get(&h) {
+            self.cached_words = *words;
+            self.cached_lines = *lines;
+            self.cached_outline = outline.clone();
         } else {
-            body.lines().count().max(1)
-        };
-
-        let mut hasher = DefaultHasher::new();
-        note_id.hash(&mut hasher);
-        body.hash(&mut hasher);
-        let h = hasher.finish();
-
-        if force_preview || (self.mode != EditorMode::Edit && h != self.preview_synced_hash) {
-            if h != self.preview_synced_hash || force_preview {
-                self.cached_outline = parse_markdown_outline(body);
-                if self
-                    .active_outline_idx
-                    .is_some_and(|i| i >= self.cached_outline.len())
-                {
-                    self.active_outline_idx = None;
-                }
-                let body_owned = body.to_owned();
-                self.preview_state.update(cx, |state, cx| {
-                    state.set_text(&body_owned, cx);
-                });
-                self.preview_synced_hash = h;
+            let words = body.chars().filter(|c| !c.is_whitespace()).count();
+            let lines = if body.is_empty() {
+                0
+            } else {
+                body.lines().count().max(1)
+            };
+            let outline = parse_markdown_outline(body);
+            if self.stats_cache.len() >= 64 {
+                self.stats_cache.clear();
             }
+            self.stats_cache
+                .insert(h, (words, lines, outline.clone()));
+            self.cached_words = words;
+            self.cached_lines = lines;
+            self.cached_outline = outline;
         }
+
+        if self
+            .active_outline_idx
+            .is_some_and(|i| i >= self.cached_outline.len())
+        {
+            self.active_outline_idx = None;
+        }
+        if self.active_outline_idx.is_none() && !self.cached_outline.is_empty() {
+            self.active_outline_idx = Some(0);
+        }
+
+        // In Edit-only mode, never pay Markdown AST / syntect cost until user switches to Split/Preview!
+        if self.mode == EditorMode::Edit && !force_preview {
+            return;
+        }
+        if h == self.preview_synced_hash && !force_preview {
+            return;
+        }
+
+        // 1. Instant O(1) LRU cache hit: swap pre-parsed TextViewState with zero Markdown/syntect work!
+        if let Some(pos) = self.preview_cache.iter().position(|(k, _)| *k == h) {
+            let (_, cached) = self.preview_cache.remove(pos);
+            self.preview_state = cached.clone();
+            self.preview_cache.push((h, cached));
+            self.preview_synced_hash = h;
+            return;
+        }
+
+        // 2. For large uncached notes (> 5.5 KB), render a clean first-screen prefix immediately
+        //    (< 3ms) so the click + selection spring respond at 60fps, then mount the full parsed
+        //    document on the next frame and cache it (cancelled immediately if user switches again).
+        const LARGE_PREVIEW_PREFIX_BYTES: usize = 4_200;
+        if let Some(prefix) = slice_markdown_preview_prefix(body, LARGE_PREVIEW_PREFIX_BYTES) {
+            let prefix_owned = prefix.to_owned();
+            let full_owned = body.to_owned();
+            let seq = self.note_switch_seq;
+            self.preview_state = cx.new(|cx| TextViewState::markdown(&prefix_owned, cx).hit_testable(true));
+            self.preview_synced_hash = 0;
+            self.preview_load_task = Some(cx.spawn(async move |weak, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(18))
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.note_switch_seq != seq || this.mode == EditorMode::Edit {
+                        return;
+                    }
+                    let full_state =
+                        cx.new(|cx| TextViewState::markdown(&full_owned, cx).hit_testable(true));
+                    this.preview_state = full_state.clone();
+                    this.insert_preview_cache(h, full_state);
+                    this.preview_synced_hash = h;
+                    this.preview_load_task = None;
+                    cx.notify();
+                });
+            }));
+            return;
+        }
+
+        // 3. Normal-sized uncached note: parse once into a fresh cached TextViewState.
+        let body_owned = body.to_owned();
+        let next_state = cx.new(|cx| TextViewState::markdown(&body_owned, cx).hit_testable(true));
+        self.preview_state = next_state.clone();
+        self.insert_preview_cache(h, next_state);
+        self.preview_synced_hash = h;
+    }
+
+    fn insert_preview_cache(&mut self, hash: u64, state: Entity<TextViewState>) {
+        if let Some(pos) = self.preview_cache.iter().position(|(k, _)| *k == hash) {
+            self.preview_cache.remove(pos);
+        }
+        if self.preview_cache.len() >= 16 {
+            self.preview_cache.remove(0);
+        }
+        self.preview_cache.push((hash, state));
     }
 
     /// Ultra-lightweight keystroke handler: avoids cloning the entire Rope, re-rendering
@@ -1116,7 +1432,7 @@ impl MyNoteApp {
         let Some(note) = self.active_note.clone() else {
             return;
         };
-        let pwd = self.unlocked_passwords.get(&note.id).cloned();
+        let pwd = self.backend.unlocked_password(&note.id);
         if note.encrypted && pwd.is_none() {
             return;
         }
@@ -1238,7 +1554,8 @@ impl MyNoteApp {
                     Ok(updated) => {
                         if created_conflict {
                             if let Some(pass) = pwd {
-                                this.unlocked_passwords.insert(updated.id.clone(), pass);
+                                this.backend
+                                    .set_unlocked_password(updated.id.clone(), pass);
                             }
                             if still_same_note {
                                 this.pending_editor_sync = true;
@@ -1309,6 +1626,14 @@ impl MyNoteApp {
                         } else {
                             this.refresh_vault_data(cx);
                         }
+                        if updated.encrypted && this.backend.is_note_unlocked(&updated.id) {
+                            this.backend.cache_decrypted_body(
+                                &updated.id,
+                                updated.updated,
+                                updated.body.clone(),
+                            );
+                        }
+                        desktop_card::DesktopCardManager::sync_note(&updated.id, cx);
 
                         if this.save_pending_rerun && still_same_note && this.saving {
                             this.save_pending_rerun = false;
@@ -1485,8 +1810,120 @@ impl MyNoteApp {
     pub(super) fn is_active_note_locked(&self) -> bool {
         self.active_note
             .as_ref()
-            .map(|n| n.encrypted && !self.unlocked_passwords.contains_key(&n.id))
+            .map(|n| n.encrypted && !self.backend.is_note_unlocked(&n.id))
             .unwrap_or(false)
+    }
+
+    pub(super) fn toggle_note_desktop_card(&mut self, note_id: String, cx: &mut Context<Self>) {
+        if self.active_note.as_ref().map(|n| n.id.as_str()) == Some(note_id.as_str()) {
+            self.flush_save_sync(cx);
+        }
+        let opened = desktop_card::DesktopCardManager::toggle_note(
+            self.backend.clone(),
+            note_id,
+            cx,
+        );
+        self.show_toast(
+            if opened {
+                "已钉到桌面卡片（失焦将自动收起至右侧）"
+            } else {
+                "已从桌面移除卡片"
+            },
+            false,
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn open_note_desktop_card(&mut self, note_id: String, cx: &mut Context<Self>) {
+        if self.active_note.as_ref().map(|n| n.id.as_str()) == Some(note_id.as_str()) {
+            self.flush_save_sync(cx);
+        }
+        desktop_card::DesktopCardManager::open_note_and_focus(self.backend.clone(), note_id, cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_note_from_card(
+        &mut self,
+        note_id: String,
+        force_reload: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        show_current_process_window();
+        #[cfg(target_os = "macos")]
+        window.activate_window();
+        if self.guard.locked || self.guard.exclusive() || self.backup.blocked() {
+            cx.notify();
+            return;
+        }
+        if self.is_trash_view() {
+            self.view = "all".into();
+        }
+        let has_in_list = self.notes.iter().any(|n| n.id == note_id);
+        if force_reload || !has_in_list {
+            self.refresh_vault_data(cx);
+        }
+        let already_active = self.active_note.as_ref().map(|n| n.id.as_str()) == Some(note_id.as_str());
+        if !already_active || force_reload {
+            self.select_note(Some(note_id), window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Zero-clone index lookup for note switching (avoids cloning every `NoteSummary` on each click).
+    fn find_filtered_note_index(&self, target_id: Option<&str>, cx: &App) -> Option<usize> {
+        let target = target_id?;
+        let q = self.search_input.read(cx).value().trim().to_lowercase();
+        let v = self.view.as_str();
+        if v == "trash" {
+            return self
+                .trash_notes
+                .iter()
+                .filter(|n| {
+                    q.is_empty()
+                        || format!("{}\n{}\n{}", n.title, n.snippet, n.folder)
+                            .to_lowercase()
+                            .contains(&q)
+                })
+                .position(|n| n.id == target);
+        }
+        self.notes
+            .iter()
+            .filter(|n| {
+                if v == "pinned" && !n.pinned {
+                    return false;
+                }
+                if v == "api" && n.source != "api" && n.source != "mcp" {
+                    return false;
+                }
+                if let Some(f) = v.strip_prefix("f:") {
+                    if n.folder != f && !n.folder.starts_with(&format!("{}/", f)) {
+                        return false;
+                    }
+                }
+                if let Some(tag) = v.strip_prefix("t:") {
+                    if !n.tags.iter().any(|x| x.eq_ignore_ascii_case(tag)) {
+                        return false;
+                    }
+                }
+                if !q.is_empty() {
+                    let hay = format!(
+                        "{}\n{}\n{}\n{}",
+                        n.title,
+                        n.snippet,
+                        n.folder,
+                        n.tags.join(" ")
+                    )
+                    .to_lowercase();
+                    if !hay.contains(&q) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .position(|n| n.id == target)
     }
 
     pub(super) fn select_note(
@@ -1497,14 +1934,9 @@ impl MyNoteApp {
     ) {
         self.flush_save_sync(cx);
         self.folder_dropdown = None;
-        let list = self.filtered_notes(cx);
-        let old_idx = self
-            .active_note
-            .as_ref()
-            .and_then(|cur| list.iter().position(|n| n.id == cur.id));
-        let new_idx = id
-            .as_deref()
-            .and_then(|nid| list.iter().position(|n| n.id == nid));
+        let old_id = self.active_note.as_ref().map(|cur| cur.id.clone());
+        let old_idx = self.find_filtered_note_index(old_id.as_deref(), cx);
+        let new_idx = self.find_filtered_note_index(id.as_deref(), cx);
         self.prev_selected_idx = old_idx;
         self.curr_selected_idx = new_idx;
         self.switch_dir = match (old_idx, new_idx) {
@@ -1518,43 +1950,65 @@ impl MyNoteApp {
         }
         self.active_note = id.and_then(|nid| {
             let v = self.backend.vault.read().ok()?;
-            let raw = if in_trash {
+            let mut raw = if in_trash {
                 v.get_trash_note(&nid).ok()?
             } else {
                 v.get_note(&nid).ok()?
             };
             if raw.encrypted {
-                if let Some(pwd) = self.unlocked_passwords.get(&raw.id).cloned() {
+                if let Some(cached_body) = self.backend.cached_decrypted_body(&raw.id, raw.updated) {
+                    raw.body = cached_body;
+                    return Some(raw);
+                }
+                if let Some(pwd) = self.backend.unlocked_password(&raw.id) {
                     if let Ok(decrypted) = v.decrypt_note_content(&raw.id, &pwd, in_trash) {
+                        self.backend.cache_decrypted_body(
+                            &decrypted.id,
+                            decrypted.updated,
+                            decrypted.body.clone(),
+                        );
                         return Some(decrypted);
                     }
                     // Stored password no longer matches (file changed externally) -> drop cached password
-                    self.unlocked_passwords.remove(&raw.id);
+                    self.backend.remove_unlocked_password(&raw.id);
                 }
             }
             Some(raw)
         });
         self.active_note_base = self.active_note.clone();
+        self.backend.set_active_note_dir(
+            self.active_note
+                .as_ref()
+                .and_then(|n| std::path::Path::new(&n.file_path).parent().map(|p| p.to_path_buf())),
+        );
         self.pending_editor_sync = false;
         self.note_switch_seq = self.note_switch_seq.wrapping_add(1);
 
         let is_locked = self.is_active_note_locked();
-        let (title, body) = match &self.active_note {
-            Some(n) if is_locked => (n.title.clone(), String::new()),
-            Some(n) => (n.title.clone(), n.body.clone()),
-            None => (String::new(), String::new()),
+        let (note_id_str, title, body) = match &self.active_note {
+            Some(n) if is_locked => (n.id.as_str(), n.title.clone(), String::new()),
+            Some(n) => (n.id.as_str(), n.title.clone(), n.body.clone()),
+            None => ("", String::new(), String::new()),
         };
+        let body_hash = compute_content_hash(note_id_str, &body);
 
         self.suppress_editor_events = true;
         self.title_input
             .update(cx, |s, cx| s.set_value(title, window, cx));
-        self.body_input
-            .update(cx, |s, cx| s.set_value(body, window, cx));
+        // Lazy-load Textarea: skip constructing a giant Rope + soft-wrap layout while in Preview-only mode!
+        if self.mode != EditorMode::Preview || is_locked {
+            self.body_input
+                .update(cx, |s, cx| s.set_value(body, window, cx));
+            self.body_input_synced_hash = body_hash;
+        } else {
+            self.body_input_synced_hash = 0;
+        }
         self.suppress_editor_events = false;
         self.dirty_title = false;
         self.dirty_body = false;
         self.save_gen = self.save_gen.wrapping_add(1);
         self.preview_sync_task = None;
+        self.preview_load_task = None;
         self.active_outline_idx = None;
         if let Some(c) = self.caret_for(&self.title_input) {
             c.update(cx, |c, _| c.reset());
@@ -1563,7 +2017,11 @@ impl MyNoteApp {
             c.update(cx, |c, _| c.reset());
         }
         self.preview_scroll.set_offset(gpui::point(px(0.), px(0.)));
-        self.sync_preview_and_stats(true, cx);
+        self.outline_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        self.last_preview_scroll_y = px(0.);
+        self.outline_jump_lock_until = None;
+        // Never force Markdown preview parsing in Edit-only mode!
+        self.sync_preview_and_stats(false, cx);
 
         if is_locked {
             self.unlock_input.update(cx, |s, cx| {
@@ -1614,7 +2072,7 @@ impl MyNoteApp {
                 ..Default::default()
             };
             let vault = self.backend.vault.write().unwrap();
-            let pwd = self.unlocked_passwords.get(&id).cloned();
+            let pwd = self.backend.unlocked_password(&id);
             if note.encrypted && pwd.is_none() {
                 return;
             }
@@ -1698,7 +2156,7 @@ impl MyNoteApp {
             if let Ok(updated) = res {
                 if created_conflict {
                     if let Some(pass) = pwd {
-                        self.unlocked_passwords.insert(updated.id.clone(), pass);
+                        self.backend.set_unlocked_password(updated.id.clone(), pass);
                     }
                     self.pending_editor_sync = true;
                     self.show_toast("文件已更改，当前编辑已另存为冲突副本", false, cx);
@@ -1749,7 +2207,15 @@ impl MyNoteApp {
                 } else {
                     self.refresh_vault_data(cx);
                 }
+                if updated.encrypted && self.backend.is_note_unlocked(&updated.id) {
+                    self.backend.cache_decrypted_body(
+                        &updated.id,
+                        updated.updated,
+                        updated.body.clone(),
+                    );
+                }
                 self.sync_preview_and_stats(false, cx);
+                desktop_card::DesktopCardManager::sync_note(&updated.id, cx);
             } else {
                 self.saving = true;
                 self.show_toast("保存失败，请检查笔记库写入权限", false, cx);
@@ -1763,7 +2229,7 @@ impl MyNoteApp {
     /// with raw ciphertext.
     fn apply_active_meta_update(&mut self, mut updated: Note) {
         if updated.encrypted
-            && self.unlocked_passwords.contains_key(&updated.id)
+            && self.backend.is_note_unlocked(&updated.id)
             && let Some(ref cur) = self.active_note
             && cur.id == updated.id
         {
@@ -1795,19 +2261,31 @@ impl MyNoteApp {
             .decrypt_note_content(&note_id, &pwd, in_trash);
         match res {
             Ok(decrypted) => {
-                self.unlocked_passwords.insert(note_id, pwd);
+                self.backend.set_unlocked_password(note_id.clone(), pwd);
+                self.backend.cache_decrypted_body(
+                    &decrypted.id,
+                    decrypted.updated,
+                    decrypted.body.clone(),
+                );
                 self.unlock_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
+                let body_hash = compute_content_hash(&decrypted.id, &decrypted.body);
                 self.suppress_editor_events = true;
                 self.title_input
                     .update(cx, |s, cx| s.set_value(decrypted.title.clone(), window, cx));
-                self.body_input
-                    .update(cx, |s, cx| s.set_value(decrypted.body.clone(), window, cx));
+                if self.mode != EditorMode::Preview {
+                    self.body_input
+                        .update(cx, |s, cx| s.set_value(decrypted.body.clone(), window, cx));
+                    self.body_input_synced_hash = body_hash;
+                } else {
+                    self.body_input_synced_hash = 0;
+                }
                 self.suppress_editor_events = false;
                 self.active_note_base = Some(decrypted.clone());
                 self.active_note = Some(decrypted);
                 self.note_switch_seq = self.note_switch_seq.wrapping_add(1);
-                self.sync_preview_and_stats(true, cx);
+                self.sync_preview_and_stats(false, cx);
+                desktop_card::DesktopCardManager::sync_note(&note_id, cx);
                 self.show_toast("笔记已解锁", false, cx);
                 cx.notify();
             }
@@ -1825,7 +2303,12 @@ impl MyNoteApp {
         if self.active_note.as_ref().map(|n| n.id.as_str()) == Some(note_id) {
             self.flush_save_sync(cx);
         }
-        self.unlocked_passwords.remove(note_id);
+        self.backend.remove_unlocked_password(note_id);
+        self.preview_cache.clear();
+        self.stats_cache.clear();
+        self.preview_synced_hash = 0;
+        self.body_input_synced_hash = 0;
+        desktop_card::DesktopCardManager::sync_note(note_id, cx);
         if self.active_note.as_ref().map(|n| n.id.as_str()) == Some(note_id) {
             let id_owned = note_id.to_string();
             self.select_note(Some(id_owned), window, cx);
@@ -1927,10 +2410,11 @@ impl MyNoteApp {
                     .encrypt_note(&note_id, &v1);
                 match res {
                     Ok(_) => {
-                        self.unlocked_passwords.remove(&note_id);
+                        self.backend.remove_unlocked_password(&note_id);
                         self.close_overlay(cx);
                         self.guard.local_change(&self.config, true);
                         self.refresh_vault_data(cx);
+                        desktop_card::DesktopCardManager::sync_note(&note_id, cx);
                         if self.active_note.as_ref().map(|n| n.id.as_str())
                             == Some(note_id.as_str())
                         {
@@ -1955,10 +2439,11 @@ impl MyNoteApp {
                     .remove_note_encryption(&note_id, &v1);
                 match res {
                     Ok(_) => {
-                        self.unlocked_passwords.remove(&note_id);
+                        self.backend.remove_unlocked_password(&note_id);
                         self.close_overlay(cx);
                         self.guard.local_change(&self.config, true);
                         self.refresh_vault_data(cx);
+                        desktop_card::DesktopCardManager::sync_note(&note_id, cx);
                         if self.active_note.as_ref().map(|n| n.id.as_str())
                             == Some(note_id.as_str())
                         {
@@ -1987,9 +2472,10 @@ impl MyNoteApp {
                     .change_note_password(&note_id, &v1, &v2);
                 match res {
                     Ok(updated) => {
-                        if self.unlocked_passwords.contains_key(&note_id) {
-                            self.unlocked_passwords.insert(note_id.clone(), v2);
+                        if self.backend.is_note_unlocked(&note_id) {
+                            self.backend.set_unlocked_password(note_id.clone(), v2);
                         }
+                        desktop_card::DesktopCardManager::sync_note(&note_id, cx);
                         if self.active_note.as_ref().map(|n| n.id.as_str())
                             == Some(note_id.as_str())
                         {
@@ -2130,7 +2616,8 @@ impl MyNoteApp {
         self.backend.mark_internal_write();
         let res = self.backend.vault.read().unwrap().purge_note(id);
         if let Ok(note) = res {
-            self.unlocked_passwords.remove(id);
+            self.backend.remove_unlocked_password(id);
+            desktop_card::DesktopCardManager::sync_note(id, cx);
             self.guard.local_change(&self.config, true);
             self.refresh_vault_data(cx);
             let next_trash = self.trash_notes.first().map(|n| n.id.clone());
@@ -2156,7 +2643,7 @@ impl MyNoteApp {
         let res = self.backend.vault.read().unwrap().empty_trash();
         if let Ok(n) = res {
             for tid in trash_ids {
-                self.unlocked_passwords.remove(&tid);
+                self.backend.remove_unlocked_password(&tid);
             }
             self.active_note = None;
             self.active_note_base = None;
@@ -2201,7 +2688,8 @@ impl MyNoteApp {
         self.backend.mark_internal_write();
         let res = self.backend.vault.read().unwrap().delete_note(note_id);
         if let Ok(note) = res {
-            self.unlocked_passwords.remove(note_id);
+            self.backend.remove_unlocked_password(note_id);
+            desktop_card::DesktopCardManager::sync_note(note_id, cx);
             if is_active {
                 self.active_note = None;
                 self.active_note_base = None;
@@ -2399,7 +2887,9 @@ impl MyNoteApp {
             return;
         }
         if self.mode == EditorMode::Preview {
-            self.mode = EditorMode::Edit;
+            self.set_editor_mode(EditorMode::Edit, window, cx);
+        } else {
+            self.ensure_body_input_synced(window, cx);
         }
         self.body_input.update(cx, |s, cx| {
             s.insert(snippet, window, cx);
@@ -2743,6 +3233,7 @@ impl MyNoteApp {
         let s = &self.config.shortcuts;
         match field {
             ShortcutField::QuickCapture => &s.quick_capture,
+            ShortcutField::DesktopCard => &s.desktop_card,
             ShortcutField::ToggleWindow => &s.toggle_window,
             ShortcutField::NewNote => &s.new_note,
             ShortcutField::OpenPalette => &s.open_palette,
@@ -2838,6 +3329,7 @@ impl MyNoteApp {
         let mut next = prev.clone();
         match field {
             ShortcutField::QuickCapture => next.quick_capture = norm.clone(),
+            ShortcutField::DesktopCard => next.desktop_card = norm.clone(),
             ShortcutField::ToggleWindow => next.toggle_window = norm.clone(),
             ShortcutField::NewNote => next.new_note = norm.clone(),
             ShortcutField::OpenPalette => next.open_palette = norm.clone(),
@@ -2920,7 +3412,16 @@ impl MyNoteApp {
         }
         self.close_backup(false, cx);
         self.guard.pending = self.config.secure && self.config.local_path.is_none();
-        self.unlocked_passwords.clear();
+        self.backend.clear_unlocked_passwords();
+        desktop_card::DesktopCardManager::sync_from_vault_event(
+            &mynote_core::VaultEvent {
+                kind: "updated".into(),
+                note_id: None,
+                title: None,
+                source: Some("user".into()),
+            },
+            cx,
+        );
         self.folder_dropdown = None;
         self.overlay = ActiveOverlay::None;
         cx.notify();
@@ -2932,6 +3433,7 @@ impl MyNoteApp {
         if self.saving {
             return;
         }
+        desktop_card::DesktopCardManager::close_all(&self.backend, false, cx);
         self.folder_dropdown = None;
         self.start_exit_sync(cx);
     }
@@ -3265,13 +3767,16 @@ impl Render for MyNoteApp {
             .on_action(cx.listener(|this, _: &OpenQuickCapture, window, cx| {
                 this.open_quick_capture(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &CycleEditorMode, _, cx| {
+            .on_action(cx.listener(|this, _: &OpenDesktopCard, _, cx| {
+                desktop_card::DesktopCardManager::summon_from_hotkey(this.backend.clone(), cx);
+            }))
+            .on_action(cx.listener(|this, _: &CycleEditorMode, window, cx| {
                 let next = match this.mode {
                     EditorMode::Edit => EditorMode::Split,
                     EditorMode::Split => EditorMode::Preview,
                     EditorMode::Preview => EditorMode::Edit,
                 };
-                this.set_editor_mode(next, cx);
+                this.set_editor_mode(next, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleFocusMode, _, cx| {
                 this.toggle_focus_mode(false, cx);
@@ -3416,5 +3921,102 @@ impl Render for MyNoteApp {
                 )
             })
             .into_any_element()
+    }
+}
+
+fn compute_content_hash(note_id: &str, body: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    note_id.hash(&mut hasher);
+    body.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// For large Markdown documents, finds a safe block boundary at or after `min_bytes`
+/// (outside fenced code blocks and `$$` display math blocks) so the first viewport can
+/// paint immediately while the full document finishes parsing on the next frame.
+fn slice_markdown_preview_prefix(body: &str, min_bytes: usize) -> Option<&str> {
+    if body.len() <= min_bytes + 1_280 {
+        return None;
+    }
+    let max_cut = (body.len() * 3) / 4;
+    let mut offset = 0usize;
+    let mut in_fence: Option<u8> = None;
+    let mut in_math = false;
+
+    for line in body.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if let Some(fence_ch) = in_fence {
+            if (fence_ch == b'`' && trimmed.starts_with("```"))
+                || (fence_ch == b'~' && trimmed.starts_with("~~~"))
+            {
+                in_fence = None;
+            }
+        } else if in_math {
+            if trimmed.starts_with("$$") {
+                in_math = false;
+            }
+        } else if trimmed.starts_with("```") {
+            in_fence = Some(b'`');
+        } else if trimmed.starts_with("~~~") {
+            in_fence = Some(b'~');
+        } else if trimmed.starts_with("$$") {
+            // Single-line `$$...$$` opens and closes on the same line
+            let rest = trimmed.trim_end();
+            if rest.len() <= 2 || !rest.ends_with("$$") {
+                in_math = true;
+            }
+        }
+
+        let line_end = offset + line.len();
+        if in_fence.is_none() && !in_math && line_end >= min_bytes {
+            if line_end >= max_cut {
+                return None;
+            }
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                let cut = if trimmed.starts_with('#') && offset > 0 {
+                    offset
+                } else {
+                    line_end
+                };
+                if cut > 0 && cut < max_cut {
+                    return Some(&body[..cut]);
+                }
+            }
+        }
+        offset = line_end;
+    }
+    None
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::slice_markdown_preview_prefix;
+
+    #[test]
+    fn preview_prefix_respects_code_and_math_fences() {
+        let mut doc = String::new();
+        doc.push_str("# Intro\n\n");
+        for i in 0..80 {
+            doc.push_str(&format!("Paragraph {i} with enough Markdown content to exceed threshold.\n\n"));
+        }
+        doc.push_str("```rust\n");
+        for i in 0..60 {
+            doc.push_str(&format!("let x_{i} = {i};\n"));
+        }
+        doc.push_str("```\n\n# Tail\n\n");
+        for i in 0..80 {
+            doc.push_str(&format!("Trailing section paragraph {i} with rich content.\n\n"));
+        }
+
+        let prefix = slice_markdown_preview_prefix(&doc, 4_200).expect("should slice large doc");
+        assert!(prefix.len() >= 4_200);
+        assert!(prefix.len() < doc.len());
+        // Must never cut inside an unclosed fenced code block
+        assert_eq!(prefix.matches("```").count() % 2, 0);
+    }
+
+    #[test]
+    fn preview_prefix_skips_small_notes() {
+        assert!(slice_markdown_preview_prefix("Short note\n\nHello world", 4_200).is_none());
     }
 }

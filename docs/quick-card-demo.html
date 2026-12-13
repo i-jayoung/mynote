@@ -1,0 +1,1657 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MyNote — 桌面悬浮小卡片交互原型</title>
+  <style>
+    :root {
+      /* Exact MyNote theme.rs tokens */
+      --bg0: #15161b;
+      --bg1: #1a1c22;
+      --bg2: #1f2128;
+      --bg3: #292c36;
+      --bg4: #323643;
+      --line: #272a34;
+      --line2: #373b49;
+      --fg: #e7e4dd;
+      --fg2: #a8abb6;
+      --fg3: #707482;
+      --amber: #e3b25f;
+      --amber-hover: #edc072;
+      --amber-active: #cf9d4a;
+      --amber-bg: rgba(227, 178, 95, 0.14);
+      --amber-bg-hover: rgba(227, 178, 95, 0.23);
+      --teal: #6fc3b2;
+      --teal-bg: rgba(111, 195, 178, 0.14);
+      --violet: #a99cf0;
+      --red: #e0736a;
+      --hover-subtle: rgba(255, 255, 255, 0.04);
+      --shadow-card: 0 22px 54px rgba(0, 0, 0, 0.56), 0 4px 16px rgba(0, 0, 0, 0.36);
+      --shadow-dock: -6px 8px 24px rgba(0, 0, 0, 0.48);
+      --ease-out-cubic: cubic-bezier(0.22, 1, 0.36, 1);
+      --taskbar-h: 46px;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: #0d0f14;
+      color: var(--fg);
+      user-select: none;
+    }
+
+    /* ==================== Simulated Desktop Environment ==================== */
+    .desktop {
+      position: relative;
+      width: 100vw;
+      height: calc(100vh - var(--taskbar-h));
+      background:
+        radial-gradient(circle at 18% 22%, rgba(227, 178, 95, 0.09), transparent 38%),
+        radial-gradient(circle at 78% 76%, rgba(111, 195, 178, 0.08), transparent 42%),
+        radial-gradient(circle at 52% 40%, rgba(169, 156, 240, 0.05), transparent 50%),
+        linear-gradient(145deg, #101218 0%, #141822 48%, #0f1219 100%);
+      overflow: hidden;
+    }
+
+    /* Subtle dot grid on desktop wallpaper */
+    .desktop::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background-image: radial-gradient(rgba(255, 255, 255, 0.045) 1px, transparent 1px);
+      background-size: 28px 28px;
+      pointer-events: none;
+    }
+
+    /* Mock background app window (so user can click it to simulate app focus switch / blur) */
+    .mock-window {
+      position: absolute;
+      left: 48px;
+      top: 96px;
+      width: min(640px, calc(100vw - 440px));
+      min-width: 340px;
+      height: min(460px, calc(100vh - 210px));
+      background: rgba(22, 24, 31, 0.86);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      border-radius: 12px;
+      box-shadow: 0 18px 46px rgba(0, 0, 0, 0.38);
+      backdrop-filter: blur(12px);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .mock-window.active-bg {
+      border-color: rgba(111, 195, 178, 0.35);
+      box-shadow: 0 22px 54px rgba(0, 0, 0, 0.5);
+    }
+
+    .mock-titlebar {
+      height: 36px;
+      padding: 0 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      background: rgba(255, 255, 255, 0.02);
+      font-size: 12px;
+      color: var(--fg3);
+    }
+
+    .mock-dots {
+      display: flex;
+      gap: 7px;
+      align-items: center;
+    }
+
+    .mock-dots span {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #2f3340;
+    }
+
+    .mock-body {
+      padding: 20px 22px;
+      font-size: 13px;
+      line-height: 1.75;
+      color: var(--fg2);
+      overflow-y: auto;
+      flex: 1;
+    }
+
+    .mock-body h3 {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--fg);
+      margin-bottom: 10px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .mock-body .tag-pill {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 2px 8px;
+      border-radius: 99px;
+      background: var(--teal-bg);
+      color: var(--teal);
+    }
+
+    .guide-list {
+      list-style: none;
+      display: grid;
+      gap: 9px;
+      margin-top: 12px;
+    }
+
+    .guide-list li {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 9px 12px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.025);
+      border: 1px solid rgba(255, 255, 255, 0.04);
+    }
+
+    .guide-num {
+      flex-shrink: 0;
+      width: 20px;
+      height: 20px;
+      border-radius: 6px;
+      background: var(--amber-bg);
+      color: var(--amber);
+      font-size: 11px;
+      font-weight: 700;
+      display: grid;
+      place-items: center;
+      margin-top: 1px;
+    }
+
+    kbd {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--bg3);
+      border: 1px solid var(--line2);
+      color: var(--fg);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      line-height: 1.4;
+      margin: 0 2px;
+    }
+
+    /* ==================== Top Prototype Control HUD ==================== */
+    .hud-bar {
+      position: fixed;
+      top: 16px;
+      left: 48px;
+      right: 54px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      z-index: 20;
+      pointer-events: none;
+    }
+
+    .hud-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: rgba(26, 28, 34, 0.88);
+      border: 1px solid var(--line2);
+      border-radius: 10px;
+      padding: 6px 10px;
+      backdrop-filter: blur(12px);
+      pointer-events: auto;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+      flex-wrap: wrap;
+    }
+
+    .hud-brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--fg);
+      padding-right: 8px;
+      border-right: 1px solid var(--line);
+    }
+
+    .brand-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--amber);
+      box-shadow: 0 0 10px rgba(227, 178, 95, 0.65);
+    }
+
+    .hud-btn {
+      appearance: none;
+      border: 1px solid var(--line2);
+      background: var(--bg2);
+      color: var(--fg2);
+      font-size: 12px;
+      padding: 5px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.16s ease;
+    }
+
+    .hud-btn:hover {
+      background: var(--bg3);
+      color: var(--fg);
+      border-color: #464b5d;
+    }
+
+    .hud-btn.primary {
+      background: var(--amber);
+      color: var(--bg0);
+      border-color: var(--amber);
+      font-weight: 600;
+    }
+
+    .hud-btn.primary:hover {
+      background: var(--amber-hover);
+      border-color: var(--amber-hover);
+    }
+
+    .hud-select {
+      background: var(--bg2);
+      color: var(--fg2);
+      border: 1px solid var(--line2);
+      border-radius: 7px;
+      padding: 4px 8px;
+      font-size: 12px;
+      outline: none;
+      cursor: pointer;
+    }
+
+    .hud-select:hover {
+      color: var(--fg);
+      border-color: #464b5d;
+    }
+
+    .hud-label {
+      font-size: 11.5px;
+      color: var(--fg3);
+      margin-left: 2px;
+    }
+
+    /* ==================== Right Edge Rail Guide (visible during right-drag) ==================== */
+    .edge-rail {
+      position: fixed;
+      top: 0;
+      right: 0;
+      width: 4px;
+      height: calc(100vh - var(--taskbar-h));
+      background: linear-gradient(180deg, transparent, rgba(227, 178, 95, 0.55), transparent);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.18s ease;
+      z-index: 40;
+    }
+
+    .edge-rail.visible {
+      opacity: 1;
+    }
+
+    .drag-y-pill {
+      position: fixed;
+      right: 48px;
+      padding: 4px 9px;
+      border-radius: 6px;
+      background: var(--bg2);
+      border: 1px solid var(--amber);
+      color: var(--amber);
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      pointer-events: none;
+      opacity: 0;
+      transform: translateY(-50%);
+      transition: opacity 0.14s ease;
+      z-index: 95;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+    }
+
+    .drag-y-pill.visible {
+      opacity: 1;
+    }
+
+    /* ==================== Floating Quick Card (Expanded State) ==================== */
+    .quick-card {
+      position: fixed;
+      width: 376px;
+      height: 312px;
+      min-width: 300px;
+      min-height: 220px;
+      background: var(--bg2);
+      border: 1px solid var(--line2);
+      border-radius: 13px;
+      box-shadow: var(--shadow-card);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      z-index: 60;
+      transform-origin: right center;
+      transition:
+        left 0.34s var(--ease-out-cubic),
+        top 0.34s var(--ease-out-cubic),
+        width 0.34s var(--ease-out-cubic),
+        height 0.34s var(--ease-out-cubic),
+        opacity 0.24s ease,
+        transform 0.32s var(--ease-out-cubic),
+        border-color 0.2s ease,
+        box-shadow 0.2s ease;
+    }
+
+    .quick-card.dragging {
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+      cursor: grabbing;
+      box-shadow: 0 28px 66px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(227, 178, 95, 0.45);
+    }
+
+    .quick-card.focused {
+      border-color: rgba(227, 178, 95, 0.48);
+    }
+
+    .quick-card.pinned {
+      border-color: rgba(227, 178, 95, 0.62);
+    }
+
+    .quick-card.hidden-state {
+      opacity: 0;
+      pointer-events: none;
+      transform: scale(0.94) translateY(8px);
+    }
+
+    .quick-card.docked-state {
+      opacity: 0;
+      pointer-events: none;
+      transform: translateX(36px) scale(0.86);
+    }
+
+    /* Card Header */
+    .card-header {
+      height: 42px;
+      padding: 0 10px 0 12px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--bg1);
+      border-bottom: 1px solid var(--line);
+      cursor: grab;
+      flex-shrink: 0;
+    }
+
+    .card-header:active {
+      cursor: grabbing;
+    }
+
+    .card-grip {
+      display: grid;
+      grid-template-columns: repeat(2, 3px);
+      gap: 2.5px;
+      opacity: 0.45;
+      padding: 4px 2px;
+      flex-shrink: 0;
+    }
+
+    .card-grip span {
+      width: 3px;
+      height: 3px;
+      border-radius: 50%;
+      background: var(--fg2);
+    }
+
+    .card-title-input {
+      flex: 1;
+      min-width: 0;
+      background: transparent;
+      border: none;
+      outline: none;
+      color: var(--fg);
+      font-size: 13.5px;
+      font-weight: 600;
+      padding: 4px 4px;
+      border-radius: 5px;
+      cursor: text;
+    }
+
+    .card-title-input::placeholder {
+      color: var(--fg3);
+      font-weight: 500;
+    }
+
+    .card-title-input:focus {
+      background: rgba(255, 255, 255, 0.04);
+    }
+
+    .card-actions {
+      display: flex;
+      align-items: center;
+      gap: 3px;
+      flex-shrink: 0;
+    }
+
+    .icon-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--fg2);
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .icon-btn:hover {
+      background: var(--bg3);
+      color: var(--fg);
+    }
+
+    .icon-btn.pin-active {
+      background: var(--amber-bg);
+      border-color: rgba(227, 178, 95, 0.42);
+      color: var(--amber);
+    }
+
+    .icon-btn.pin-active:hover {
+      background: var(--amber-bg-hover);
+    }
+
+    .icon-btn.danger:hover {
+      background: rgba(224, 115, 106, 0.16);
+      color: var(--red);
+    }
+
+    .icon-btn svg {
+      width: 15px;
+      height: 15px;
+      stroke-width: 1.9;
+    }
+
+    /* Card Editor Body */
+    .card-body {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+      background: var(--bg2);
+    }
+
+    .card-textarea {
+      flex: 1;
+      width: 100%;
+      resize: none;
+      border: none;
+      outline: none;
+      background: transparent;
+      color: var(--fg);
+      font-family: inherit;
+      font-size: 13.5px;
+      line-height: 1.68;
+      padding: 12px 15px 10px;
+      caret-color: var(--amber);
+      user-select: text;
+    }
+
+    .card-textarea::placeholder {
+      color: var(--fg3);
+    }
+
+    .card-textarea::selection,
+    .card-title-input::selection {
+      background: rgba(227, 178, 95, 0.25);
+    }
+
+    /* Quick markdown toolbar row */
+    .mini-tools {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 0 12px 6px;
+    }
+
+    .mini-chip {
+      border: none;
+      background: transparent;
+      color: var(--fg3);
+      font-size: 11.5px;
+      padding: 3px 7px;
+      border-radius: 5px;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+
+    .mini-chip:hover {
+      background: var(--hover-subtle);
+      color: var(--fg);
+    }
+
+    /* Card Footer */
+    .card-footer {
+      position: relative;
+      height: 36px;
+      padding: 0 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-top: 1px solid var(--line);
+      background: var(--bg1);
+      font-size: 11.5px;
+      color: var(--fg3);
+      flex-shrink: 0;
+    }
+
+    .status-left {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--teal);
+      flex-shrink: 0;
+    }
+
+    .status-dot.saving {
+      background: var(--amber);
+    }
+
+    .folder-badge {
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--bg3);
+      color: var(--fg2);
+      font-size: 11px;
+    }
+
+    .status-hint {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Auto-collapse countdown bar at very bottom of card */
+    .collapse-progress {
+      position: absolute;
+      left: 0;
+      bottom: 0;
+      height: 2px;
+      width: 0%;
+      background: linear-gradient(90deg, var(--amber), var(--teal));
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .collapse-progress.running {
+      opacity: 1;
+    }
+
+    /* Resize handle (bottom-right) */
+    .resize-handle {
+      position: absolute;
+      right: 2px;
+      bottom: 2px;
+      width: 14px;
+      height: 14px;
+      cursor: nwse-resize;
+      opacity: 0.35;
+      transition: opacity 0.15s ease;
+    }
+
+    .resize-handle:hover {
+      opacity: 0.9;
+    }
+
+    .resize-handle::after {
+      content: "";
+      position: absolute;
+      right: 3px;
+      bottom: 3px;
+      width: 6px;
+      height: 6px;
+      border-right: 1.5px solid var(--fg2);
+      border-bottom: 1.5px solid var(--fg2);
+      border-bottom-right-radius: 2px;
+    }
+
+    /* ==================== Collapsed Right-Edge Vertical Tab ==================== */
+    .dock-tab {
+      position: fixed;
+      right: 0;
+      width: 36px;
+      min-height: 92px;
+      max-height: 240px;
+      padding: 12px 0 13px;
+      background: rgba(31, 33, 40, 0.94);
+      border: 1px solid var(--line2);
+      border-right: none;
+      border-radius: 11px 0 0 11px;
+      box-shadow: var(--shadow-dock);
+      backdrop-filter: blur(12px);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 9px;
+      cursor: pointer;
+      z-index: 65;
+      opacity: 0;
+      transform: translateX(100%);
+      pointer-events: none;
+      transition:
+        transform 0.3s var(--ease-out-cubic),
+        opacity 0.22s ease,
+        width 0.18s var(--ease-out-cubic),
+        background 0.16s ease,
+        border-color 0.16s ease;
+    }
+
+    .dock-tab.visible {
+      opacity: 1;
+      transform: translateX(0);
+      pointer-events: auto;
+    }
+
+    .dock-tab:hover {
+      width: 42px;
+      background: var(--bg3);
+      border-color: rgba(227, 178, 95, 0.6);
+    }
+
+    .dock-tab.right-dragging {
+      width: 42px;
+      background: var(--bg3);
+      border-color: var(--amber);
+      cursor: ns-resize;
+      box-shadow: -8px 12px 30px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(227, 178, 95, 0.45);
+      transition: width 0.12s ease, background 0.12s ease;
+    }
+
+    /* Left amber glow accent strip on dock tab */
+    .dock-tab::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 14px;
+      bottom: 14px;
+      width: 3px;
+      border-radius: 0 3px 3px 0;
+      background: var(--amber);
+      opacity: 0.72;
+      transition: opacity 0.16s ease, top 0.16s ease, bottom 0.16s ease;
+    }
+
+    .dock-tab:hover::before,
+    .dock-tab.right-dragging::before {
+      opacity: 1;
+      top: 10px;
+      bottom: 10px;
+    }
+
+    .dock-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--amber);
+      flex-shrink: 0;
+      box-shadow: 0 0 8px rgba(227, 178, 95, 0.55);
+    }
+
+    .dock-title {
+      writing-mode: vertical-rl;
+      text-orientation: upright;
+      font-size: 12.5px;
+      font-weight: 600;
+      letter-spacing: 0.12em;
+      color: var(--fg);
+      max-height: 168px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      line-height: 1;
+    }
+
+    .dock-tooltip {
+      position: absolute;
+      right: 48px;
+      top: 50%;
+      transform: translateY(-50%) translateX(6px);
+      background: var(--bg1);
+      border: 1px solid var(--line2);
+      color: var(--fg2);
+      font-size: 11.5px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      white-space: nowrap;
+      pointer-events: none;
+      opacity: 0;
+      transition: all 0.18s ease;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    }
+
+    .dock-tab:hover .dock-tooltip {
+      opacity: 1;
+      transform: translateY(-50%) translateX(0);
+    }
+
+    .dock-tab.right-dragging .dock-tooltip {
+      opacity: 0;
+    }
+
+    /* ==================== Simulated Windows Taskbar ==================== */
+    .taskbar {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: var(--taskbar-h);
+      background: rgba(18, 20, 26, 0.94);
+      border-top: 1px solid rgba(255, 255, 255, 0.07);
+      backdrop-filter: blur(16px);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 18px;
+      z-index: 80;
+    }
+
+    .taskbar-center {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .tb-app {
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--fg2);
+      font-size: 12px;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .tb-app:hover {
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--fg);
+    }
+
+    .tb-app.active {
+      background: rgba(255, 255, 255, 0.08);
+      border-color: rgba(255, 255, 255, 0.08);
+      color: var(--fg);
+    }
+
+    .tb-tray {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--fg2);
+    }
+
+    .tray-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 9px;
+      border-radius: 6px;
+      background: var(--amber-bg);
+      color: var(--amber);
+      font-size: 11.5px;
+      cursor: pointer;
+      border: 1px solid rgba(227, 178, 95, 0.25);
+    }
+
+    .tray-pill:hover {
+      background: var(--amber-bg-hover);
+    }
+
+    /* Toast feedback */
+    .toast {
+      position: fixed;
+      left: 50%;
+      bottom: 64px;
+      transform: translateX(-50%) translateY(14px);
+      background: var(--bg2);
+      border: 1px solid var(--line2);
+      color: var(--fg);
+      padding: 8px 14px;
+      border-radius: 9px;
+      font-size: 12.5px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+      opacity: 0;
+      pointer-events: none;
+      transition: all 0.22s var(--ease-out-cubic);
+      z-index: 100;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+  </style>
+</head>
+<body>
+  <div class="desktop" id="desktop">
+    <!-- Top Control Bar for Interactive Preview -->
+    <div class="hud-bar">
+      <div class="hud-group">
+        <div class="hud-brand">
+          <span class="brand-dot"></span>
+          MyNote 悬浮小卡片 · 交互原型
+        </div>
+        <button class="hud-btn primary" id="btnSummon" title="快捷键 Alt+Q 或点击呼出">
+          ⚡ 呼出 / 展开卡片 (<span id="shortcutLabel">Alt+Q</span>)
+        </button>
+        <button class="hud-btn" id="btnNewCard">+ 新增一张卡片</button>
+        <button class="hud-btn" id="btnSimulateBlur">点击其他应用（测试自动收回）</button>
+      </div>
+
+      <div class="hud-group">
+        <span class="hud-label">自动收回触发：</span>
+        <select class="hud-select" id="collapseMode">
+          <option value="blur" selected>失焦后自动收回（推荐）</option>
+          <option value="leave">鼠标移出后自动收回</option>
+          <option value="both">失焦或鼠标移出均收回</option>
+        </select>
+        <span class="hud-label">延迟：</span>
+        <select class="hud-select" id="collapseDelay">
+          <option value="300">0.3s</option>
+          <option value="700" selected>0.7s</option>
+          <option value="1500">1.5s</option>
+        </select>
+      </div>
+    </div>
+
+    <!-- Simulated Background Application Window -->
+    <div class="mock-window" id="mockWindow">
+      <div class="mock-titlebar">
+        <div class="mock-dots">
+          <span></span><span></span><span></span>
+          <span style="width:auto;height:auto;background:none;margin-left:6px;color:var(--fg2);">
+            模拟桌面上的其他窗口（浏览器 / IDE）
+          </span>
+        </div>
+        <span>点击此处可模拟卡片失焦</span>
+      </div>
+      <div class="mock-body">
+        <h3>
+          交互体验指引
+          <span class="tag-pill">所有操作均为真实可交互</span>
+        </h3>
+        <p style="color: var(--fg3); font-size: 12.5px;">
+          本页面复用 MyNote 现有的暗色琥珀设计规范（<code>theme.rs</code>），用于预览桌面悬浮小卡片的完整手感：
+        </p>
+        <ul class="guide-list">
+          <li>
+            <span class="guide-num">1</span>
+            <div>
+              <strong style="color:var(--fg);">快捷键呼出与直接输入：</strong>
+              按 <kbd>Alt</kbd>+<kbd>Q</kbd>（或点上方琥珀色按钮）立即呼出卡片并聚焦输入框；输入标题与正文会自动保存并同步更新右侧竖排标题。
+            </div>
+          </li>
+          <li>
+            <span class="guide-num">2</span>
+            <div>
+              <strong style="color:var(--fg);">自动收回到桌面右侧：</strong>
+              在<strong style="color:var(--amber);">未固定</strong>状态下，点击本窗口或空白桌面（失焦），卡片底部出现细进度条后自动平滑贴边收起，竖向显示标题。
+            </div>
+          </li>
+          <li>
+            <span class="guide-num">3</span>
+            <div>
+              <strong style="color:var(--fg);">鼠标右键上下拖动位置：</strong>
+              收起到右侧后，在竖排标签上按住 <strong style="color:var(--teal);">鼠标右键</strong> 上下拖动，可自由调整停靠高度（不会弹出右键菜单），释放后记忆新高度。
+            </div>
+          </li>
+          <li>
+            <span class="guide-num">4</span>
+            <div>
+              <strong style="color:var(--fg);">左键点击展开回到原位置：</strong>
+              左键拖动卡片标题栏放到桌面任意位置；收起后再<strong style="color:var(--fg);">左键点击</strong>右侧竖排标签，卡片会精准飞回你上次放置的位置并聚焦继续输入。
+            </div>
+          </li>
+          <li>
+            <span class="guide-num">5</span>
+            <div>
+              <strong style="color:var(--fg);">固定卡片（置顶不收回）：</strong>
+              点击卡片右上角图钉图标固定卡片，固定后点击其他窗口不会收回；取消固定则恢复自动收回。按 <kbd>Esc</kbd> 可随时手动收起。
+            </div>
+          </li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- Right edge visual rail when dragging vertically -->
+    <div class="edge-rail" id="edgeRail"></div>
+    <div class="drag-y-pill" id="dragYPill">Y: 220px</div>
+
+    <!-- Cards Container (supports 1 or multiple desktop cards) -->
+    <div id="cardsLayer"></div>
+  </div>
+
+  <!-- Simulated Taskbar -->
+  <div class="taskbar">
+    <div style="font-size:12px;color:var(--fg3);">Windows 桌面模拟环境</div>
+    <div class="taskbar-center">
+      <button class="tb-app active" id="tbMockApp">💻 其他工作窗口</button>
+      <button class="tb-app" id="tbSummon">⚡ MyNote 快速卡片</button>
+    </div>
+    <div class="tb-tray">
+      <div class="tray-pill" id="trayIcon" title="MyNote 后台托盘运行中（点击呼出卡片）">
+        <span style="width:7px;height:7px;border-radius:50%;background:var(--amber);"></span>
+        MyNote 托盘
+      </div>
+      <span id="clock">23:40</span>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    (() => {
+      const desktop = document.getElementById('desktop');
+      const cardsLayer = document.getElementById('cardsLayer');
+      const mockWindow = document.getElementById('mockWindow');
+      const edgeRail = document.getElementById('edgeRail');
+      const dragYPill = document.getElementById('dragYPill');
+      const collapseModeEl = document.getElementById('collapseMode');
+      const collapseDelayEl = document.getElementById('collapseDelay');
+      const toastEl = document.getElementById('toast');
+
+      const TASKBAR_H = 46;
+      let nextCardId = 1;
+      let zCounter = 60;
+      let toastTimer = null;
+      const cards = new Map();
+
+      function showToast(msg) {
+        toastEl.textContent = msg;
+        toastEl.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2100);
+      }
+
+      function clamp(val, min, max) {
+        return Math.max(min, Math.min(max, val));
+      }
+
+      function desktopBounds() {
+        return {
+          w: window.innerWidth,
+          h: window.innerHeight - TASKBAR_H,
+        };
+      }
+
+      function deriveDisplayTitle(card) {
+        const t = card.title.trim();
+        if (t) return t;
+        const firstLine = card.body
+          .split('\n')
+          .map(l => l.replace(/^#+\s*/, '').trim())
+          .find(Boolean);
+        return firstLine ? firstLine.slice(0, 14) : '快速便签';
+      }
+
+      function createCard({
+        title = '今日灵感速记',
+        body = '- 按 Alt+Q 随时呼出，不打断当前工作\n- 失焦自动贴边收起到右侧\n- 右键上下拖动竖排标签位置',
+        x = null,
+        y = null,
+        dockY = null,
+        pinned = false,
+      } = {}) {
+        const id = nextCardId++;
+        const bounds = desktopBounds();
+        const cardW = 376;
+        const cardH = 312;
+        const offset = (cards.size % 4) * 28;
+
+        const initX = x ?? clamp(bounds.w - cardW - 76 - offset, 24, bounds.w - cardW - 20);
+        const initY = y ?? clamp(118 + offset, 68, bounds.h - cardH - 20);
+        const initDockY = dockY ?? clamp(160 + (cards.size % 5) * 148, 74, bounds.h - 170);
+
+        const state = {
+          id,
+          title,
+          body,
+          width: cardW,
+          height: cardH,
+          expandedPos: { x: initX, y: initY },
+          dockY: initDockY,
+          pinned,
+          mode: 'expanded', // 'expanded' | 'docked' | 'hidden'
+          focused: false,
+          collapseTimer: null,
+          saveTimer: null,
+        };
+
+        // ---- Build Expanded Card DOM ----
+        const cardEl = document.createElement('div');
+        cardEl.className = 'quick-card';
+        cardEl.style.left = `${state.expandedPos.x}px`;
+        cardEl.style.top = `${state.expandedPos.y}px`;
+        cardEl.style.width = `${state.width}px`;
+        cardEl.style.height = `${state.height}px`;
+        cardEl.style.zIndex = ++zCounter;
+
+        cardEl.innerHTML = `
+          <div class="card-header" data-role="header">
+            <div class="card-grip" title="按住左键拖动卡片">
+              <span></span><span></span>
+              <span></span><span></span>
+              <span></span><span></span>
+            </div>
+            <input
+              class="card-title-input"
+              type="text"
+              placeholder="输入标题（收起时竖向显示）..."
+              spellcheck="false"
+            />
+            <div class="card-actions">
+              <button class="icon-btn" data-action="pin" title="固定卡片（不自动收回）">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 17v5"/>
+                  <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>
+                </svg>
+              </button>
+              <button class="icon-btn" data-action="dock" title="立即收起到右侧 (Esc)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M13 17l5-5-5-5"/>
+                  <path d="M6 12h12"/>
+                  <path d="M21 5v14"/>
+                </svg>
+              </button>
+              <button class="icon-btn danger" data-action="close" title="关闭此卡片">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M18 6 6 18"/>
+                  <path d="m6 6 12 12"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div class="card-body">
+            <textarea
+              class="card-textarea"
+              placeholder="直接输入想法、待办或 Markdown 内容...\n\n提示：点击外部失焦会自动收起到右侧，点击图钉可固定在桌面"
+              spellcheck="false"
+            ></textarea>
+            <div class="mini-tools">
+              <button class="mini-chip" data-insert="- [ ] ">☑ 待办</button>
+              <button class="mini-chip" data-insert="## ">H 标题</button>
+              <button class="mini-chip" data-insert="**强调**">B 加粗</button>
+              <button class="mini-chip" data-insert="\`code\`">&lt;/&gt; 代码</button>
+            </div>
+          </div>
+          <div class="card-footer">
+            <div class="status-left">
+              <span class="status-dot" data-role="dot"></span>
+              <span class="folder-badge">收件箱</span>
+              <span class="status-hint" data-role="status">已自动保存</span>
+            </div>
+            <span data-role="modeHint" style="color:var(--fg3);">失焦自动收回</span>
+            <div class="collapse-progress" data-role="progress"></div>
+            <div class="resize-handle" data-role="resize" title="拖拽调整大小"></div>
+          </div>
+        `;
+
+        // ---- Build Docked Vertical Tab DOM ----
+        const dockEl = document.createElement('div');
+        dockEl.className = 'dock-tab';
+        dockEl.style.top = `${state.dockY}px`;
+        dockEl.innerHTML = `
+          <span class="dock-dot"></span>
+          <span class="dock-title"></span>
+          <div class="dock-tooltip">
+            <strong style="color:var(--fg);">左键</strong> 展开回原位 · <strong style="color:var(--amber);">右键按住</strong> 上下拖动
+          </div>
+        `;
+
+        cardsLayer.appendChild(cardEl);
+        cardsLayer.appendChild(dockEl);
+
+        const titleInput = cardEl.querySelector('.card-title-input');
+        const textarea = cardEl.querySelector('.card-textarea');
+        const headerEl = cardEl.querySelector('[data-role="header"]');
+        const pinBtn = cardEl.querySelector('[data-action="pin"]');
+        const dockBtn = cardEl.querySelector('[data-action="dock"]');
+        const closeBtn = cardEl.querySelector('[data-action="close"]');
+        const dotEl = cardEl.querySelector('[data-role="dot"]');
+        const statusEl = cardEl.querySelector('[data-role="status"]');
+        const modeHintEl = cardEl.querySelector('[data-role="modeHint"]');
+        const progressEl = cardEl.querySelector('[data-role="progress"]');
+        const resizeEl = cardEl.querySelector('[data-role="resize"]');
+        const dockTitleEl = dockEl.querySelector('.dock-title');
+
+        titleInput.value = state.title;
+        textarea.value = state.body;
+
+        const api = {
+          state,
+          cardEl,
+          dockEl,
+          syncUI,
+          expand,
+          dock,
+          togglePin,
+          focusCard,
+          cancelCollapse,
+          scheduleCollapse,
+          destroy,
+        };
+        cards.set(id, api);
+
+        function syncUI() {
+          dockTitleEl.textContent = deriveDisplayTitle(state);
+          pinBtn.classList.toggle('pin-active', state.pinned);
+          cardEl.classList.toggle('pinned', state.pinned);
+          pinBtn.title = state.pinned ? '已固定（点击取消固定）' : '固定卡片（不自动收回）';
+          modeHintEl.textContent = state.pinned ? '📌 已固定置顶' : '失焦自动收回';
+          modeHintEl.style.color = state.pinned ? 'var(--amber)' : 'var(--fg3)';
+        }
+
+        function markSaving() {
+          dotEl.classList.add('saving');
+          statusEl.textContent = '保存中...';
+          clearTimeout(state.saveTimer);
+          state.saveTimer = setTimeout(() => {
+            dotEl.classList.remove('saving');
+            statusEl.textContent = '已同步至收件箱';
+          }, 420);
+        }
+
+        function cancelCollapse() {
+          if (state.collapseTimer) {
+            clearTimeout(state.collapseTimer);
+            state.collapseTimer = null;
+          }
+          progressEl.style.transition = 'none';
+          progressEl.style.width = '0%';
+          progressEl.classList.remove('running');
+        }
+
+        function scheduleCollapse(reason = 'blur') {
+          if (state.pinned || state.mode !== 'expanded') return;
+          const mode = collapseModeEl.value;
+          if (reason === 'blur' && mode === 'leave') return;
+          if (reason === 'leave' && mode === 'blur') return;
+          if (reason === 'leave' && state.focused && mode === 'both') {
+            // Don't interrupt while actively typing
+            return;
+          }
+
+          cancelCollapse();
+          const delay = Number(collapseDelayEl.value) || 700;
+
+          // Animate subtle bottom progress bar
+          progressEl.classList.add('running');
+          progressEl.style.transition = 'none';
+          progressEl.style.width = '0%';
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              progressEl.style.transition = `width ${delay}ms linear`;
+              progressEl.style.width = '100%';
+            });
+          });
+
+          state.collapseTimer = setTimeout(() => {
+            state.collapseTimer = null;
+            dock(true);
+          }, delay);
+        }
+
+        function focusCard(focusTarget = 'body') {
+          cancelCollapse();
+          mockWindow.classList.remove('active-bg');
+          cards.forEach(c => {
+            if (c.state.id !== state.id) {
+              c.state.focused = false;
+              c.cardEl.classList.remove('focused');
+              if (c.state.mode === 'expanded' && !c.state.pinned) {
+                c.scheduleCollapse('blur');
+              }
+            }
+          });
+          state.focused = true;
+          cardEl.style.zIndex = ++zCounter;
+          cardEl.classList.add('focused');
+          if (focusTarget === 'body') {
+            textarea.focus();
+            const len = textarea.value.length;
+            textarea.setSelectionRange(len, len);
+          } else if (focusTarget === 'title') {
+            titleInput.focus();
+          }
+        }
+
+        function dock(isAuto = false) {
+          if (state.mode === 'docked') return;
+          cancelCollapse();
+          state.mode = 'docked';
+          state.focused = false;
+          cardEl.classList.remove('focused');
+
+          // Slide card visually toward its docked right-edge position
+          const b = desktopBounds();
+          cardEl.style.left = `${b.w - 60}px`;
+          cardEl.style.top = `${clamp(state.dockY - 40, 20, b.h - state.height - 10)}px`;
+          cardEl.classList.add('docked-state');
+
+          dockEl.style.top = `${clamp(state.dockY, 64, b.h - 110)}px`;
+          dockEl.style.zIndex = ++zCounter;
+          requestAnimationFrame(() => {
+            dockEl.classList.add('visible');
+          });
+
+          if (!isAuto) {
+            showToast(`已收起到右侧：「${deriveDisplayTitle(state)}」`);
+          }
+        }
+
+        function expand() {
+          cancelCollapse();
+          const b = desktopBounds();
+          // Ensure remembered position stays inside current viewport
+          state.expandedPos.x = clamp(state.expandedPos.x, 12, b.w - state.width - 12);
+          state.expandedPos.y = clamp(state.expandedPos.y, 64, b.h - state.height - 12);
+
+          dockEl.classList.remove('visible');
+
+          // Start from near the dock position if coming from docked
+          if (state.mode === 'docked') {
+            cardEl.style.transition = 'none';
+            cardEl.style.left = `${b.w - 90}px`;
+            cardEl.style.top = `${clamp(state.dockY - 20, 64, b.h - state.height - 12)}px`;
+            cardEl.classList.add('docked-state');
+            cardEl.offsetHeight; // force reflow
+            cardEl.style.transition = '';
+          }
+
+          state.mode = 'expanded';
+          cardEl.classList.remove('hidden-state', 'docked-state');
+          cardEl.style.left = `${state.expandedPos.x}px`;
+          cardEl.style.top = `${state.expandedPos.y}px`;
+          focusCard('body');
+        }
+
+        function togglePin() {
+          state.pinned = !state.pinned;
+          if (state.pinned) {
+            cancelCollapse();
+            showToast('📌 已固定卡片（失焦不会自动收回）');
+          } else {
+            showToast('已取消固定（恢复自动收回右侧）');
+          }
+          syncUI();
+        }
+
+        function destroy() {
+          cancelCollapse();
+          clearTimeout(state.saveTimer);
+          cardEl.remove();
+          dockEl.remove();
+          cards.delete(id);
+          showToast('已关闭卡片');
+        }
+
+        // ---- Events: Editing ----
+        titleInput.addEventListener('input', () => {
+          state.title = titleInput.value;
+          syncUI();
+          markSaving();
+        });
+
+        textarea.addEventListener('input', () => {
+          state.body = textarea.value;
+          syncUI();
+          markSaving();
+        });
+
+        cardEl.querySelectorAll('.mini-chip').forEach(btn => {
+          btn.addEventListener('mousedown', e => e.preventDefault());
+          btn.addEventListener('click', () => {
+            const snippet = btn.dataset.insert;
+            const start = textarea.selectionStart;
+            const end = textarea.selectionEnd;
+            const val = textarea.value;
+            textarea.value = val.slice(0, start) + snippet + val.slice(end);
+            const pos = start + snippet.length;
+            textarea.focus();
+            textarea.setSelectionRange(pos, pos);
+            state.body = textarea.value;
+            syncUI();
+            markSaving();
+          });
+        });
+
+        // ---- Events: Card Buttons ----
+        pinBtn.addEventListener('click', e => {
+          e.stopPropagation();
+          togglePin();
+        });
+
+        dockBtn.addEventListener('click', e => {
+          e.stopPropagation();
+          dock(false);
+        });
+
+        closeBtn.addEventListener('click', e => {
+          e.stopPropagation();
+          destroy();
+        });
+
+        // ---- Events: Card Focus & Mouse Leave ----
+        cardEl.addEventListener('mousedown', () => {
+          cancelCollapse();
+          if (!state.focused) {
+            focusCard(null);
+          }
+        });
+
+        cardEl.addEventListener('mouseenter', () => {
+          cancelCollapse();
+        });
+
+        cardEl.addEventListener('mouseleave', () => {
+          scheduleCollapse('leave');
+        });
+
+        // Keyboard inside card
+        cardEl.addEventListener('keydown', e => {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            dock(false);
+          } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+            e.preventDefault();
+            markSaving();
+            showToast(`⚡ 已存入收件箱：「${deriveDisplayTitle(state)}」`);
+            if (!state.pinned) dock(true);
+          }
+        });
+
+        // ---- Events: Drag Expanded Card by Header (Left Mouse) ----
+        let cardDragging = false;
+        let dragOffsetX = 0;
+        let dragOffsetY = 0;
+
+        headerEl.addEventListener('mousedown', e => {
+          if (e.button !== 0) return;
+          if (e.target.closest('button') || e.target === titleInput) return;
+          e.preventDefault();
+          cardDragging = true;
+          cancelCollapse();
+          focusCard(null);
+          cardEl.classList.add('dragging');
+          dragOffsetX = e.clientX - state.expandedPos.x;
+          dragOffsetY = e.clientY - state.expandedPos.y;
+        });
+
+        // ---- Events: Resize Expanded Card (Bottom-Right Corner) ----
+        let resizing = false;
+        let resizeStartX = 0;
+        let resizeStartY = 0;
+        let startW = 0;
+        let startH = 0;
+
+        resizeEl.addEventListener('mousedown', e => {
+          if (e.button !== 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          resizing = true;
+          cancelCollapse();
+          cardEl.classList.add('dragging');
+          resizeStartX = e.clientX;
+          resizeStartY = e.clientY;
+          startW = state.width;
+          startH = state.height;
+        });
+
+        // ---- Events: Docked Tab — Left Click Expand / Right Drag Vertical Move ----
+        let dockRightDragging = false;
+        let dockDragStartY = 0;
+        let dockInitY = 0;
+        let dockMoved = false;
+
+        dockEl.addEventListener('contextmenu', e => {
+          // Suppress browser context menu on the edge tab so Right-Drag feels native!
+          e.preventDefault();
+        });
+
+        dockEl.addEventListener('mousedown', e => {
+          if (e.button === 2) {
+            // Right mouse button -> vertical drag along right edge
+            e.preventDefault();
+            e.stopPropagation();
+            dockRightDragging = true;
+            dockMoved = false;
+            dockDragStartY = e.clientY;
+            dockInitY = state.dockY;
+            dockEl.classList.add('right-dragging');
+            edgeRail.classList.add('visible');
+            dragYPill.classList.add('visible');
+            dragYPill.style.top = `${state.dockY + dockEl.offsetHeight / 2}px`;
+            dragYPill.textContent = `右键调整高度 · Y: ${Math.round(state.dockY)}px`;
+          }
+        });
+
+        dockEl.addEventListener('click', e => {
+          if (e.button !== 0) return;
+          e.stopPropagation();
+          expand();
+        });
+
+        // Global mousemove / mouseup listeners for this card
+        function onMouseMove(e) {
+          const b = desktopBounds();
+          if (cardDragging) {
+            const nx = clamp(e.clientX - dragOffsetX, 12, b.w - state.width - 12);
+            const ny = clamp(e.clientY - dragOffsetY, 64, b.h - state.height - 12);
+            state.expandedPos.x = nx;
+            state.expandedPos.y = ny;
+            cardEl.style.left = `${nx}px`;
+            cardEl.style.top = `${ny}px`;
+          } else if (resizing) {
+            const nw = clamp(startW + (e.clientX - resizeStartX), 300, Math.min(640, b.w - state.expandedPos.x - 16));
+            const nh = clamp(startH + (e.clientY - resizeStartY), 220, Math.min(540, b.h - state.expandedPos.y - 16));
+            state.width = nw;
+            state.height = nh;
+            cardEl.style.width = `${nw}px`;
+            cardEl.style.height = `${nh}px`;
+          } else if (dockRightDragging) {
+            const dy = e.clientY - dockDragStartY;
+            if (Math.abs(dy) > 3) dockMoved = true;
+            const tabH = dockEl.offsetHeight || 110;
+            const ny = clamp(dockInitY + dy, 64, b.h - tabH - 12);
+            state.dockY = ny;
+            dockEl.style.top = `${ny}px`;
+            dragYPill.style.top = `${ny + tabH / 2}px`;
+            dragYPill.textContent = `Y: ${Math.round(ny)}px`;
+          }
+        }
+
+        function onMouseUp(e) {
+          if (cardDragging) {
+            cardDragging = false;
+            cardEl.classList.remove('dragging');
+          }
+          if (resizing) {
+            resizing = false;
+            cardEl.classList.remove('dragging');
+          }
+          if (dockRightDragging && e.button === 2) {
+            dockRightDragging = false;
+            dockEl.classList.remove('right-dragging');
+            edgeRail.classList.remove('visible');
+            dragYPill.classList.remove('visible');
+            if (dockMoved) {
+              showToast(`已保存右侧停靠高度 (Y: ${Math.round(state.dockY)}px)`);
+            }
+          }
+        }
+
+        window.addEventListener('mousemove', onMouseMove);
+        window.addEventListener('mouseup', onMouseUp);
+
+        syncUI();
+        focusCard('body');
+        return api;
+      }
+
+      // ==================== Global Desktop Interactions ====================
+      function simulateDesktopBlur() {
+        mockWindow.classList.add('active-bg');
+        let anyScheduled = false;
+        cards.forEach(c => {
+          c.state.focused = false;
+          c.cardEl.classList.remove('focused');
+          if (c.state.mode === 'expanded' && !c.state.pinned) {
+            c.scheduleCollapse('blur');
+            anyScheduled = true;
+          }
+        });
+        if (!anyScheduled) {
+          const hasPinned = [...cards.values()].some(c => c.state.mode === 'expanded' && c.state.pinned);
+          if (hasPinned) showToast('卡片已固定，不会被失焦收回');
+        }
+      }
+
+      // Clicking desktop background or mock window blurs active cards
+      desktop.addEventListener('mousedown', e => {
+        if (e.target.closest('.quick-card') || e.target.closest('.dock-tab') || e.target.closest('.hud-group')) {
+          return;
+        }
+        simulateDesktopBlur();
+      });
+
+      // Summon / toggle primary card
+      function summonPrimaryCard() {
+        if (cards.size === 0) {
+          createCard();
+          showToast('⚡ 已呼出桌面小卡片');
+          return;
+        }
+        const list = [...cards.values()];
+        // Prefer expanding a docked card; otherwise focus or dock the active one
+        const docked = list.find(c => c.state.mode === 'docked');
+        if (docked) {
+          docked.expand();
+          showToast(`⚡ 已展开卡片：「${deriveDisplayTitle(docked.state)}」`);
+          return;
+        }
+        const first = list[list.length - 1];
+        if (!first.state.focused) {
+          first.focusCard('body');
+          showToast('⚡ 已聚焦小卡片');
+        } else if (!first.state.pinned) {
+          first.dock(false);
+        } else {
+          first.focusCard('body');
+        }
+      }
+
+      // Global shortcut listener (Alt+Q)
+      window.addEventListener('keydown', e => {
+        if (e.altKey && (e.key === 'q' || e.key === 'Q')) {
+          e.preventDefault();
+          summonPrimaryCard();
+        }
+      });
+
+      // HUD & Taskbar Buttons
+      document.getElementById('btnSummon').addEventListener('click', summonPrimaryCard);
+      document.getElementById('tbSummon').addEventListener('click', summonPrimaryCard);
+      document.getElementById('trayIcon').addEventListener('click', summonPrimaryCard);
+      document.getElementById('tbMockApp').addEventListener('click', simulateDesktopBlur);
+      document.getElementById('btnSimulateBlur').addEventListener('click', simulateDesktopBlur);
+
+      const samplePresets = [
+        {
+          title: '周会待办清单',
+          body: '- [ ] 确认桌面悬浮卡片交互方案\n- [ ] 验证 Windows / macOS 多屏坐标\n- [ ] 同步到收件箱默认文件夹',
+        },
+        {
+          title: '临时摘录片段',
+          body: '好的工具应该像桌面便签一样随手可得，用完轻轻滑到屏幕边缘，不占视线。',
+        },
+        {
+          title: 'Bug 排查备忘',
+          body: '检查 `WS_EX_TOOLWINDOW` 避免污染 Alt+Tab，同时兼容托盘 `find_main_hwnd()`。',
+        },
+      ];
+      let presetIdx = 0;
+
+      document.getElementById('btnNewCard').addEventListener('click', () => {
+        const preset = samplePresets[presetIdx % samplePresets.length];
+        presetIdx++;
+        createCard(preset);
+        showToast(`已新增卡片：「${preset.title}」`);
+      });
+
+      // Keep cards inside bounds on window resize
+      window.addEventListener('resize', () => {
+        const b = desktopBounds();
+        cards.forEach(c => {
+          c.state.expandedPos.x = clamp(c.state.expandedPos.x, 12, b.w - c.state.width - 12);
+          c.state.expandedPos.y = clamp(c.state.expandedPos.y, 64, b.h - c.state.height - 12);
+          c.state.dockY = clamp(c.state.dockY, 64, b.h - 110);
+          if (c.state.mode === 'expanded') {
+            c.cardEl.style.left = `${c.state.expandedPos.x}px`;
+            c.cardEl.style.top = `${c.state.expandedPos.y}px`;
+          } else if (c.state.mode === 'docked') {
+            c.dockEl.style.top = `${c.state.dockY}px`;
+          }
+        });
+      });
+
+      // Live taskbar clock
+      function updateClock() {
+        const now = new Date();
+        const hh = String(now.getHours()).padStart(2, '0');
+        const mm = String(now.getMinutes()).padStart(2, '0');
+        document.getElementById('clock').textContent = `${hh}:${mm}`;
+      }
+      updateClock();
+      setInterval(updateClock, 15000);
+
+      // Initialize with one ready-to-use card
+      createCard();
+    })();
+  </script>
+</body>
+</html>

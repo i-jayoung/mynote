@@ -43,14 +43,14 @@ impl MyNoteApp {
             })
             .unwrap_or_else(t::amber);
 
-        // Continuous physics spring selection backdrop + inset amber indicator (86px card + 4px gap = 90px stride)
+        // Continuous physics spring selection backdrop + inset amber indicator (92px card + 4px gap = 96px stride)
         let sliding_indicator: Option<AnyElement> = active_idx.map(|curr| {
-            let to_y = (curr as f32) * 90.0_f32;
+            let to_y = (curr as f32) * 96.0_f32;
             div()
                 .absolute()
                 .left(px(8.))
                 .right(px(16.))
-                .h(px(86.))
+                .h(px(92.))
                 .pl(px(5.))
                 .rounded(px(8.))
                 .bg(t::bg3())
@@ -87,11 +87,15 @@ impl MyNoteApp {
                 let ctx_encrypted = n.encrypted;
                 let ctx_folder = n.folder.clone();
                 let ctx_fp = n.file_path.clone();
-                let is_unlocked = n.encrypted && self.unlocked_passwords.contains_key(&n.id);
+                let is_unlocked = n.encrypted && self.backend.is_note_unlocked(&n.id);
+                let is_on_desktop =
+                    !self.is_trash_view() && self.backend.is_note_on_desktop(&n.id);
+                let show_pin_btn = !self.is_trash_view() && (is_active || is_on_desktop);
+                let pin_note_id = n.id.clone();
 
                 let card = h_flex()
                     .id(("note-item", idx))
-                    .h(px(86.))
+                    .h(px(92.))
                     .w_full()
                     .flex_shrink_0()
                     .pl(px(8.))
@@ -239,33 +243,97 @@ impl MyNoteApp {
                             )
                             .child(
                                 h_flex()
-                                    .gap(px(8.))
+                                    .w_full()
+                                    .h(px(22.))
                                     .items_center()
-                                    .text_size(px(11.))
-                                    .line_height(px(16.))
-                                    .text_color(t::fg3())
-                                    .child(fmt_rel_time(n.updated))
-                                    .child(n.folder.clone())
-                                    .when(n.source == "api", |s| {
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(
+                                        h_flex()
+                                            .gap(px(8.))
+                                            .items_center()
+                                            .min_w(px(0.))
+                                            .text_size(px(11.))
+                                            .line_height(px(16.))
+                                            .text_color(t::fg3())
+                                            .child(fmt_rel_time(n.updated))
+                                            .child(n.folder.clone())
+                                            .when(n.source == "api", |s| {
+                                                s.child(
+                                                    div()
+                                                        .px(px(5.))
+                                                        .rounded(px(4.))
+                                                        .bg(t::teal_bg())
+                                                        .text_color(t::teal())
+                                                        .text_size(px(10.))
+                                                        .child("API"),
+                                                )
+                                            })
+                                            .when(n.source == "mcp", |s| {
+                                                s.child(
+                                                    div()
+                                                        .px(px(5.))
+                                                        .rounded(px(4.))
+                                                        .bg(t::violet_bg())
+                                                        .text_color(t::violet())
+                                                        .text_size(px(10.))
+                                                        .child("MCP"),
+                                                )
+                                            }),
+                                    )
+                                    .when(show_pin_btn, |s| {
+                                        let pin_anim_id = SharedString::from(format!(
+                                            "note-desk-pin-{}-{}",
+                                            n.id, is_on_desktop
+                                        ));
                                         s.child(
                                             div()
-                                                .px(px(5.))
-                                                .rounded(px(4.))
-                                                .bg(t::teal_bg())
-                                                .text_color(t::teal())
-                                                .text_size(px(10.))
-                                                .child("API"),
-                                        )
-                                    })
-                                    .when(n.source == "mcp", |s| {
-                                        s.child(
-                                            div()
-                                                .px(px(5.))
-                                                .rounded(px(4.))
-                                                .bg(t::violet_bg())
-                                                .text_color(t::violet())
-                                                .text_size(px(10.))
-                                                .child("MCP"),
+                                                .id(("note-desktop-pin", idx))
+                                                .w(px(22.))
+                                                .h(px(22.))
+                                                .rounded(px(6.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .flex_shrink_0()
+                                                .cursor_pointer()
+                                                .bg(if is_on_desktop {
+                                                    t::amber_bg()
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .hover(|h| {
+                                                    h.bg(if is_on_desktop {
+                                                        t::amber_bg_hover()
+                                                    } else {
+                                                        t::bg4()
+                                                    })
+                                                })
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_note_desktop_card(
+                                                        pin_note_id.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(
+                                                    Icon::new(LucideIcon::Pin)
+                                                        .size(px(12.5))
+                                                        .text_color(if is_on_desktop {
+                                                            t::amber()
+                                                        } else {
+                                                            t::fg2()
+                                                        }),
+                                                )
+                                                .with_animation(
+                                                    pin_anim_id,
+                                                    Animation::new(Duration::from_millis(160))
+                                                        .with_easing(ease_out_cubic),
+                                                    |el, d| el.opacity(0.25 + 0.75 * d),
+                                                ),
                                         )
                                     }),
                             ),

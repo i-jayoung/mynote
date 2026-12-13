@@ -4,7 +4,7 @@ mod backend;
 mod theme;
 mod ui;
 
-use backend::{AppBackend, apply_window_branding, icon_art};
+use backend::{AppBackend, apply_window_branding, icon_art, register_main_window};
 #[cfg(target_os = "macos")]
 use gpui::{KeyBinding, point};
 use gpui::{
@@ -19,7 +19,19 @@ use ui::{MyNoteApp, bind_app_shortcuts};
 
 actions!(mynote_app, [HideApp, AppQuit]);
 
-gpui_kit_assets::icon_assets!(ExtraIcons, [Lock, LockOpen, KeyRound]);
+gpui_kit_assets::icon_assets!(
+    ExtraIcons,
+    [
+        Lock,
+        LockOpen,
+        KeyRound,
+        Pin,
+        PinOff,
+        ArrowRightToLine,
+        GripVertical,
+        ExternalLink
+    ]
+);
 
 static LOGO_PNG_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
 
@@ -55,15 +67,21 @@ impl AssetSource for AppAssets {
 fn main() {
     let backend = AppBackend::start().expect("Failed to start MyNote backend");
 
-    let app = gpui_platform::application().with_assets(AppAssets);
+    let app = gpui_platform::application()
+        .with_assets(AppAssets)
+        .with_http_client(std::sync::Arc::new(
+            backend::image_loader::MyNoteHttpClient::new(backend.clone()),
+        ));
     app.on_reopen(|cx| {
         cx.activate(true);
+        backend::show_current_process_window();
         if let Some(win) = cx.windows().into_iter().next() {
             let _ = win.update(cx, |_, window, _| window.activate_window());
         }
     });
     app.run(move |cx| {
             gpui_component::init(cx);
+            ui::desktop_card::DesktopCardManager::init(cx);
             #[cfg(target_os = "macos")]
             backend::mac::start(backend.clone(), cx);
             cx.set_reduce_motion(false);
@@ -96,7 +114,17 @@ fn main() {
                     KeyBinding::new("cmd-q", AppQuit, None),
                 ]);
             }
-            cx.on_action(|_: &HideApp, cx| cx.hide());
+            cx.on_action(|_: &HideApp, cx| {
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = cx;
+                    backend::hide_current_process_window();
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    cx.hide();
+                }
+            });
             cx.on_action(|_: &AppQuit, cx| cx.quit());
             cx.set_menus(vec![Menu {
                 name: "MyNote".into(),
@@ -129,6 +157,7 @@ fn main() {
             let backend_clone = backend.clone();
             cx.open_window(opts, move |window, cx| {
                 window.set_window_title("MyNote");
+                register_main_window(window);
                 apply_window_branding();
                 let view = cx.new(|cx| MyNoteApp::new(backend_clone, window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
@@ -144,7 +173,16 @@ mod tests {
 
     #[test]
     fn test_lock_icons_loaded() {
-        for icon in [IconName::Lock, IconName::LockOpen, IconName::KeyRound] {
+        for icon in [
+            IconName::Lock,
+            IconName::LockOpen,
+            IconName::KeyRound,
+            IconName::Pin,
+            IconName::PinOff,
+            IconName::ArrowRightToLine,
+            IconName::GripVertical,
+            IconName::ExternalLink,
+        ] {
             let p = icon.path();
             let bytes = AppAssets
                 .load(p.as_ref())
@@ -159,14 +197,17 @@ mod tests {
         let defaults = mynote_core::ShortcutConfig::default();
         if cfg!(target_os = "macos") {
             assert_eq!(defaults.quick_capture, "ctrl-alt-q");
+            assert_eq!(defaults.desktop_card, "ctrl-alt-w");
             assert_eq!(defaults.toggle_window, "ctrl-alt-e");
             assert_eq!(defaults.encrypt_note, "cmd-shift-s");
         } else {
             assert_eq!(defaults.quick_capture, "alt-q");
+            assert_eq!(defaults.desktop_card, "alt-w");
             assert_eq!(defaults.toggle_window, "alt-e");
             assert_eq!(defaults.encrypt_note, "ctrl-shift-s");
         }
         assert!(crate::backend::hotkeys::parse_global_hotkey(&defaults.quick_capture).is_some());
+        assert!(crate::backend::hotkeys::parse_global_hotkey(&defaults.desktop_card).is_some());
         assert!(crate::backend::hotkeys::parse_global_hotkey(&defaults.toggle_window).is_some());
         let spec: &'static str = if cfg!(target_os = "macos") {
             "cmd-shift-s"

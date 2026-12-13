@@ -365,6 +365,8 @@ impl MyNoteApp {
         self.clear_view(window, cx)
     }
     fn clear_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        super::desktop_card::DesktopCardManager::close_all(&self.backend, false, cx);
+        self.backend.clear_unlocked_passwords();
         if !self.config.secure || self.guard.locked {
             return;
         }
@@ -481,6 +483,10 @@ impl MyNoteApp {
                         if result.refresh {
                             self.guard.locked = self.backend.vault.read().unwrap().locked();
                             if !self.guard.locked {
+                                super::desktop_card::DesktopCardManager::restore_persisted(
+                                    self.backend.clone(),
+                                    cx,
+                                );
                                 self.refresh_vault_data(cx);
                                 if !self.saving && !self.save_inflight {
                                     let id = self.active_note.as_ref().map(|n| n.id.clone());

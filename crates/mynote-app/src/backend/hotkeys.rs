@@ -9,6 +9,7 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub enum HotkeySignal {
     QuickCapture,
+    DesktopCard,
     ToggleWindow,
 }
 
@@ -108,14 +109,15 @@ fn parse_key_code(k: &str) -> Option<Code> {
 
 pub fn spawn_global_hotkeys(backend: Arc<AppBackend>) {
     let (sig_tx, sig_rx) = mpsc::channel::<HotkeySignal>();
-    let (reload_tx, reload_rx) = mpsc::channel::<(String, String)>();
+    let (reload_tx, reload_rx) = mpsc::channel::<(String, String, String)>();
     *backend.hotkey_rx.lock().unwrap() = Some(sig_rx);
     *backend.hotkey_reload_tx.lock().unwrap() = Some(reload_tx);
 
-    let (init_cap, init_tog) = {
+    let (init_cap, init_card, init_tog) = {
         let cfg = backend.config.read().unwrap();
         (
             cfg.shortcuts.quick_capture.clone(),
+            cfg.shortcuts.desktop_card.clone(),
             cfg.shortcuts.toggle_window.clone(),
         )
     };
@@ -127,8 +129,12 @@ pub fn spawn_global_hotkeys(backend: Arc<AppBackend>) {
         };
 
         let mut hk_capture: Option<HotKey> = parse_global_hotkey(&init_cap);
+        let mut hk_card: Option<HotKey> = parse_global_hotkey(&init_card);
         let mut hk_toggle: Option<HotKey> = parse_global_hotkey(&init_tog);
         if let Some(hk) = hk_capture {
+            let _ = manager.register(hk);
+        }
+        if let Some(hk) = hk_card {
             let _ = manager.register(hk);
         }
         if let Some(hk) = hk_toggle {
@@ -153,16 +159,23 @@ pub fn spawn_global_hotkeys(backend: Arc<AppBackend>) {
             }
 
             // Handle dynamic shortcut updates
-            while let Ok((new_cap, new_tog)) = reload_rx.try_recv() {
+            while let Ok((new_cap, new_card, new_tog)) = reload_rx.try_recv() {
                 if let Some(old) = hk_capture.take() {
+                    let _ = manager.unregister(old);
+                }
+                if let Some(old) = hk_card.take() {
                     let _ = manager.unregister(old);
                 }
                 if let Some(old) = hk_toggle.take() {
                     let _ = manager.unregister(old);
                 }
                 hk_capture = parse_global_hotkey(&new_cap);
+                hk_card = parse_global_hotkey(&new_card);
                 hk_toggle = parse_global_hotkey(&new_tog);
                 if let Some(hk) = hk_capture {
+                    let _ = manager.register(hk);
+                }
+                if let Some(hk) = hk_card {
                     let _ = manager.register(hk);
                 }
                 if let Some(hk) = hk_toggle {
@@ -174,6 +187,8 @@ pub fn spawn_global_hotkeys(backend: Arc<AppBackend>) {
                 if event.state == HotKeyState::Pressed {
                     if hk_capture.map(|h| h.id()) == Some(event.id) {
                         let _ = sig_tx.send(HotkeySignal::QuickCapture);
+                    } else if hk_card.map(|h| h.id()) == Some(event.id) {
+                        let _ = sig_tx.send(HotkeySignal::DesktopCard);
                     } else if hk_toggle.map(|h| h.id()) == Some(event.id) {
                         let _ = sig_tx.send(HotkeySignal::ToggleWindow);
                     }

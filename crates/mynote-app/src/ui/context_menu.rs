@@ -104,6 +104,9 @@ impl MyNoteApp {
                 } else {
                     let id_open = note_id.clone();
                     let id_pin = note_id.clone();
+                    let id_desk = note_id.clone();
+                    let id_desk_close = note_id.clone();
+                    let is_on_desktop = self.backend.is_note_on_desktop(note_id);
                     let id_del = note_id.clone();
                     let title_del = title.clone();
                     let fp_copy = file_path.clone();
@@ -152,6 +155,56 @@ impl MyNoteApp {
                             .child(pin_label)
                             .into_any_element(),
                     );
+                    rows.push(
+                        h_flex()
+                            .id("ctx-desktop-card")
+                            .h(px(30.))
+                            .px(px(10.))
+                            .gap(px(8.))
+                            .items_center()
+                            .rounded(px(6.))
+                            .text_size(px(12.5))
+                            .text_color(t::fg())
+                            .hover(|s| s.bg(t::bg3()))
+                            .active(|a| a.bg(t::bg4()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.open_note_desktop_card(id_desk.clone(), cx);
+                            }))
+                            .child(Icon::new(LucideIcon::Pin).xsmall().text_color(t::amber()))
+                            .child(if is_on_desktop {
+                                "聚焦桌面卡片"
+                            } else {
+                                "钉到桌面卡片"
+                            })
+                            .into_any_element(),
+                    );
+                    add_row(&mut est_h, 30.0);
+                    if is_on_desktop {
+                        rows.push(
+                            h_flex()
+                                .id("ctx-desktop-card-close")
+                                .h(px(30.))
+                                .px(px(10.))
+                                .gap(px(8.))
+                                .items_center()
+                                .rounded(px(6.))
+                                .text_size(px(12.5))
+                                .text_color(t::fg2())
+                                .hover(|s| s.bg(t::bg3()).text_color(t::fg()))
+                                .active(|a| a.bg(t::bg4()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.toggle_note_desktop_card(id_desk_close.clone(), cx);
+                                }))
+                                .child(Icon::new(LucideIcon::PinOff).xsmall().text_color(t::fg3()))
+                                .child("关闭桌面卡片")
+                                .into_any_element(),
+                        );
+                        add_row(&mut est_h, 30.0);
+                    }
                     if !*encrypted {
                         let id_enc = note_id.clone();
                         let title_enc = title.clone();
@@ -183,7 +236,7 @@ impl MyNoteApp {
                                 .into_any_element(),
                         );
                     } else {
-                        let is_unlocked = self.unlocked_passwords.contains_key(note_id);
+                        let is_unlocked = self.backend.is_note_unlocked(note_id);
                         if is_unlocked {
                             let id_lock = note_id.clone();
                             rows.push(

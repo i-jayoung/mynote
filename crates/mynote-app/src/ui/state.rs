@@ -27,6 +27,7 @@ pub enum ActiveOverlay {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutField {
     QuickCapture,
+    DesktopCard,
     ToggleWindow,
     NewNote,
     OpenPalette,
@@ -43,6 +44,7 @@ impl ShortcutField {
     pub fn label(&self) -> &'static str {
         match self {
             Self::QuickCapture => "快速记录",
+            Self::DesktopCard => "桌面悬浮卡片",
             Self::ToggleWindow => "显示 / 唤醒主窗口",
             Self::NewNote => "新建笔记",
             Self::OpenPalette => "命令面板与全局搜索",
@@ -57,13 +59,14 @@ impl ShortcutField {
     }
 
     pub fn is_global(&self) -> bool {
-        matches!(self, Self::QuickCapture | Self::ToggleWindow)
+        matches!(self, Self::QuickCapture | Self::DesktopCard | Self::ToggleWindow)
     }
 
-    pub fn all() -> [ShortcutField; 11] {
+    pub fn all() -> [ShortcutField; 12] {
         [
             Self::NewNote,
             Self::QuickCapture,
+            Self::DesktopCard,
             Self::ToggleWindow,
             Self::OpenPalette,
             Self::CycleMode,

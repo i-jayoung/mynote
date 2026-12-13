@@ -18,6 +18,13 @@ fn def_toggle_window() -> String {
         "alt-e".into()
     }
 }
+fn def_desktop_card() -> String {
+    if cfg!(target_os = "macos") {
+        "ctrl-alt-w".into()
+    } else {
+        "alt-w".into()
+    }
+}
 fn def_new_note() -> String {
     if cfg!(target_os = "macos") {
         "cmd-n".into()
@@ -326,6 +333,8 @@ impl BackupConfig {
 pub struct ShortcutConfig {
     #[serde(default = "def_quick_capture")]
     pub quick_capture: String,
+    #[serde(default = "def_desktop_card")]
+    pub desktop_card: String,
     #[serde(default = "def_toggle_window")]
     pub toggle_window: String,
     #[serde(default = "def_new_note")]
@@ -352,6 +361,7 @@ impl Default for ShortcutConfig {
     fn default() -> Self {
         Self {
             quick_capture: def_quick_capture(),
+            desktop_card: def_desktop_card(),
             toggle_window: def_toggle_window(),
             new_note: def_new_note(),
             open_palette: def_open_palette(),
@@ -377,6 +387,7 @@ impl ShortcutConfig {
             }
         };
         fix(&mut self.quick_capture, def_quick_capture);
+        fix(&mut self.desktop_card, def_desktop_card);
         fix(&mut self.toggle_window, def_toggle_window);
         fix(&mut self.new_note, def_new_note);
         fix(&mut self.open_palette, def_open_palette);
@@ -643,6 +654,22 @@ pub fn format_shortcut_display_for(canonical: &str, is_macos: bool) -> String {
     }
 }
 
+/// Persisted position and state for a floating desktop note card.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopCardState {
+    pub note_id: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub dock_y: f32,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub docked: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -687,6 +714,8 @@ pub struct AppConfig {
     pub replicas: std::collections::BTreeMap<PathBuf, String>,
     #[serde(default)]
     pub secure_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub desktop_cards: Vec<DesktopCardState>,
 }
 
 impl Default for AppConfig {
@@ -717,6 +746,7 @@ impl Default for AppConfig {
             encrypted_backup: false,
             replicas: Default::default(),
             secure_paths: vec![],
+            desktop_cards: Vec::new(),
         }
     }
 }

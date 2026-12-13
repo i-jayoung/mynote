@@ -832,6 +832,12 @@ mod lock_tests {
             hotkey_rx: Default::default(),
             hotkey_reload_tx: Default::default(),
             tray_rx: Default::default(),
+            card_action_tx: std::sync::mpsc::channel().0,
+            card_action_rx: Default::default(),
+            unlocked_passwords: Default::default(),
+            unlocked_plaintexts: Default::default(),
+            open_card_note_ids: Default::default(),
+            active_note_dir: Default::default(),
             last_internal_write_ms: Default::default(),
         });
         spawn_api_server(state.clone());
@@ -906,6 +912,12 @@ mod lock_tests {
             hotkey_rx: Default::default(),
             hotkey_reload_tx: Default::default(),
             tray_rx: Default::default(),
+            card_action_tx: std::sync::mpsc::channel().0,
+            card_action_rx: Default::default(),
+            unlocked_passwords: Default::default(),
+            unlocked_plaintexts: Default::default(),
+            open_card_note_ids: Default::default(),
+            active_note_dir: Default::default(),
             last_internal_write_ms: Default::default(),
         });
         let rt = tokio::runtime::Runtime::new()?;

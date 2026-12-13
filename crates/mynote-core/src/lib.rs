@@ -16,9 +16,10 @@ pub use backup::{
     restore_backup_archive, restore_remote_backup, run_backup, test_backup_connection,
 };
 pub use config::{
-    AppConfig, BackupConfig, BackupInterval, BackupProviderKind, GitBackupConfig, GitHostKind,
-    LocalBackupConfig, S3BackupConfig, ShortcutConfig, WebDavBackupConfig, config_file_path,
-    format_shortcut_display, format_shortcut_display_for, generate_token, normalize_shortcut,
+    AppConfig, BackupConfig, BackupInterval, BackupProviderKind, DesktopCardState, GitBackupConfig,
+    GitHostKind, LocalBackupConfig, S3BackupConfig, ShortcutConfig, WebDavBackupConfig,
+    config_file_path, format_shortcut_display, format_shortcut_display_for, generate_token,
+    normalize_shortcut,
 };
 pub use crypto::{decrypt_note_body, encrypt_note_body, is_encrypted_payload};
 pub use mcp::{handle_mcp_payload, handle_mcp_request};

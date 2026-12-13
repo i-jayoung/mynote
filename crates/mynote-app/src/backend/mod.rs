@@ -2,8 +2,10 @@
 
 pub mod api;
 pub mod backup;
+pub mod card_window;
 pub mod hotkeys;
 pub mod icon_art;
+pub mod image_loader;
 #[cfg(target_os = "macos")]
 pub mod mac;
 pub mod sync;
@@ -12,20 +14,31 @@ pub mod watcher;
 
 use chrono::Utc;
 use mynote_core::{
-    ApiLogEntry, AppConfig, CreateNoteInput, MigrationReport, Note, ShortcutConfig, Vault,
-    VaultEvent, copy_vault_contents, generate_token,
+    ApiLogEntry, AppConfig, CreateNoteInput, DesktopCardState, MigrationReport, Note,
+    ShortcutConfig, Vault, VaultEvent, copy_vault_contents, generate_token,
 };
 use serde_json::json;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use tokio::sync::broadcast;
+use zeroize::Zeroizing;
 
 pub use hotkeys::HotkeySignal;
 pub use tray::{
-    TraySignal, apply_window_branding, hide_current_process_window, show_current_process_window,
-    toggle_current_process_window,
+    TraySignal, apply_window_branding, hide_current_process_window, register_main_window,
+    show_current_process_window, toggle_current_process_window,
 };
+
+#[derive(Debug, Clone)]
+pub enum CardToMainAction {
+    VaultMutated {
+        note_id: String,
+        immediate_sync: bool,
+    },
+    CardRegistryChanged,
+}
 
 const SKILL_TEMPLATE: &str = include_str!("../../../../skills/mynote/SKILL.md");
 
@@ -47,8 +60,14 @@ pub struct AppBackend {
     pub api_port_tx: Mutex<Option<tokio::sync::watch::Sender<u16>>>,
     pub api_bind_error: RwLock<Option<String>>,
     pub hotkey_rx: Mutex<Option<mpsc::Receiver<HotkeySignal>>>,
-    pub hotkey_reload_tx: Mutex<Option<mpsc::Sender<(String, String)>>>,
+    pub hotkey_reload_tx: Mutex<Option<mpsc::Sender<(String, String, String)>>>,
     pub tray_rx: Mutex<Option<mpsc::Receiver<TraySignal>>>,
+    pub card_action_tx: mpsc::Sender<CardToMainAction>,
+    pub card_action_rx: Mutex<Option<mpsc::Receiver<CardToMainAction>>>,
+    pub unlocked_passwords: RwLock<HashMap<String, Zeroizing<String>>>,
+    pub unlocked_plaintexts: RwLock<HashMap<String, (i64, Zeroizing<String>)>>,
+    pub open_card_note_ids: RwLock<HashSet<String>>,
+    pub active_note_dir: RwLock<Option<PathBuf>>,
     pub last_internal_write_ms: AtomicI64,
 }
 
@@ -77,6 +96,7 @@ impl AppBackend {
             }
         }
         let (tx, _) = broadcast::channel(128);
+        let (card_tx, card_rx) = mpsc::channel::<CardToMainAction>();
         let backend = Arc::new(Self {
             config: RwLock::new(config),
             vault: RwLock::new(vault),
@@ -87,6 +107,12 @@ impl AppBackend {
             hotkey_rx: Mutex::new(None),
             hotkey_reload_tx: Mutex::new(None),
             tray_rx: Mutex::new(None),
+            card_action_tx: card_tx,
+            card_action_rx: Mutex::new(Some(card_rx)),
+            unlocked_passwords: RwLock::new(HashMap::new()),
+            unlocked_plaintexts: RwLock::new(HashMap::new()),
+            open_card_note_ids: RwLock::new(HashSet::new()),
+            active_note_dir: RwLock::new(None),
             last_internal_write_ms: AtomicI64::new(0),
         });
 
@@ -102,6 +128,96 @@ impl AppBackend {
 
     pub fn emit_event(&self, ev: VaultEvent) {
         let _ = self.events.send(ev);
+    }
+
+    pub fn unlocked_password(&self, note_id: &str) -> Option<String> {
+        self.unlocked_passwords
+            .read()
+            .ok()
+            .and_then(|g| g.get(note_id).map(|p| p.as_str().to_string()))
+    }
+
+    pub fn is_note_unlocked(&self, note_id: &str) -> bool {
+        self.unlocked_passwords
+            .read()
+            .map(|g| g.contains_key(note_id))
+            .unwrap_or(false)
+    }
+
+    pub fn set_unlocked_password(&self, note_id: impl Into<String>, password: String) {
+        if let Ok(mut g) = self.unlocked_passwords.write() {
+            g.insert(note_id.into(), Zeroizing::new(password));
+        }
+    }
+
+    pub fn cached_decrypted_body(&self, note_id: &str, updated: i64) -> Option<String> {
+        self.unlocked_plaintexts.read().ok().and_then(|g| {
+            let (ts, body) = g.get(note_id)?;
+            (*ts == updated).then(|| body.as_str().to_string())
+        })
+    }
+
+    pub fn cache_decrypted_body(&self, note_id: impl Into<String>, updated: i64, body: String) {
+        if let Ok(mut g) = self.unlocked_plaintexts.write() {
+            g.insert(note_id.into(), (updated, Zeroizing::new(body)));
+        }
+    }
+
+    pub fn remove_unlocked_password(&self, note_id: &str) {
+        if let Ok(mut g) = self.unlocked_passwords.write() {
+            g.remove(note_id);
+        }
+        if let Ok(mut g) = self.unlocked_plaintexts.write() {
+            g.remove(note_id);
+        }
+    }
+
+    pub fn clear_unlocked_passwords(&self) {
+        if let Ok(mut g) = self.unlocked_passwords.write() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.unlocked_plaintexts.write() {
+            g.clear();
+        }
+    }
+
+    pub fn is_note_on_desktop(&self, note_id: &str) -> bool {
+        self.open_card_note_ids
+            .read()
+            .map(|g| g.contains(note_id))
+            .unwrap_or(false)
+    }
+
+    pub fn set_active_note_dir(&self, dir: Option<PathBuf>) {
+        if let Ok(mut g) = self.active_note_dir.write() {
+            *g = dir;
+        }
+    }
+
+    pub fn save_desktop_cards_config(&self, cards: Vec<DesktopCardState>) {
+        use std::sync::atomic::AtomicU64;
+        static SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+        static SAVE_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+
+        let snapshot = {
+            let Ok(mut cfg) = self.config.write() else {
+                return;
+            };
+            if cfg.desktop_cards == cards {
+                return;
+            }
+            cfg.desktop_cards = cards;
+            cfg.clone()
+        };
+        let seq = SAVE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        // Persist config.json off the UI thread so pin/dock/drag interactions never stall rendering.
+        std::thread::spawn(move || {
+            let lock = SAVE_LOCK.get_or_init(|| Mutex::new(()));
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if SAVE_GEN.load(Ordering::Acquire) == seq {
+                let _ = snapshot.save();
+            }
+        });
     }
 
     /// Marks an internal write initiated by MyNote so the filesystem watcher
@@ -252,6 +368,7 @@ impl AppBackend {
             if let Some(ref tx) = *guard {
                 let _ = tx.send((
                     cfg_clone.shortcuts.quick_capture.clone(),
+                    cfg_clone.shortcuts.desktop_card.clone(),
                     cfg_clone.shortcuts.toggle_window.clone(),
                 ));
             }

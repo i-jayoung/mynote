@@ -1,7 +1,7 @@
 //! AppKit menu and event registrations must live on the main thread.
 use super::{AppBackend, HotkeySignal, TraySignal, hotkeys::parse_global_hotkey};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use objc2_app_kit::{NSApplication, NSWorkspace};
+use objc2_app_kit::{NSApplication, NSNormalWindowLevel, NSWorkspace};
 use objc2_foundation::{
     NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSString,
 };
@@ -26,11 +26,28 @@ pub fn visible(on: Option<bool>) -> bool {
         return false;
     };
     let app = NSApplication::sharedApplication(mtm);
-    let show = on.unwrap_or_else(|| !app.isActive());
+    let windows = app.windows();
+    let has_visible_main = windows
+        .iter()
+        .any(|w| w.level() == NSNormalWindowLevel && w.isVisible());
+    let has_floating_cards = windows.iter().any(|w| w.level() > NSNormalWindowLevel);
+    let show = on.unwrap_or_else(|| !(app.isActive() && has_visible_main));
     if show {
         app.unhide(None);
+        for w in windows.iter() {
+            if w.level() == NSNormalWindowLevel {
+                w.makeKeyAndOrderFront(None);
+            }
+        }
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
+    } else if has_floating_cards {
+        // Keep floating desktop cards visible when hiding the main window on macOS.
+        for w in windows.iter() {
+            if w.level() == NSNormalWindowLevel {
+                w.orderOut(None);
+            }
+        }
     } else {
         app.hide(None);
     }
@@ -73,6 +90,7 @@ pub fn start(backend: Arc<AppBackend>, cx: &mut gpui::App) {
     for (id, title) in [
         ("show", "显示 MyNote"),
         ("capture", "快速记录"),
+        ("card", "新建桌面卡片"),
         ("quit", "退出 MyNote"),
     ] {
         let _ = menu.append(&MenuItem::with_id(id, title, true, None));
@@ -85,11 +103,15 @@ pub fn start(backend: Arc<AppBackend>, cx: &mut gpui::App) {
     }
     let tray = builder.build().ok();
     let (sig, rx) = mpsc::channel();
-    let (reload, updates) = mpsc::channel::<(String, String)>();
+    let (reload, updates) = mpsc::channel::<(String, String, String)>();
     *backend.hotkey_rx.lock().unwrap() = Some(rx);
     *backend.hotkey_reload_tx.lock().unwrap() = Some(reload.clone());
     let shortcuts = backend.config.read().unwrap().shortcuts.clone();
-    let _ = reload.send((shortcuts.quick_capture, shortcuts.toggle_window));
+    let _ = reload.send((
+        shortcuts.quick_capture,
+        shortcuts.desktop_card,
+        shortcuts.toggle_window,
+    ));
     let manager = GlobalHotKeyManager::new().ok();
     cx.spawn(async move |cx| {
         let _tray = tray;
@@ -99,17 +121,19 @@ pub fn start(backend: Arc<AppBackend>, cx: &mut gpui::App) {
                 let _ = tx.send(match ev.id.as_ref() {
                     "show" => TraySignal::ShowWindow,
                     "capture" => TraySignal::QuickCapture,
+                    "card" => TraySignal::DesktopCard,
                     "quit" => TraySignal::Quit,
                     _ => continue,
                 });
             }
             if let Some(ref m) = manager {
-                while let Ok((a, b)) = updates.try_recv() {
+                while let Ok((a, card, b)) = updates.try_recv() {
                     for (key, _) in keys.drain(..) {
                         let _ = m.unregister(key);
                     }
                     for (spec, action) in [
                         (a, HotkeySignal::QuickCapture),
+                        (card, HotkeySignal::DesktopCard),
                         (b, HotkeySignal::ToggleWindow),
                     ] {
                         if let Some(k) = parse_global_hotkey(&spec)

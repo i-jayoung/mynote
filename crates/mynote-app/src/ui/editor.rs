@@ -15,7 +15,7 @@ use gpui::{
 };
 use gpui_component::highlighter::HighlightTheme;
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
-use gpui_component::scroll::{ScrollableElement as _, Scrollbar};
+use gpui_component::scroll::Scrollbar;
 use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::{h_flex, v_flex, ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit_assets::IconName as LucideIcon;
@@ -62,8 +62,8 @@ impl MyNoteApp {
                 })
                 .when(!on, |s| s.text_color(t::fg3()).hover(|h| h.text_color(t::fg2())))
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_editor_mode(target, cx);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_editor_mode(target, window, cx);
                 }))
                 .child(label)
         };
@@ -1015,7 +1015,7 @@ impl MyNoteApp {
                                     )
                                 })
                                 .when(self.mode != EditorMode::Edit, |p| {
-                                    let md_style = build_markdown_style();
+                                    let md_style = build_markdown_style(cx.theme().highlight_theme.clone());
                                     let inline_code_refinement = StyleRefinement::default()
                                         .bg(rgb(0x282b36))
                                         .border_1()
@@ -1048,12 +1048,16 @@ impl MyNoteApp {
                                         .inline_code_style(inline_code_refinement)
                                         .blockquote_style(blockquote_refinement)
                                         .list_style(list_refinement)
+                                        .markdown_extensions(
+                                            super::markdown_ext::mynote_markdown_extensions(),
+                                        )
                                         .selectable(true)
                                         .stream_fade(!is_full_preview)
                                         .image_source(move |uri| {
                                             let raw = uri.as_ref();
                                             if raw.starts_with("http://")
                                                 || raw.starts_with("https://")
+                                                || raw.starts_with("//")
                                                 || raw.starts_with("data:")
                                                 || raw.starts_with("file://")
                                             {
@@ -1075,6 +1079,10 @@ impl MyNoteApp {
                                             let from_vault = vault_root.join(rel);
                                             if from_vault.starts_with(&vault_root) && from_vault.exists() {
                                                 return ImageSource::from(from_vault);
+                                            }
+                                            let from_assets = vault_root.join("assets").join(rel);
+                                            if from_assets.starts_with(&vault_root) && from_assets.exists() {
+                                                return ImageSource::from(from_assets);
                                             }
                                             ImageSource::from(uri.clone())
                                         })
@@ -1170,6 +1178,9 @@ impl MyNoteApp {
                                                 .size_full()
                                                 .overflow_y_scroll()
                                                 .track_scroll(&self.preview_scroll)
+                                                .on_scroll(cx.listener(|this, _, _, cx| {
+                                                    this.schedule_outline_scroll_sync(cx);
+                                                }))
                                                 .child(
                                                     v_flex()
                                                         .w_full()
@@ -1383,97 +1394,112 @@ impl MyNoteApp {
             )
             .child(
                 div()
-                    .id("outline-scroll")
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
                     .w_full()
-                    .overflow_y_scrollbar()
                     .child(
-                        v_flex()
-                            .w_full()
-                            .p(px(10.))
-                            .gap(px(2.))
-                            .when(headings.is_empty(), |col| {
-                                col.child(
-                                    v_flex()
-                                        .py(px(28.))
-                                        .px(px(8.))
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .text_size(px(12.))
-                                        .text_color(t::fg3())
-                                        .child("暂无标题大纲")
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .text_color(t::fg3().opacity(0.75))
-                                                .child("使用 # / ## 标题自动生成"),
-                                        ),
-                                )
-                            })
-                            .children(headings.iter().enumerate().map(|(idx, h)| {
-                                let depth = h.level.saturating_sub(min_level).min(4) as f32;
-                                let indent = px(8. + depth * 12.);
-                                let is_active = self.active_outline_idx == Some(idx);
-                                h_flex()
-                                    .id(("outline-item", idx))
+                        div()
+                            .id("outline-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.outline_scroll)
+                            .child(
+                                v_flex()
                                     .w_full()
-                                    .min_h(px(28.))
-                                    .pl(indent)
-                                    .pr(px(8.))
-                                    .py(px(5.))
-                                    .gap(px(7.))
-                                    .items_center()
-                                    .rounded(px(6.))
-                                    .when(is_active, |row| {
-                                        row.bg(t::amber_bg())
-                                            .text_color(t::amber())
-                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                    .p(px(10.))
+                                    .gap(px(2.))
+                                    .when(headings.is_empty(), |col| {
+                                        col.child(
+                                            v_flex()
+                                                .py(px(28.))
+                                                .px(px(8.))
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .text_size(px(12.))
+                                                .text_color(t::fg3())
+                                                .child("暂无标题大纲")
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(t::fg3().opacity(0.75))
+                                                        .child("使用 # / ## 标题自动生成"),
+                                                ),
+                                        )
                                     })
-                                    .when(!is_active, |row| {
-                                        row.text_color(if h.level <= 2 { t::fg() } else { t::fg2() })
-                                            .font_weight(if h.level == 1 {
-                                                gpui::FontWeight::SEMIBOLD
-                                            } else {
-                                                gpui::FontWeight::NORMAL
+                                    .children(headings.iter().enumerate().map(|(idx, h)| {
+                                        let depth = h.level.saturating_sub(min_level).min(4) as f32;
+                                        let indent = px(8. + depth * 12.);
+                                        let is_active = self.active_outline_idx == Some(idx);
+                                        h_flex()
+                                            .id(("outline-item", idx))
+                                            .w_full()
+                                            .min_h(px(28.))
+                                            .pl(indent)
+                                            .pr(px(8.))
+                                            .py(px(5.))
+                                            .gap(px(7.))
+                                            .items_center()
+                                            .rounded(px(6.))
+                                            .when(is_active, |row| {
+                                                row.bg(t::amber_bg())
+                                                    .text_color(t::amber())
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
                                             })
-                                            .hover(|s| s.bg(t::bg3()).text_color(t::fg()))
-                                    })
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.jump_to_outline_heading(idx, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .w(px(2.5))
-                                            .h(px(if is_active { 14. } else { 8. }))
-                                            .flex_shrink_0()
-                                            .rounded_full()
-                                            .bg(if is_active {
-                                                t::amber()
-                                            } else if h.level <= 2 {
-                                                t::line2()
-                                            } else {
-                                                t::line()
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .text_size(px(if h.level <= 2 { 12.5 } else { 12. }))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(h.text.clone()),
-                                    )
-                            })),
-                    ),
+                                            .when(!is_active, |row| {
+                                                row.text_color(if h.level <= 2 {
+                                                    t::fg()
+                                                } else {
+                                                    t::fg2()
+                                                })
+                                                .font_weight(if h.level == 1 {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui::FontWeight::NORMAL
+                                                })
+                                                .hover(|s| s.bg(t::bg3()).text_color(t::fg()))
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.jump_to_outline_heading(idx, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .w(px(2.5))
+                                                    .h(px(if is_active { 14. } else { 8. }))
+                                                    .flex_shrink_0()
+                                                    .rounded_full()
+                                                    .bg(if is_active {
+                                                        t::amber()
+                                                    } else if h.level <= 2 {
+                                                        t::line2()
+                                                    } else {
+                                                        t::line()
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .text_size(px(if h.level <= 2 {
+                                                        12.5
+                                                    } else {
+                                                        12.
+                                                    }))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .child(h.text.clone()),
+                                            )
+                                    })),
+                            ),
+                    )
+                    .child(Scrollbar::vertical(&self.outline_scroll)),
             )
     }
 }
 
-fn build_markdown_style() -> TextViewStyle {
+fn build_markdown_style(highlight_theme: std::sync::Arc<HighlightTheme>) -> TextViewStyle {
     let mut code_block = StyleRefinement::default()
         .bg(t::bg0())
         .border_1()
@@ -1517,7 +1543,7 @@ fn build_markdown_style() -> TextViewStyle {
             ..Default::default()
         });
     style.heading_base_font_size = px(15.);
-    style.highlight_theme = HighlightTheme::default_dark();
+    style.highlight_theme = highlight_theme;
     style.is_dark = true;
     style
 }
