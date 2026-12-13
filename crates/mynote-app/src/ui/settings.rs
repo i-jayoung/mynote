@@ -17,8 +17,15 @@ use gpui_component::{Sizable as _, h_flex, v_flex};
 use std::time::Duration;
 
 type TabItem = (SettingsTab, &'static str, &'static str);
-const TABS: &[TabItem] = &[
+const LOCAL_TABS: &[TabItem] = &[
+    (SettingsTab::Shortcuts, "st-keys", "快捷键"),
     (SettingsTab::Storage, "st-storage", "存储位置"),
+    (SettingsTab::Api, "st-api", "本地 API"),
+    (SettingsTab::Mcp, "st-mcp", "AI 与 MCP"),
+    (SettingsTab::Backup, "st-backup", "备份与恢复"),
+    (SettingsTab::Account, "st-account", "账号与同步"),
+];
+const CLOUD_TABS: &[TabItem] = &[
     (SettingsTab::Shortcuts, "st-keys", "快捷键"),
     (SettingsTab::Api, "st-api", "本地 API"),
     (SettingsTab::Mcp, "st-mcp", "AI 与 MCP"),
@@ -27,7 +34,7 @@ const TABS: &[TabItem] = &[
 ];
 
 fn visible_tabs(local: bool) -> &'static [TabItem] {
-    if local { TABS } else { &TABS[1..] }
+    if local { LOCAL_TABS } else { CLOUD_TABS }
 }
 
 pub(super) fn visible_tab(requested: SettingsTab, local: bool) -> SettingsTab {
@@ -633,8 +640,8 @@ impl MyNoteApp {
         };
 
         let vp = window.viewport_size();
-        let modal_w = (vp.width - px(48.)).min(px(820.)).max(px(600.));
-        let modal_h = (vp.height - px(96.)).min(px(580.)).max(px(380.));
+        let modal_w = (vp.width - px(32.)).min(px(820.)).max(px(320.));
+        let modal_h = (vp.height - px(48.)).min(px(580.)).max(px(260.));
 
         v_flex()
             .w(modal_w)
@@ -781,8 +788,9 @@ mod tests {
     fn storage_disappears_from_navigation_and_default_selection_in_cloud_mode() {
         let local = visible_tabs(true);
         let cloud = visible_tabs(false);
-        assert_eq!(local[0].0, SettingsTab::Storage);
-        assert_eq!(cloud, &local[1..]);
+        assert_eq!(local[0].0, SettingsTab::Shortcuts);
+        assert_eq!(local[1].0, SettingsTab::Storage);
+        assert_eq!(cloud.len() + 1, local.len());
         assert!(cloud.iter().all(|item| item.0 != SettingsTab::Storage));
         assert_eq!(visible_tab(SettingsTab::Storage, false), SettingsTab::Account);
         assert_eq!(visible_tab(SettingsTab::Storage, true), SettingsTab::Storage);

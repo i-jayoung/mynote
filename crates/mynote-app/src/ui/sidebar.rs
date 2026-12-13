@@ -82,6 +82,10 @@ impl MyNoteApp {
                 })
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    this.flush_save_sync(cx);
+                    if this.saving {
+                        return;
+                    }
                     this.view = view_key.into();
                     this.view_switch_seq = this.view_switch_seq.wrapping_add(1);
                     this.prev_selected_idx = None;
@@ -559,6 +563,21 @@ impl MyNoteApp {
                                             );
                                         }),
                                     )
+                                    .when(cfg!(target_os = "macos"), |el| {
+                                        el.on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                                if ev.modifiers.control {
+                                                    cx.stop_propagation();
+                                                    this.open_context_menu(
+                                                        ContextMenuKind::FolderSection,
+                                                        ev.position,
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .text_size(px(11.5))
@@ -578,18 +597,6 @@ impl MyNoteApp {
                                     .rounded(px(5.))
                                     .items_center()
                                     .justify_between()
-                                    .hover(|s| s.bg(t::hover_subtle()))
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            this.open_context_menu(
-                                                ContextMenuKind::TagSection,
-                                                ev.position,
-                                                cx,
-                                            );
-                                        }),
-                                    )
                                     .child(
                                         div()
                                             .text_size(px(11.5))
@@ -604,17 +611,6 @@ impl MyNoteApp {
                                         .flex_wrap()
                                         .gap(px(5.))
                                         .px(px(4.))
-                                        .on_mouse_down(
-                                            MouseButton::Right,
-                                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                                cx.stop_propagation();
-                                                this.open_context_menu(
-                                                    ContextMenuKind::TagSection,
-                                                    ev.position,
-                                                    cx,
-                                                );
-                                            }),
-                                        )
                                         .children(tag_chips),
                                 )
                             })
@@ -628,19 +624,7 @@ impl MyNoteApp {
                                         .rounded(px(6.))
                                         .text_size(px(11.5))
                                         .text_color(t::fg3())
-                                        .hover(|h| h.bg(t::hover_subtle()))
-                                        .on_mouse_down(
-                                            MouseButton::Right,
-                                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                                cx.stop_propagation();
-                                                this.open_context_menu(
-                                                    ContextMenuKind::TagSection,
-                                                    ev.position,
-                                                    cx,
-                                                );
-                                            }),
-                                        )
-                                        .child("右键新建标签"),
+                                        .child("暂无标签"),
                                 )
                             }),
                     ),
@@ -722,7 +706,7 @@ impl MyNoteApp {
                             .active(|a| a.bg(t::bg4()))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_settings(SettingsTab::Storage, cx);
+                                this.open_settings(SettingsTab::Shortcuts, cx);
                             }))
                             .child(Icon::new(IconName::Settings).xsmall()),
                     ),

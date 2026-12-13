@@ -32,7 +32,7 @@ impl MyNoteApp {
 
         let content: AnyElement = match target_overlay {
             ActiveOverlay::None => return None,
-            ActiveOverlay::Palette => self.render_palette_modal(cx).into_any_element(),
+            ActiveOverlay::Palette => self.render_palette_modal(window, cx).into_any_element(),
             ActiveOverlay::QuickCapture => self.render_capture_modal(cx).into_any_element(),
             ActiveOverlay::FolderDialog { mode } => {
                 self.render_folder_modal(mode, cx).into_any_element()
@@ -55,9 +55,12 @@ impl MyNoteApp {
 
         let anim_id: SharedString = format!("overlay-anim-{}", self.overlay_seq).into();
         let bg_anim_id: SharedString = format!("overlay-bg-{}", self.overlay_seq).into();
-        let card_dur = if closing { 170 } else { 260 };
+        let card_dur = if closing { 170 } else { 240 };
         let bg_dur = if closing { 160 } else { 180 };
-        let top_pad = (window.viewport_size().height * 0.08).clamp(px(44.), px(72.));
+        // Command Palette stays anchored near the upper third (Spotlight style) so dynamic search
+        // results grow downward without jumping; all other dialogs center cleanly in the viewport.
+        let is_palette = matches!(target_overlay, ActiveOverlay::Palette);
+        let palette_top_pad = (window.viewport_size().height * 0.14).clamp(px(56.), px(110.));
 
         Some(
             deferred(
@@ -68,8 +71,8 @@ impl MyNoteApp {
                     .bg(t::backdrop())
                     .flex()
                     .justify_center()
-                    .items_start()
-                    .pt(top_pad)
+                    .when(is_palette, |s| s.items_start().pt(palette_top_pad))
+                    .when(!is_palette, |s| s.items_center().p(px(16.)))
                     .when(!closing, |s| {
                         s.occlude()
                             .cursor_default()
@@ -98,9 +101,15 @@ impl MyNoteApp {
                                 move |el, delta| {
                                     if closing {
                                         let k = 1.0 - delta;
-                                        el.opacity(k).mt(px(delta * -20.0))
+                                        let dy = if is_palette { delta * -18.0 } else { delta * 10.0 };
+                                        el.opacity(k).mt(px(dy))
                                     } else {
-                                        el.opacity(delta).mt(px((1.0 - delta) * -26.0))
+                                        let dy = if is_palette {
+                                            (1.0 - delta) * -22.0
+                                        } else {
+                                            (1.0 - delta) * 14.0
+                                        };
+                                        el.opacity(delta).mt(px(dy))
                                     }
                                 },
                             ),
@@ -116,7 +125,7 @@ impl MyNoteApp {
         )
     }
 
-    fn render_palette_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_palette_modal(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let q = self.palette_input.read(cx).value().trim().to_string();
         let matches = self.palette_matching_notes(&q);
 
@@ -182,8 +191,12 @@ impl MyNoteApp {
                 .when(!shortcut.is_empty(), |s| s.child(kbd_chip(shortcut)))
         };
 
+        let vp = window.viewport_size();
+        let pal_w = (vp.width - px(32.)).min(px(580.)).max(px(300.));
+        let pal_max_h = (vp.height - px(180.)).min(px(380.)).max(px(160.));
+
         v_flex()
-            .w(px(580.))
+            .w(pal_w)
             .rounded(px(12.))
             .bg(t::bg2())
             .border_1()
@@ -199,7 +212,7 @@ impl MyNoteApp {
             .child(
                 div()
                     .id("pal-scroll")
-                    .max_h(px(380.))
+                    .max_h(pal_max_h)
                     .overflow_y_scrollbar()
                     .child(
                         v_flex()
@@ -449,10 +462,6 @@ impl MyNoteApp {
 
     fn render_tag_modal(&self, mode: &TagDialogMode, cx: &mut Context<Self>) -> impl IntoElement {
         let (title, desc) = match mode {
-            TagDialogMode::AddToActive => (
-                "添加标签".to_string(),
-                "输入标签名称（无需带 #），将添加到当前打开的笔记。",
-            ),
             TagDialogMode::RenameGlobal(old) => (
                 format!("重命名标签 #{}", old),
                 "将同步更新所有包含该标签的笔记。",

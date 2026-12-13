@@ -35,8 +35,7 @@ impl MyNoteApp {
             ContextMenuKind::Note { .. } => (px(220.), px(430.)),
             ContextMenuKind::Folder { .. } => (px(188.), px(210.)),
             ContextMenuKind::FolderSection => (px(164.), px(56.)),
-            ContextMenuKind::Tag { .. } => (px(168.), px(136.)),
-            ContextMenuKind::TagSection => (px(164.), px(56.)),
+            ContextMenuKind::Tag { .. } => (px(168.), px(96.)),
         };
         let left = menu
             .position
@@ -608,26 +607,6 @@ impl MyNoteApp {
                 let t_del = name.clone();
                 rows.push(
                     h_flex()
-                        .id("ctx-t-new")
-                        .h(px(30.))
-                        .px(px(10.))
-                        .gap(px(8.))
-                        .items_center()
-                        .rounded(px(6.))
-                        .text_size(px(12.5))
-                        .text_color(t::fg())
-                        .hover(|s| s.bg(t::bg3()))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.context_menu = None;
-                            this.open_tag_dialog(TagDialogMode::AddToActive, window, cx);
-                        }))
-                        .child(Icon::new(IconName::Plus).xsmall().text_color(t::amber()))
-                        .child("新建标签")
-                        .into_any_element(),
-                );
-                rows.push(
-                    h_flex()
                         .id("ctx-t-ren")
                         .h(px(30.))
                         .px(px(10.))
@@ -674,28 +653,6 @@ impl MyNoteApp {
                         }))
                         .child(Icon::new(IconName::Delete).xsmall().text_color(t::red()))
                         .child("删除标签")
-                        .into_any_element(),
-                );
-            }
-            ContextMenuKind::TagSection => {
-                rows.push(
-                    h_flex()
-                        .id("ctx-ts-new")
-                        .h(px(30.))
-                        .px(px(10.))
-                        .gap(px(8.))
-                        .items_center()
-                        .rounded(px(6.))
-                        .text_size(px(12.5))
-                        .text_color(t::fg())
-                        .hover(|s| s.bg(t::bg3()))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.context_menu = None;
-                            this.open_tag_dialog(TagDialogMode::AddToActive, window, cx);
-                        }))
-                        .child(Icon::new(IconName::Plus).xsmall().text_color(t::amber()))
-                        .child("新建标签")
                         .into_any_element(),
                 );
             }

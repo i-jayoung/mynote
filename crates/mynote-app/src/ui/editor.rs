@@ -7,18 +7,22 @@ use super::MyNoteApp;
 use crate::theme as t;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, Animation, AnimationExt, AnyElement, Context, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, SharedString, SpringAnimation, SpringConfig,
-    StatefulInteractiveElement, Styled,
+    canvas, div, fill, point, px, rems, rgb, rgba, size, Animation, AnimationExt, AnyElement,
+    Bounds, ClipboardItem, ContentMask, Context, Corners, Entity, Focusable as _, HighlightStyle,
+    ImageSource, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, Overflow,
+    ParentElement, Pixels, Render, SharedString, SpringAnimation, SpringConfig,
+    StatefulInteractiveElement, StyleRefinement, Styled, Subscription, Window,
 };
-use gpui_component::input::{Input, Textarea};
-use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::text::TextView;
+use gpui_component::highlighter::HighlightTheme;
+use gpui_component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_component::scroll::{ScrollableElement as _, Scrollbar};
+use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::{h_flex, v_flex, Icon, IconName, Sizable as _};
 use gpui_kit_assets::IconName as LucideIcon;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-use std::time::Duration;
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 impl MyNoteApp {
     pub(super) fn render_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -84,26 +88,10 @@ impl MyNoteApp {
                 .child(label)
         };
 
-        let (words, lines) = match note {
-            Some(n) => (
-                n.body.chars().filter(|c| !c.is_whitespace()).count(),
-                n.body.lines().count().max(1),
-            ),
-            None => (0, 0),
-        };
-
-        let md_source: SharedString = note.map(|n| n.body.clone()).unwrap_or_default().into();
-        let md_hash = {
-            let mut hasher = DefaultHasher::new();
-            md_source.as_ref().hash(&mut hasher);
-            hasher.finish()
-        };
-        let md_id: SharedString = format!(
-            "md-preview-{}-{:x}",
-            note.map(|n| n.id.as_str()).unwrap_or("none"),
-            md_hash
-        )
-        .into();
+        let words = self.cached_words;
+        let lines = self.cached_lines;
+        let show_outline_toggle = has_note && !is_locked && self.mode != EditorMode::Edit;
+        let outline_count = self.cached_outline.len();
 
         v_flex()
             .flex_1()
@@ -142,6 +130,7 @@ impl MyNoteApp {
                     .child(
                         h_flex()
                             .relative()
+                            .flex_shrink_0()
                             .p(px(2.))
                             .rounded(px(7.))
                             .bg(t::bg0())
@@ -166,6 +155,68 @@ impl MyNoteApp {
                             .child(seg_btn("m-edit", "编辑", EditorMode::Edit, self.mode, cx))
                             .child(seg_btn("m-split", "分栏", EditorMode::Split, self.mode, cx))
                             .child(seg_btn("m-prev", "预览", EditorMode::Preview, self.mode, cx)),
+                    )
+                    .child(
+                        // Fixed-width slot so switching Edit / Split / Preview never shifts the mode segmented control horizontally
+                        div()
+                            .w(px(68.))
+                            .h(px(28.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(show_outline_toggle, |slot| {
+                                let active = self.is_outline_open();
+                                slot.child(
+                                    h_flex()
+                                        .id("btn-outline-toggle")
+                                        .w_full()
+                                        .h_full()
+                                        .px(px(6.))
+                                        .gap(px(4.))
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(7.))
+                                        .border_1()
+                                        .when(active, |b| {
+                                            b.bg(t::amber_bg())
+                                                .border_color(t::amber().opacity(0.45))
+                                                .text_color(t::amber())
+                                                .hover(|h| h.bg(t::amber_bg_hover()))
+                                        })
+                                        .when(!active, |b| {
+                                            b.bg(t::bg0())
+                                                .border_color(t::line())
+                                                .text_color(t::fg2())
+                                                .hover(|h| h.bg(t::bg3()).text_color(t::fg()))
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_outline(cx)
+                                        }))
+                                        .text_size(px(12.))
+                                        .font_weight(if active {
+                                            gpui::FontWeight::MEDIUM
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .child("大纲")
+                                        .when(outline_count > 0, |r| {
+                                            r.child(
+                                                div()
+                                                    .px(px(4.5))
+                                                    .rounded_full()
+                                                    .bg(if active {
+                                                        rgba(0xe3b25f36).into()
+                                                    } else {
+                                                        t::bg3()
+                                                    })
+                                                    .text_size(px(10.))
+                                                    .child(format!("{outline_count}")),
+                                            )
+                                        }),
+                                )
+                            }),
                     )
                     .when(has_note, |s| {
                         let pinned = note.map(|n| n.pinned).unwrap_or(false);
@@ -479,7 +530,8 @@ impl MyNoteApp {
                         .bg(t::bg1())
                         .border_b_1()
                         .border_color(t::line())
-                        .child(fmt_btn("fmt-h2", "H2", "\n## 标题\n", cx))
+                        .child(fmt_btn("fmt-h1", "H1", "\n# 标题\n", cx))
+                        .child(fmt_btn("fmt-h2", "H2", "\n## 二级标题\n", cx))
                         .child(fmt_btn("fmt-h3", "H3", "\n### 小节\n", cx))
                         .child(fmt_btn("fmt-b", "粗体", "**粗体**", cx))
                         .child(fmt_btn("fmt-i", "斜体", "*斜体*", cx))
@@ -494,6 +546,7 @@ impl MyNoteApp {
                             "\n| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n| 内容 | 内容 | 内容 |\n",
                             cx,
                         ))
+                        .child(fmt_btn("fmt-hr", "分割线", "\n---\n", cx))
                         .child(fmt_btn("fmt-link", "链接", "[链接文字](https://)", cx))
                         .with_animation(
                             fmt_anim_id,
@@ -766,17 +819,22 @@ impl MyNoteApp {
                                                     .pb(px(12.))
                                                     .gap(px(12.))
                                                     .child(
-                                                        div().flex_shrink_0().w_full().child(
-                                                            Input::new(&self.title_input)
-                                                                .appearance(false)
-                                                                .bordered(false)
-                                                                .h(px(46.))
-                                                                .text_size(px(26.))
-                                                                .line_height(px(38.))
-                                                                .font_weight(
-                                                                    gpui::FontWeight::BOLD,
-                                                                ),
-                                                        ),
+                                                        div()
+                                                            .relative()
+                                                            .flex_shrink_0()
+                                                            .w_full()
+                                                            .child(
+                                                                Input::new(&self.title_input)
+                                                                    .appearance(false)
+                                                                    .bordered(false)
+                                                                    .h(px(46.))
+                                                                    .text_size(px(26.))
+                                                                    .line_height(px(38.))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::BOLD,
+                                                                    ),
+                                                            )
+                                                            .child(self.title_caret.clone()),
                                                     )
                                                     .child(
                                                         h_flex()
@@ -908,67 +966,269 @@ impl MyNoteApp {
                                                     ),
                                             )
                                             .child(
-                                                div().flex_1().min_h(px(0.)).w_full().child(
-                                                    Textarea::new(&self.body_input)
-                                                        .appearance(false)
-                                                        .bordered(false)
-                                                        .pl(px(32.))
-                                                        .pr(px(32.))
-                                                        .pb(px(16.))
-                                                        .h_full(),
-                                                ),
+                                                div()
+                                                    .relative()
+                                                    .flex_1()
+                                                    .min_h(px(0.))
+                                                    .w_full()
+                                                    .child(
+                                                        Textarea::new(&self.body_input)
+                                                            .appearance(false)
+                                                            .bordered(false)
+                                                            .pl(px(32.))
+                                                            .pr(px(32.))
+                                                            .pb(px(16.))
+                                                            .h_full(),
+                                                    )
+                                                    .child(self.body_caret.clone()),
                                             ),
                                     )
                                 })
                                 .when(self.mode != EditorMode::Edit, |p| {
+                                    let md_style = build_markdown_style();
+                                    let inline_code_refinement = StyleRefinement::default()
+                                        .bg(rgb(0x282b36))
+                                        .border_1()
+                                        .border_color(rgb(0x3b4052))
+                                        .rounded(px(5.))
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .text_color(rgb(0xf2c879));
+                                    let blockquote_refinement = StyleRefinement::default()
+                                        .border_l_4()
+                                        .border_color(t::amber())
+                                        .bg(rgba(0xe3b25f12))
+                                        .rounded_r(px(8.))
+                                        .px(px(14.))
+                                        .py(px(10.))
+                                        .text_color(rgb(0xd8d5cd));
+                                    let list_refinement = StyleRefinement::default()
+                                        .text_color(t::amber());
+
+                                    let vault_root = self.config.vault_path.clone();
+                                    let note_dir = PathBuf::from(&n.file_path)
+                                        .parent()
+                                        .map(|p| p.to_path_buf())
+                                        .unwrap_or_else(|| vault_root.clone());
+                                    let scroll_for_reveal = self.preview_scroll.clone();
+
+                                    let is_full_preview = self.mode == EditorMode::Preview;
+                                    let md_view = TextView::new(&self.preview_state)
+                                        .style(md_style)
+                                        .inline_code_style(inline_code_refinement)
+                                        .blockquote_style(blockquote_refinement)
+                                        .list_style(list_refinement)
+                                        .selectable(true)
+                                        .stream_fade(!is_full_preview)
+                                        .image_source(move |uri| {
+                                            let raw = uri.as_ref();
+                                            if raw.starts_with("http://")
+                                                || raw.starts_with("https://")
+                                                || raw.starts_with("data:")
+                                                || raw.starts_with("file://")
+                                            {
+                                                return ImageSource::from(uri.clone());
+                                            }
+                                            let raw_decoded = raw.replace("%20", " ");
+                                            let rel = raw_decoded.trim_start_matches("./");
+                                            if std::path::Path::new(rel).is_absolute()
+                                                || std::path::Path::new(rel)
+                                                    .components()
+                                                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                                            {
+                                                return ImageSource::from(uri.clone());
+                                            }
+                                            let from_note = note_dir.join(rel);
+                                            if from_note.starts_with(&vault_root) && from_note.exists() {
+                                                return ImageSource::from(from_note);
+                                            }
+                                            let from_vault = vault_root.join(rel);
+                                            if from_vault.starts_with(&vault_root) && from_vault.exists() {
+                                                return ImageSource::from(from_vault);
+                                            }
+                                            ImageSource::from(uri.clone())
+                                        })
+                                        .code_block_actions(|block, _window, _cx| {
+                                            let lang_label = block
+                                                .lang()
+                                                .map(|l| l.trim().to_ascii_uppercase())
+                                                .filter(|l| !l.is_empty());
+                                            let code_text = block.code();
+                                            let copy_id: SharedString = format!(
+                                                "cb-copy-{:x}",
+                                                block.span.map(|s| s.start).unwrap_or(0)
+                                            )
+                                            .into();
+                                            h_flex()
+                                                .gap(px(6.))
+                                                .items_center()
+                                                .when_some(lang_label, |row, lang| {
+                                                    row.child(
+                                                        div()
+                                                            .px(px(6.))
+                                                            .py(px(1.5))
+                                                            .rounded(px(4.))
+                                                            .bg(t::bg3())
+                                                            .text_size(px(10.5))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(t::fg2())
+                                                            .child(lang),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .id(copy_id)
+                                                        .px(px(7.))
+                                                        .py(px(2.))
+                                                        .rounded(px(5.))
+                                                        .bg(t::bg3())
+                                                        .border_1()
+                                                        .border_color(t::line2())
+                                                        .text_size(px(11.))
+                                                        .text_color(t::fg2())
+                                                        .hover(|h| {
+                                                            h.bg(t::bg4())
+                                                                .border_color(t::amber().opacity(0.6))
+                                                                .text_color(t::amber())
+                                                        })
+                                                        .active(|a| a.bg(t::amber_bg()))
+                                                        .cursor_pointer()
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    code_text.to_string(),
+                                                                ),
+                                                            );
+                                                        })
+                                                        .child("复制"),
+                                                )
+                                        })
+                                        .on_reveal(move |line, _, _| {
+                                            let viewport = scroll_for_reveal.bounds();
+                                            let mut offset = scroll_for_reveal.offset();
+                                            let target_top = viewport.top() + px(28.);
+                                            offset.y -= line.top() - target_top;
+                                            let min_y = -scroll_for_reveal.max_offset().y;
+                                            offset.y = offset.y.clamp(min_y, px(0.));
+                                            scroll_for_reveal.set_offset(offset);
+                                        })
+                                        .on_task_toggle(cx.listener(
+                                            |this,
+                                             ev: &gpui_component::text::TaskToggleEvent,
+                                             window,
+                                             cx| {
+                                                this.toggle_markdown_task(
+                                                    ev.marker_range(),
+                                                    ev.checked(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        ));
+
                                     let preview_pane = div()
-                                        .id("md-preview-scroll")
+                                        .relative()
                                         .flex_1()
                                         .min_w(px(0.))
                                         .h_full()
-                                        .overflow_y_scrollbar()
-                                        .when(self.mode == EditorMode::Split, |s| {
+                                        .when(!is_full_preview, |s| {
                                             s.border_l_1().border_color(t::line()).bg(t::bg1())
                                         })
                                         .child(
-                                            v_flex()
-                                                .w_full()
-                                                .px(px(36.))
-                                                .py(px(24.))
-                                                .gap(px(14.))
+                                            div()
+                                                .id("md-preview-scroll")
+                                                .size_full()
+                                                .overflow_y_scroll()
+                                                .track_scroll(&self.preview_scroll)
                                                 .child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .text_size(px(24.))
-                                                        .font_weight(gpui::FontWeight::BOLD)
-                                                        .text_color(t::fg())
-                                                        .child(if n.title.is_empty() {
-                                                            "无标题".to_string()
-                                                        } else {
-                                                            n.title.clone()
-                                                        }),
-                                                )
-                                                .child(
-                                                    div().flex_shrink_0().w_full().child(
-                                                        TextView::markdown(
-                                                            md_id.clone(),
-                                                            md_source.clone(),
+                                                    v_flex()
+                                                        .w_full()
+                                                        .when(is_full_preview, |col| {
+                                                            col.max_w(px(820.)).mx_auto()
+                                                        })
+                                                        .px(px(36.))
+                                                        .py(px(28.))
+                                                        .pb(px(64.))
+                                                        .gap(px(16.))
+                                                        .child(
+                                                            v_flex()
+                                                                .flex_shrink_0()
+                                                                .gap(px(10.))
+                                                                .pb(px(14.))
+                                                                .border_b_1()
+                                                                .border_color(t::line())
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(26.))
+                                                                        .line_height(px(36.))
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::BOLD,
+                                                                        )
+                                                                        .text_color(t::fg())
+                                                                        .child(if n.title.is_empty() {
+                                                                            "无标题".to_string()
+                                                                        } else {
+                                                                            n.title.clone()
+                                                                        }),
+                                                                )
+                                                                .when(is_full_preview, |hdr| {
+                                                                    hdr.child(
+                                                                        h_flex()
+                                                                            .flex_wrap()
+                                                                            .gap(px(10.))
+                                                                            .items_center()
+                                                                            .text_size(px(12.))
+                                                                            .text_color(t::fg3())
+                                                                            .child(if n.folder.is_empty() {
+                                                                                "根目录".to_string()
+                                                                            } else {
+                                                                                n.folder.clone()
+                                                                            })
+                                                                            .child("·")
+                                                                            .child(format!(
+                                                                                "更新于 {}",
+                                                                                fmt_date(n.updated)
+                                                                            ))
+                                                                            .when(
+                                                                                !n.tags.is_empty(),
+                                                                                |r| {
+                                                                                    r.children(
+                                                                                        n.tags.iter().map(|tg| {
+                                                                                            div()
+                                                                                                .px(px(7.))
+                                                                                                .py(px(1.5))
+                                                                                                .rounded(px(5.))
+                                                                                                .bg(t::bg1())
+                                                                                                .border_1()
+                                                                                                .border_color(t::line())
+                                                                                                .text_size(px(11.))
+                                                                                                .text_color(t::amber())
+                                                                                                .child(format!("#{tg}"))
+                                                                                        }),
+                                                                                    )
+                                                                                },
+                                                                            ),
+                                                                    )
+                                                                }),
                                                         )
-                                                        .selectable(true)
-                                                        .on_task_toggle(cx.listener(
-                                                            |this, ev: &gpui_component::text::TaskToggleEvent, window, cx| {
-                                                                this.toggle_markdown_task(
-                                                                    ev.marker_range(),
-                                                                    ev.checked(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                    ),
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .w_full()
+                                                                .text_size(px(14.5))
+                                                                .line_height(px(25.))
+                                                                .text_color(t::fg())
+                                                                .child(md_view),
+                                                        ),
                                                 ),
-                                        );
-                                    p.child(preview_pane)
+                                        )
+                                        .child(Scrollbar::vertical(&self.preview_scroll));
+
+                                    let mut out = p.child(preview_pane);
+                                    if self.is_outline_open() {
+                                        out = out.child(self.render_outline_panel(cx));
+                                    }
+                                    out
                                 })
                                 .with_animation(
                                     ed_anim_id,
@@ -1000,15 +1260,536 @@ impl MyNoteApp {
                         h_flex()
                             .gap(px(6.))
                             .items_center()
+                            .child({
+                                let dot_id: SharedString = if self.saving {
+                                    format!("status-dot-typing-{}", self.save_done_seq).into()
+                                } else {
+                                    format!("status-dot-saved-{}", self.save_done_seq).into()
+                                };
+                                div()
+                                    .w(px(6.5))
+                                    .h(px(6.5))
+                                    .rounded_full()
+                                    .bg(if self.saving { t::amber() } else { t::teal() })
+                                    .with_animation(
+                                        dot_id,
+                                        Animation::new(Duration::from_millis(260))
+                                            .with_easing(ease_out_cubic),
+                                        |el, d| el.opacity(0.35 + 0.65 * d),
+                                    )
+                            })
                             .child(
                                 div()
-                                    .w(px(6.))
-                                    .h(px(6.))
-                                    .rounded(px(99.))
-                                    .bg(if self.saving { t::amber() } else { t::teal() }),
-                            )
-                            .child(if self.saving { "正在保存" } else { "已保存" }),
+                                    .text_color(if self.saving { t::amber() } else { t::fg3() })
+                                    .child(if self.saving {
+                                        "正在输入 · 自动保存"
+                                    } else {
+                                        "已保存"
+                                    }),
+                            ),
                     ),
+            )
+    }
+
+    fn render_outline_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let headings = &self.cached_outline;
+        let min_level = headings.iter().map(|h| h.level).min().unwrap_or(1);
+
+        v_flex()
+            .w(px(224.))
+            .flex_shrink_0()
+            .h_full()
+            .bg(t::bg1())
+            .border_l_1()
+            .border_color(t::line())
+            .child(
+                h_flex()
+                    .h(px(40.))
+                    .flex_shrink_0()
+                    .px(px(14.))
+                    .border_b_1()
+                    .border_color(t::line())
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t::fg())
+                                    .child("大纲"),
+                            )
+                            .when(!headings.is_empty(), |r| {
+                                r.child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(t::bg3())
+                                        .text_size(px(10.5))
+                                        .text_color(t::fg3())
+                                        .child(format!("{}", headings.len())),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("outline-close")
+                            .size(px(22.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.))
+                            .text_color(t::fg3())
+                            .hover(|h| h.bg(t::bg3()).text_color(t::fg()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_outline(cx)))
+                            .child("×"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("outline-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p(px(10.))
+                            .gap(px(2.))
+                            .when(headings.is_empty(), |col| {
+                                col.child(
+                                    v_flex()
+                                        .py(px(28.))
+                                        .px(px(8.))
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .text_size(px(12.))
+                                        .text_color(t::fg3())
+                                        .child("暂无标题大纲")
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(t::fg3().opacity(0.75))
+                                                .child("使用 # / ## 标题自动生成"),
+                                        ),
+                                )
+                            })
+                            .children(headings.iter().enumerate().map(|(idx, h)| {
+                                let depth = h.level.saturating_sub(min_level).min(4) as f32;
+                                let indent = px(8. + depth * 12.);
+                                let is_active = self.active_outline_idx == Some(idx);
+                                h_flex()
+                                    .id(("outline-item", idx))
+                                    .w_full()
+                                    .min_h(px(28.))
+                                    .pl(indent)
+                                    .pr(px(8.))
+                                    .py(px(5.))
+                                    .gap(px(7.))
+                                    .items_center()
+                                    .rounded(px(6.))
+                                    .when(is_active, |row| {
+                                        row.bg(t::amber_bg())
+                                            .text_color(t::amber())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                    })
+                                    .when(!is_active, |row| {
+                                        row.text_color(if h.level <= 2 { t::fg() } else { t::fg2() })
+                                            .font_weight(if h.level == 1 {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .hover(|s| s.bg(t::bg3()).text_color(t::fg()))
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.jump_to_outline_heading(idx, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(2.5))
+                                            .h(px(if is_active { 14. } else { 8. }))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(if is_active {
+                                                t::amber()
+                                            } else if h.level <= 2 {
+                                                t::line2()
+                                            } else {
+                                                t::line()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_size(px(if h.level <= 2 { 12.5 } else { 12. }))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(h.text.clone()),
+                                    )
+                            })),
+                    ),
+            )
+    }
+}
+
+fn build_markdown_style() -> TextViewStyle {
+    let mut code_block = StyleRefinement::default()
+        .bg(t::bg0())
+        .border_1()
+        .border_color(t::line2())
+        .rounded(px(9.))
+        .p(px(14.))
+        .max_h(px(460.));
+    code_block.overflow.y = Some(Overflow::Scroll);
+
+    let mut table = StyleRefinement::default()
+        .bg(t::bg1())
+        .border_1()
+        .border_color(t::line2())
+        .rounded(px(8.));
+    table.overflow.x = Some(Overflow::Scroll);
+
+    let table_head = StyleRefinement::default()
+        .bg(t::bg3())
+        .text_color(t::fg())
+        .font_weight(gpui::FontWeight::SEMIBOLD);
+
+    let table_cell = StyleRefinement::default().px(px(12.)).py(px(8.));
+
+    let mut style = TextViewStyle::default()
+        .paragraph_gap(rems(0.9))
+        .heading_font_size(|level, _base| match level {
+            1 => px(24.),
+            2 => px(20.),
+            3 => px(17.),
+            4 => px(15.),
+            5 => px(14.),
+            _ => px(13.),
+        })
+        .code_block(code_block)
+        .table(table)
+        .table_head(table_head)
+        .table_cell(table_cell)
+        .inline_code(HighlightStyle {
+            color: Some(rgb(0xf2c879).into()),
+            background_color: Some(rgb(0x282b36).into()),
+            ..Default::default()
+        });
+    style.heading_base_font_size = px(15.);
+    style.highlight_theme = HighlightTheme::default_dark();
+    style.is_dark = true;
+    style
+}
+
+/// Snapshot of an editor's live caret geometry (all O(1), zero text allocation).
+#[derive(Clone, Copy)]
+struct CaretSample {
+    focused: bool,
+    has_selection: bool,
+    text_len: usize,
+    scroll_x: Pixels,
+    scroll_y: Pixels,
+    caret: Bounds<Pixels>,
+    clip: Bounds<Pixels>,
+}
+
+enum CaretTarget {
+    Body(Entity<TextareaState>),
+    Title(Entity<InputState>),
+}
+
+impl CaretTarget {
+    fn sample(&self, window: &Window, cx: &gpui::App) -> Option<CaretSample> {
+        match self {
+            CaretTarget::Body(entity) => {
+                let st = entity.read(cx);
+                let focused = st.focus_handle(cx).is_focused(window);
+                let geom = st.prepaint_caret_geometry()?;
+                let scroll = st.scroll_offset();
+                Some(CaretSample {
+                    focused,
+                    has_selection: !st.selected_range().is_empty(),
+                    text_len: st.text().len(),
+                    scroll_x: scroll.x,
+                    scroll_y: scroll.y,
+                    caret: geom.cursor_bounds(),
+                    clip: geom.input_bounds(),
+                })
+            }
+            CaretTarget::Title(entity) => {
+                let st = entity.read(cx);
+                let focused = st.focus_handle(cx).is_focused(window);
+                let geom = st.prepaint_caret_geometry()?;
+                let scroll = st.scroll_offset();
+                Some(CaretSample {
+                    focused,
+                    has_selection: !st.selected_range().is_empty(),
+                    text_len: st.text().len(),
+                    scroll_x: scroll.x,
+                    scroll_y: scroll.y,
+                    caret: geom.cursor_bounds(),
+                    clip: geom.input_bounds(),
+                })
+            }
+        }
+    }
+}
+
+struct InkFadeRect {
+    left: f32,
+    width: f32,
+    top: f32,
+    height: f32,
+    started: Instant,
+}
+
+#[derive(Default)]
+struct SmoothCaretAnimState {
+    initialized: bool,
+    cur_x: f32,
+    cur_y: f32,
+    cur_h: f32,
+    prev_target_x: f32,
+    prev_target_y: f32,
+    prev_text_len: usize,
+    prev_scroll_x: f32,
+    prev_scroll_y: f32,
+    prev_clip_x: f32,
+    last_frame: Option<Instant>,
+    ink_fades: Vec<InkFadeRect>,
+}
+
+/// Zero-overhead GPU smooth-caret & character ink-fade overlay for `Textarea` and `Input`.
+///
+/// Observes the underlying input entity directly (never triggers `MyNoteApp::render`),
+/// glides a crisp 2px rounded warm-amber caret exponentially between positions (like VS Code
+/// smooth caret / Typora), masks the snapped 1px native caret while mid-glide to avoid any
+/// double-caret flicker, and softly fades newly typed characters in over 165ms.
+pub(super) struct SmoothCaretOverlay {
+    target: Rc<CaretTarget>,
+    anim: Rc<RefCell<SmoothCaretAnimState>>,
+    _sub: Subscription,
+}
+
+impl SmoothCaretOverlay {
+    pub fn for_body(entity: &Entity<TextareaState>, cx: &mut Context<Self>) -> Self {
+        let _sub = cx.observe(entity, |_, _, cx| cx.notify());
+        Self {
+            target: Rc::new(CaretTarget::Body(entity.clone())),
+            anim: Rc::new(RefCell::new(SmoothCaretAnimState::default())),
+            _sub,
+        }
+    }
+
+    pub fn for_title(entity: &Entity<InputState>, cx: &mut Context<Self>) -> Self {
+        let _sub = cx.observe(entity, |_, _, cx| cx.notify());
+        Self {
+            target: Rc::new(CaretTarget::Title(entity.clone())),
+            anim: Rc::new(RefCell::new(SmoothCaretAnimState::default())),
+            _sub,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self.anim.borrow_mut() = SmoothCaretAnimState::default();
+    }
+}
+
+impl Render for SmoothCaretOverlay {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let target = self.target.clone();
+        let anim = self.anim.clone();
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                canvas(
+                    move |_bounds, _window, _cx| (),
+                    move |_bounds, (), window, cx| {
+                        let Some(sample) = target.sample(window, cx) else {
+                            return;
+                        };
+                        let mut st = anim.borrow_mut();
+                        if !sample.focused || sample.has_selection {
+                            st.initialized = false;
+                            st.ink_fades.clear();
+                            st.last_frame = None;
+                            return;
+                        }
+
+                        let now = Instant::now();
+                        let dt = st
+                            .last_frame
+                            .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.001, 0.05))
+                            .unwrap_or(0.016);
+                        st.last_frame = Some(now);
+
+                        let tx: f32 = sample.caret.origin.x.into();
+                        let ty: f32 = sample.caret.origin.y.into();
+                        let th: f32 = sample.caret.size.height.into();
+                        let sx: f32 = sample.scroll_x.into();
+                        let sy: f32 = sample.scroll_y.into();
+                        let cx_origin: f32 = sample.clip.origin.x.into();
+
+                        if !st.initialized {
+                            st.initialized = true;
+                            st.cur_x = tx;
+                            st.cur_y = ty;
+                            st.cur_h = th;
+                            st.prev_target_x = tx;
+                            st.prev_target_y = ty;
+                            st.prev_text_len = sample.text_len;
+                            st.prev_scroll_x = sx;
+                            st.prev_scroll_y = sy;
+                            st.prev_clip_x = cx_origin;
+                            st.last_frame = None;
+                            return;
+                        }
+
+                        // Keep caret & active ink-fade veils locked cleanly to scrolling and focus-mode pane sliding
+                        let dsx = (sx - st.prev_scroll_x) + (cx_origin - st.prev_clip_x);
+                        let dsy = sy - st.prev_scroll_y;
+                        if dsx.abs() > 0.01 || dsy.abs() > 0.01 {
+                            st.cur_x += dsx;
+                            st.prev_target_x += dsx;
+                            st.cur_y += dsy;
+                            st.prev_target_y += dsy;
+                            for f in &mut st.ink_fades {
+                                f.left += dsx;
+                                f.top += dsy;
+                            }
+                            st.prev_scroll_x = sx;
+                            st.prev_scroll_y = sy;
+                            st.prev_clip_x = cx_origin;
+                        }
+
+                        // Detect newly typed character / IME commit on the same line -> soft fade-in reveal
+                        let dx_target = tx - st.prev_target_x;
+                        let dy_target = ty - st.prev_target_y;
+                        if sample.text_len > st.prev_text_len
+                            && dx_target > 1.5
+                            && dx_target < 220.0
+                            && dy_target.abs() < 2.5
+                        {
+                            let fade_left = (st.prev_target_x - 0.5).max(0.0);
+                            st.ink_fades.push(InkFadeRect {
+                                left: fade_left,
+                                width: dx_target + 1.5,
+                                top: ty,
+                                height: th,
+                                started: now,
+                            });
+                            if st.ink_fades.len() > 24 {
+                                st.ink_fades.remove(0);
+                            }
+                        }
+
+                        // Snap on large jumps (note switch / big scroll), glide smoothly on normal edits & navigation
+                        let jump = (tx - st.cur_x).hypot(ty - st.cur_y);
+                        if jump > 280.0 {
+                            st.cur_x = tx;
+                            st.cur_y = ty;
+                            st.cur_h = th;
+                        } else {
+                            // Critically damped exponential glide (~55ms crisp settle, frame-rate independent)
+                            let factor = 1.0 - (-30.0 * dt).exp();
+                            st.cur_x += (tx - st.cur_x) * factor;
+                            st.cur_y += (ty - st.cur_y) * factor;
+                            st.cur_h += (th - st.cur_h) * factor;
+                        }
+
+                        st.prev_target_x = tx;
+                        st.prev_target_y = ty;
+                        st.prev_text_len = sample.text_len;
+
+                        // Prune finished ink-fade reveals (> 175ms)
+                        const FADE_MS: f32 = 175.0;
+                        st.ink_fades
+                            .retain(|f| now.duration_since(f.started).as_secs_f32() * 1000.0 < FADE_MS);
+
+                        let dist = (tx - st.cur_x).hypot(ty - st.cur_y);
+                        let gliding = dist > 0.35;
+                        let fading = !st.ink_fades.is_empty();
+
+                        if !gliding && !fading {
+                            st.cur_x = tx;
+                            st.cur_y = ty;
+                            st.cur_h = th;
+                            // Reset last_frame when resting so the first frame of the next keystroke
+                            // uses a crisp 16ms step instead of a clamped 50ms 78% jump!
+                            st.last_frame = None;
+                            return;
+                        }
+
+                        let clip = ContentMask { bounds: sample.clip };
+                        window.with_content_mask(Some(clip), |window| {
+                            // 1. Subtle character ink-fade reveal veil (dissolves bg2 over newly inserted glyphs)
+                            let bg_col = t::bg2();
+                            for f in &st.ink_fades {
+                                let p = (now.duration_since(f.started).as_secs_f32() * 1000.0 / FADE_MS)
+                                    .clamp(0.0, 1.0);
+                                let ease = 1.0 - (1.0 - p).powi(3);
+                                let veil_alpha = (1.0 - ease) * 0.72;
+                                let rect = Bounds::new(
+                                    point(px(f.left), px(f.top)),
+                                    size(px(f.width), px(f.height)),
+                                );
+                                window.paint_quad(fill(rect, bg_col.opacity(veil_alpha)));
+                                // Whisper-soft warm amber sheen while emerging
+                                let sheen_alpha = (1.0 - ease) * 0.08;
+                                window.paint_quad(
+                                    fill(rect, t::amber().opacity(sheen_alpha))
+                                        .corner_radii(Corners::all(px(3.))),
+                                );
+                            }
+
+                            // 2. While mid-glide, tightly mask only the snapped 1px native caret at target
+                            // (1.5px wide so it never clips adjacent glyphs) so only ONE smooth caret shows.
+                            if gliding {
+                                let mask_bounds = Bounds::new(
+                                    point(px(tx - 0.25), px(ty)),
+                                    size(px(1.5), px(th)),
+                                );
+                                window.paint_quad(fill(mask_bounds, bg_col));
+
+                                // Soft ambient glow around the gliding caret
+                                let glow_bounds = Bounds::new(
+                                    point(px(st.cur_x - 2.0), px(st.cur_y)),
+                                    size(px(6.0), px(st.cur_h)),
+                                );
+                                window.paint_quad(
+                                    fill(glow_bounds, t::amber().opacity(0.18))
+                                        .corner_radii(Corners::all(px(3.))),
+                                );
+
+                                // Crisp 2px rounded warm-amber gliding caret
+                                let caret_bounds = Bounds::new(
+                                    point(px(st.cur_x), px(st.cur_y)),
+                                    size(px(2.0), px(st.cur_h)),
+                                );
+                                window.paint_quad(
+                                    fill(caret_bounds, t::amber())
+                                        .corner_radii(Corners::all(px(1.))),
+                                );
+                            }
+                        });
+
+                        // Request next frame ONLY while actively gliding or fading (0% idle CPU)
+                        window.request_animation_frame();
+                    },
+                )
+                .size_full(),
             )
     }
 }

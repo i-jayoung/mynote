@@ -60,15 +60,17 @@ impl MyNoteApp {
                     .pl(left_pad)
                     .items_center()
                     .gap(px(8.))
-                    .child(img("mynote-logo.png").size(px(20.)).flex_shrink_0())
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(13.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(t::fg())
-                            .child("MyNote"),
-                    )
+                    .when(!cfg!(target_os = "macos"), |row| {
+                        row.child(img("mynote-logo.png").size(px(20.)).flex_shrink_0())
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(13.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t::fg())
+                                    .child("MyNote"),
+                            )
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -171,7 +173,7 @@ impl MyNoteApp {
             .border_b_1()
             .border_color(t::line())
             .items_center()
-            // Left half (`flex_1`): traffic light clearance (macOS) + brand + optional local path + drag spacer
+            // Left half (`flex_1`): traffic light clearance (macOS) + Windows/Linux brand + optional local path + drag spacer
             .child(
                 h_flex()
                     .flex_1()
@@ -180,15 +182,17 @@ impl MyNoteApp {
                     .pl(left_pad)
                     .items_center()
                     .gap(px(8.))
-                    .child(img("mynote-logo.png").size(px(20.)).flex_shrink_0())
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(13.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(t::fg())
-                            .child("MyNote"),
-                    )
+                    .when(!cfg!(target_os = "macos"), |row| {
+                        row.child(img("mynote-logo.png").size(px(20.)).flex_shrink_0())
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(13.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t::fg())
+                                    .child("MyNote"),
+                            )
+                    })
                     .when_some(titlebar_path(&self.config), |row, vault_str| {
                         let vault_open = vault_str.clone();
                         row.child(

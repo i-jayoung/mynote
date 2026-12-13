@@ -85,7 +85,6 @@ pub enum FolderDialogMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TagDialogMode {
-    AddToActive,
     RenameGlobal(String),
 }
 
@@ -133,7 +132,6 @@ pub enum ContextMenuKind {
     Tag {
         name: String,
     },
-    TagSection,
 }
 
 #[derive(Debug, Clone)]
@@ -153,4 +151,133 @@ pub struct FolderDropdownState {
 pub struct ToastState {
     pub message: String,
     pub is_api: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineHeading {
+    pub level: u8,
+    pub text: String,
+    pub byte_start: usize,
+    pub byte_end: usize,
+}
+
+/// Extracts ATX Markdown headings (`#`..`######`) while ignoring fenced code blocks (` ``` ` / `~~~`).
+pub fn parse_markdown_outline(src: &str) -> Vec<OutlineHeading> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    let mut fence_char: Option<char> = None;
+    let mut fence_len = 0usize;
+
+    for raw_line in src.split_inclusive('\n') {
+        let line_len = raw_line.len();
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start_matches(' ');
+
+        // Track fenced code blocks so `# comment` inside code blocks is never treated as a heading.
+        if let Some(fc) = fence_char {
+            let count = trimmed.chars().take_while(|&c| c == fc).count();
+            if count >= fence_len && trimmed[count..].trim().is_empty() {
+                fence_char = None;
+                fence_len = 0;
+            }
+            offset += line_len;
+            continue;
+        } else if (line.len() - trimmed.len()) <= 3
+            && (trimmed.starts_with("```") || trimmed.starts_with("~~~"))
+        {
+            let fc = trimmed.chars().next().unwrap();
+            let count = trimmed.chars().take_while(|&c| c == fc).count();
+            fence_char = Some(fc);
+            fence_len = count;
+            offset += line_len;
+            continue;
+        }
+
+        let leading_spaces = line.len() - trimmed.len();
+        if leading_spaces <= 3 && trimmed.starts_with('#') {
+            let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+            if (1..=6).contains(&hashes) {
+                let rest = &trimmed[hashes..];
+                if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+                    // Strip optional closing `###` sequence and basic inline Markdown syntax for clean display.
+                    let mut text = rest.trim().trim_end_matches('#').trim().to_string();
+                    text = strip_inline_md(&text);
+                    if !text.is_empty() {
+                        let content_offset = offset + leading_spaces + hashes;
+                        let content_end = offset + line.len();
+                        out.push(OutlineHeading {
+                            level: hashes as u8,
+                            text,
+                            byte_start: content_offset.min(src.len()),
+                            byte_end: content_end.min(src.len()),
+                        });
+                    }
+                }
+            }
+        }
+        offset += line_len;
+    }
+    out
+}
+
+fn strip_inline_md(input: &str) -> String {
+    let mut s = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        // `[label](url)` -> `label`
+        if chars[i] == '['
+            && let Some(close_br) = chars[i + 1..].iter().position(|&c| c == ']')
+        {
+            let close_idx = i + 1 + close_br;
+            if close_idx + 1 < chars.len()
+                && chars[close_idx + 1] == '('
+                && let Some(close_par) = chars[close_idx + 2..].iter().position(|&c| c == ')')
+            {
+                for &c in &chars[i + 1..close_idx] {
+                    if !matches!(c, '*' | '_' | '`' | '~') {
+                        s.push(c);
+                    }
+                }
+                i = close_idx + 2 + close_par + 1;
+                continue;
+            }
+        }
+        let c = chars[i];
+        if !matches!(c, '*' | '`' | '~') {
+            s.push(c);
+        }
+        i += 1;
+    }
+    s.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_markdown_outline;
+
+    #[test]
+    fn outline_extracts_headings_and_skips_code_fences() {
+        let md = "\
+# 主标题
+普通段落
+```python
+# 代码注释不应进入大纲
+## 也不是标题
+```
+## **二级** `标题`
+~~~bash
+# 波浪号代码块内的注释
+~~~
+### [链接标题](https://example.com) ###
+";
+        let outline = parse_markdown_outline(md);
+        assert_eq!(outline.len(), 3);
+        assert_eq!((outline[0].level, outline[0].text.as_str()), (1, "主标题"));
+        assert_eq!((outline[1].level, outline[1].text.as_str()), (2, "二级 标题"));
+        assert_eq!((outline[2].level, outline[2].text.as_str()), (3, "链接标题"));
+        for h in &outline {
+            assert!(h.byte_start < h.byte_end && h.byte_end <= md.len());
+        }
+    }
 }

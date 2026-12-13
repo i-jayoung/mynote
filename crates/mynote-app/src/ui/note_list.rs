@@ -287,6 +287,11 @@ impl MyNoteApp {
 
         let list_anim_id: SharedString = format!("list-view-{}", self.view_switch_seq).into();
 
+        let query_str = self.search_input.read(cx).value().to_string();
+        let has_query = !query_str.trim().is_empty();
+        let search_focused = self.search_focused;
+        let search_anim_id: SharedString = format!("search-focus-{}", self.search_focus_seq).into();
+
         v_flex()
             .w(px(304.))
             .h_full()
@@ -342,7 +347,110 @@ impl MyNoteApp {
                                 )
                             }),
                     )
-                    .child(Input::new(&self.search_input).small().cleanable(true)),
+                    .child(
+                        h_flex()
+                            .id("note-search-box")
+                            .w_full()
+                            .h(px(34.))
+                            .px(px(10.))
+                            .gap(px(7.))
+                            .items_center()
+                            .rounded(px(10.))
+                            .bg(if search_focused { t::bg2() } else { t::bg0() })
+                            .border_1()
+                            .border_color(if search_focused {
+                                t::amber().opacity(0.75)
+                            } else if has_query {
+                                t::line2()
+                            } else {
+                                t::line()
+                            })
+                            .when(!search_focused, |s| {
+                                s.hover(|h| h.bg(t::bg2()).border_color(t::line2()))
+                            })
+                            .when(search_focused, |s| {
+                                s.shadow(vec![gpui::BoxShadow {
+                                    color: gpui::rgba(0xe3b25f26).into(),
+                                    offset: gpui::point(px(0.), px(0.)),
+                                    blur_radius: px(10.),
+                                    spread_radius: px(1.),
+                                    inset: false,
+                                }])
+                            })
+                            .cursor_text()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.search_input.update(cx, |s, cx| s.focus(window, cx));
+                                }),
+                            )
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .xsmall()
+                                    .flex_shrink_0()
+                                    .text_color(if search_focused || has_query {
+                                        t::amber()
+                                    } else {
+                                        t::fg3()
+                                    }),
+                            )
+                            .child(
+                                div().flex_1().min_w(px(0.)).child(
+                                    Input::new(&self.search_input)
+                                        .xsmall()
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
+                            )
+                            .when(has_query, |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(t::amber_bg())
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t::amber())
+                                        .child(format!("{}", list.len())),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-clear-search")
+                                        .size(px(18.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(t::bg3())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.5))
+                                        .text_color(t::fg2())
+                                        .hover(|h| h.bg(t::red_bg()).text_color(t::red()))
+                                        .active(|a| a.bg(t::red_bg_hover()))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.search_input.update(cx, |s, cx| {
+                                                    s.set_value("", window, cx);
+                                                    s.focus(window, cx);
+                                                });
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("×"),
+                                )
+                            })
+                            .with_animation(
+                                search_anim_id,
+                                Animation::new(Duration::from_millis(180))
+                                    .with_easing(ease_out_cubic),
+                                |el, d| el.opacity(0.82 + 0.18 * d),
+                            ),
+                    ),
             )
             .child(
                 div()

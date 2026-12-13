@@ -600,202 +600,794 @@ impl MyNoteApp {
             cloud && (g.locked || g.status.contains("重新登录") || g.status.contains("请先登录"));
         let mut p = v_flex().gap(px(14.)).w_full();
         if !cloud || retry {
-            p = p
-                .child(section_h3(if retry {
-                    "请重新登录"
-                } else {
-                    "登录 MyNote"
-                }))
-                .child(section_hint(if retry {
-                    "重新登录后继续同步这台设备上的修改。"
-                } else {
-                    "登录后自动同步云端笔记。本地笔记不会上传。"
-                }))
-                .child(
-                    v_flex()
-                        .w_full()
-                        .max_w(px(360.))
-                        .gap(px(10.))
-                        .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                            let no_mods = !ev.keystroke.modifiers.control
-                                && !ev.keystroke.modifiers.alt
-                                && !ev.keystroke.modifiers.shift
-                                && !ev.keystroke.modifiers.platform;
-                            if ev.keystroke.key == "enter"
-                                && no_mods
-                                && this.guard.running.is_none()
-                            {
-                                cx.stop_propagation();
-                                this.dispatch_security(Cmd::Login, window, cx);
-                            }
-                        }))
-                        .child(Input::new(&g.inputs["user"]))
-                        .child(Input::new(&g.inputs["account"]).mask_toggle()),
-                )
-                .child(
-                    row()
-                        .child(g.button("登录", Cmd::Login, true, cx))
-                        .when(retry || (!self.config.username.is_empty() && !cloud), |r| {
-                            r.child(g.button("退出账号", Cmd::Logout, false, cx))
-                        }),
-                );
-            if !g.message.is_empty() {
-                p = p.child(section_hint(&g.message));
-            }
+            p = p.child(
+                v_flex()
+                    .w_full()
+                    .rounded(px(12.))
+                    .p(px(18.))
+                    .bg(t::bg1())
+                    .border_1()
+                    .border_color(t::line())
+                    .gap(px(14.))
+                    .child(
+                        v_flex()
+                            .gap(px(4.))
+                            .child(section_h3(if retry {
+                                "请重新登录"
+                            } else {
+                                "登录 MyNote 云端同步"
+                            }))
+                            .child(section_hint(if retry {
+                                "重新登录后继续同步这台设备上的修改。"
+                            } else {
+                                "登录后自动同步云端笔记，本地笔记不会被移动或自动上传。"
+                            })),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_w(px(360.))
+                            .gap(px(10.))
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                let no_mods = !ev.keystroke.modifiers.control
+                                    && !ev.keystroke.modifiers.alt
+                                    && !ev.keystroke.modifiers.shift
+                                    && !ev.keystroke.modifiers.platform;
+                                if ev.keystroke.key == "enter"
+                                    && no_mods
+                                    && this.guard.running.is_none()
+                                {
+                                    cx.stop_propagation();
+                                    this.dispatch_security(Cmd::Login, window, cx);
+                                }
+                            }))
+                            .child(
+                                v_flex()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(t::fg2())
+                                            .child("用户名"),
+                                    )
+                                    .child(Input::new(&g.inputs["user"]).small()),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(t::fg2())
+                                            .child("密码"),
+                                    )
+                                    .child(Input::new(&g.inputs["account"]).small().mask_toggle()),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .pt(px(2.))
+                            .child(g.button("登录", Cmd::Login, true, cx))
+                            .when(retry || (!self.config.username.is_empty() && !cloud), |r| {
+                                r.child(g.button("退出账号", Cmd::Logout, false, cx))
+                            }),
+                    )
+                    .when(!g.message.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .w_full()
+                                .px(px(12.))
+                                .py(px(8.))
+                                .rounded(px(8.))
+                                .bg(t::amber_bg())
+                                .border_1()
+                                .border_color(t::amber().opacity(0.32))
+                                .text_size(px(12.))
+                                .text_color(t::fg())
+                                .child(g.message.clone()),
+                        )
+                    }),
+            );
             return p;
         }
-        let menu = |key: &'static str, label: &'static str, cx: &mut Context<Self>| {
-            action_btn(key, label, false).on_click(cx.listener(move |this, _, window, cx| {
-                this.guard.menu = if this.guard.menu == key { "" } else { key };
-                this.guard.message.clear();
-                for (k, h) in PRIVATE {
-                    this.guard.inputs.insert(k, field(h, "", true, window, cx));
-                }
-                if this.guard.menu == "devices" {
-                    this.dispatch_security(Cmd::Devices, window, cx);
-                }
-                cx.notify();
-            }))
+
+        let active_menu = g.menu;
+        let seg_tab = |key: &'static str, label: &'static str, cx: &mut Context<Self>| {
+            let selected = active_menu == key;
+            div()
+                .id(SharedString::from(format!("acct-tab-{key}")))
+                .flex_1()
+                .h(px(30.))
+                .px(px(12.))
+                .rounded(px(7.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.5))
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .bg(if selected { t::bg4() } else { gpui::transparent_black() })
+                .text_color(if selected { t::fg() } else { t::fg2() })
+                .when(selected, |s| s.border_1().border_color(t::line2()))
+                .when(!selected, |s| s.hover(|h| h.bg(t::bg3()).text_color(t::fg())))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.guard.menu = if this.guard.menu == key { "" } else { key };
+                    this.guard.message.clear();
+                    for (k, h) in PRIVATE {
+                        this.guard.inputs.insert(k, field(h, "", true, window, cx));
+                    }
+                    if this.guard.menu == "devices" {
+                        this.dispatch_security(Cmd::Devices, window, cx);
+                    }
+                    cx.notify();
+                }))
+                .child(label)
         };
+
         let status = if paused {
             "同步已暂停"
         } else {
             g.status.as_str()
         };
-        p = p
-            .child(
-                v_flex()
-                    .w_full()
-                    .rounded(px(10.))
-                    .p(px(16.))
-                    .bg(t::bg2())
-                    .gap(px(10.))
-                    .child(
-                        row()
-                            .justify_between()
-                            .child(section_h3(&self.config.username))
-                            .child(g.button("退出账号", Cmd::Logout, false, cx)),
-                    )
-                    .child(
-                        row()
-                            .child(
+        let is_synced = !paused && status == "已同步";
+        let initial = self
+            .config
+            .username
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "M".into());
+        let server_host = self
+            .config
+            .server
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_string();
+
+        // 1. Account Overview & Sync Hero Card
+        p = p.child(
+            v_flex()
+                .w_full()
+                .rounded(px(12.))
+                .bg(t::bg1())
+                .border_1()
+                .border_color(t::line())
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .p(px(16.))
+                        .gap(px(14.))
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .gap(px(12.))
+                                .items_center()
+                                .min_w(px(0.))
+                                .child(
+                                    div()
+                                        .size(px(40.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(t::amber_bg())
+                                        .border_1()
+                                        .border_color(t::amber().opacity(0.38))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(15.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(t::amber())
+                                        .child(initial),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap(px(3.))
+                                        .min_w(px(0.))
+                                        .child(
+                                            h_flex()
+                                                .gap(px(8.))
+                                                .items_center()
+                                                .min_w(px(0.))
+                                                .child(
+                                                    div()
+                                                        .min_w(px(0.))
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .text_size(px(15.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(t::fg())
+                                                        .child(self.config.username.clone()),
+                                                )
+                                                .when(self.config.account_owner, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(px(6.))
+                                                            .py(px(1.5))
+                                                            .rounded(px(4.))
+                                                            .bg(t::violet_bg())
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(t::violet())
+                                                            .child("管理员"),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w(px(0.))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(12.))
+                                                .text_color(t::fg3())
+                                                .child(format!(
+                                                    "云端笔记 {} 篇 · {}",
+                                                    self.notes.len(),
+                                                    server_host
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .flex_shrink_0()
+                                .items_center()
+                                .child(if paused {
+                                    g.button("恢复同步", Cmd::Pause, true, cx)
+                                } else {
+                                    g.button("立即同步", Cmd::Sync(false), true, cx)
+                                })
+                                .child(
+                                    div()
+                                        .id("acct-logout")
+                                        .px(px(12.))
+                                        .py(px(6.))
+                                        .rounded(px(7.))
+                                        .bg(t::bg3())
+                                        .border_1()
+                                        .border_color(t::line())
+                                        .text_size(px(12.5))
+                                        .text_color(t::fg2())
+                                        .hover(|s| {
+                                            s.bg(t::red_bg())
+                                                .border_color(t::red().opacity(0.45))
+                                                .text_color(t::red())
+                                        })
+                                        .active(|a| a.bg(t::red_bg_hover()))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.dispatch_security(Cmd::Logout, window, cx)
+                                        }))
+                                        .child("退出账号"),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .px(px(16.))
+                        .py(px(10.))
+                        .bg(t::bg0())
+                        .border_t_1()
+                        .border_color(t::line())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            h_flex()
+                                .gap(px(7.))
+                                .items_center()
+                                .px(px(9.))
+                                .py(px(3.))
+                                .rounded_full()
+                                .bg(if is_synced { t::teal_bg() } else { t::amber_bg() })
+                                .child(
+                                    div()
+                                        .size(px(6.5))
+                                        .rounded_full()
+                                        .bg(if is_synced { t::teal() } else { t::amber() }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if is_synced {
+                                            t::teal()
+                                        } else {
+                                            t::amber()
+                                        })
+                                        .child(status.to_string()),
+                                ),
+                        )
+                        .when(!paused, |bar| {
+                            let ws = g.realtime_connected();
+                            bar.child(
                                 div()
-                                    .size(px(7.))
-                                    .rounded(px(8.))
-                                    .bg(if status == "已同步" {
-                                        t::teal()
+                                    .text_size(px(11.5))
+                                    .text_color(if ws { t::teal() } else { t::fg3() })
+                                    .child(if ws {
+                                        "实时推送已连接"
                                     } else {
-                                        t::amber()
+                                        "高速自动同步"
                                     }),
                             )
-                            .child(section_hint(status))
-                            .when(!paused, |r| {
-                                r.child(section_hint(if g.realtime_connected() {
-                                    "· 实时推送已连接"
-                                } else {
-                                    "· 高速自动同步"
-                                }))
-                            }),
-                    )
-                    .child(
-                        row()
-                            .justify_between()
-                            .child(section_hint(&format!("云端笔记  {} 篇", self.notes.len())))
-                            .child(if paused {
-                                g.button("确认恢复同步", Cmd::Pause, true, cx)
-                            } else {
-                                g.button("立即同步", Cmd::Sync(false), true, cx)
-                            }),
-                    ),
-            )
-            .child(
-                row()
-                    .child(menu("devices", "已登录设备", cx))
-                    .child(menu("password", "修改密码", cx))
-                    .when(self.config.account_owner, |r| {
-                        r.child(menu("member", "创建账号", cx))
-                    }),
+                        }),
+                ),
+        );
+
+        // 2. Segmented Navigation Bar
+        p = p.child(
+            h_flex()
+                .w_full()
+                .p(px(4.))
+                .gap(px(4.))
+                .rounded(px(10.))
+                .bg(t::bg1())
+                .border_1()
+                .border_color(t::line())
+                .child(seg_tab("devices", "已登录设备", cx))
+                .child(seg_tab("password", "修改密码", cx))
+                .when(self.config.account_owner, |r| {
+                    r.child(seg_tab("member", "创建账号", cx))
+                }),
+        );
+
+        // 3. Feedback / Actionable Alerts
+        if !g.message.is_empty() {
+            p = p.child(
+                div()
+                    .w_full()
+                    .px(px(13.))
+                    .py(px(9.))
+                    .rounded(px(9.))
+                    .bg(t::amber_bg())
+                    .border_1()
+                    .border_color(t::amber().opacity(0.32))
+                    .text_size(px(12.))
+                    .text_color(t::fg())
+                    .child(g.message.clone()),
             );
+        }
+        if g.status.contains("批量删除") {
+            p = p.child(
+                h_flex()
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(10.))
+                    .bg(t::red_bg())
+                    .border_1()
+                    .border_color(t::red().opacity(0.35))
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(t::fg())
+                            .child("检测到大量删除操作，确认后将同步至云端"),
+                    )
+                    .child(g.button("确认同步批量删除", Cmd::Sync(true), false, cx)),
+            );
+        }
+
+        let conflicts: Vec<_> = self
+            .notes
+            .iter()
+            .filter(|n| n.title.contains("（冲突副本）"))
+            .collect();
+        if g.status.contains("请查看冲突") || !conflicts.is_empty() {
+            let mut box_el = v_flex()
+                .w_full()
+                .rounded(px(10.))
+                .bg(t::bg2())
+                .border_1()
+                .border_color(t::amber().opacity(0.35))
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .px(px(14.))
+                        .py(px(10.))
+                        .bg(t::amber_bg())
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t::amber())
+                                .child(format!("冲突副本（{} 篇）", conflicts.len())),
+                        )
+                        .when(g.status.contains("请查看冲突"), |r| {
+                            r.child(g.button("保留全部副本", Cmd::Acknowledge, false, cx))
+                        }),
+                );
+            for (i, n) in conflicts.into_iter().enumerate() {
+                let id = n.id.clone();
+                box_el = box_el.child(
+                    h_flex()
+                        .px(px(14.))
+                        .py(px(9.))
+                        .border_t_1()
+                        .border_color(t::line())
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.5))
+                                .text_color(t::fg())
+                                .child(n.title.clone()),
+                        )
+                        .child(
+                            action_btn(("conflict-note", i), "查看副本", false).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.close_overlay(cx);
+                                    this.view = "all".into();
+                                    this.select_note(Some(id.clone()), window, cx);
+                                }),
+                            ),
+                        ),
+                );
+            }
+            p = p.child(box_el);
+        }
+
+        // 4. Password / Create Account Form Card
         if g.menu == "member" || g.menu == "password" {
             let member = g.menu == "member";
             p = p.child(
                 v_flex()
-                    .gap(px(10.))
-                    .max_w(px(360.))
-                    .child(section_h3(if member {
-                        "创建独立账号"
-                    } else {
-                        "修改账号密码"
-                    }))
-                    .when(member, |r| r.child(g.input("member")))
-                    .when(!member, |r| {
-                        r.child(section_hint("请输入当前密码和新密码。"))
-                            .child(g.input("account"))
-                    })
-                    .child(g.input("replacement"))
-                    .child(row().child(if member {
-                        g.button("确认创建", Cmd::AddMember, true, cx)
-                    } else {
-                        g.button("保存新密码", Cmd::AccountPassword, true, cx)
-                    })),
+                    .w_full()
+                    .rounded(px(12.))
+                    .p(px(16.))
+                    .bg(t::bg1())
+                    .border_1()
+                    .border_color(t::line())
+                    .gap(px(12.))
+                    .child(
+                        v_flex()
+                            .gap(px(3.))
+                            .child(section_h3(if member {
+                                "创建独立账号"
+                            } else {
+                                "修改账号密码"
+                            }))
+                            .child(section_hint(if member {
+                                "新账号拥有独立的云端加密空间与设备记录。"
+                            } else {
+                                "修改密码后，其他已登录设备需要重新登录验证。"
+                            })),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_w(px(360.))
+                            .gap(px(10.))
+                            .when(member, |r| {
+                                r.child(
+                                    v_flex()
+                                        .gap(px(5.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(t::fg2())
+                                                .child("新账号用户名"),
+                                        )
+                                        .child(g.input("member")),
+                                )
+                            })
+                            .when(!member, |r| {
+                                r.child(
+                                    v_flex()
+                                        .gap(px(5.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(t::fg2())
+                                                .child("当前密码"),
+                                        )
+                                        .child(g.input("account")),
+                                )
+                            })
+                            .child(
+                                v_flex()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(t::fg2())
+                                            .child(if member { "初始密码" } else { "新密码" }),
+                                    )
+                                    .child(g.input("replacement")),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .pt(px(2.))
+                            .child(if member {
+                                g.button("确认创建", Cmd::AddMember, true, cx)
+                            } else {
+                                g.button("保存新密码", Cmd::AccountPassword, true, cx)
+                            }),
+                    ),
             );
+            return p;
         }
-        if !g.message.is_empty() {
-            p = p.child(section_hint(&g.message));
-        }
-        if g.status.contains("批量删除") {
-            p = p.child(row().child(g.button("确认同步批量删除", Cmd::Sync(true), false, cx)));
-        }
-        if g.status.contains("请查看冲突") {
-            p = p.child(row().child(g.button("保留全部副本", Cmd::Acknowledge, false, cx)));
-        }
-        for (i, n) in self
-            .notes
-            .iter()
-            .filter(|n| n.title.contains("（冲突副本）"))
-            .enumerate()
-        {
-            let id = n.id.clone();
-            p = p.child(row().child(n.title.clone()).child(
-                action_btn(("conflict-note", i), "查看副本", false).on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        this.close_overlay(cx);
-                        this.view = "all".into();
-                        this.select_note(Some(id.clone()), window, cx);
-                    },
-                )),
-            ));
-        }
+
         if g.menu != "devices" {
             return p;
         }
-        p = p.child(
-            row()
-                .child(g.button("刷新设备", Cmd::Devices, false, cx))
-                .child(g.button("退出其他设备", Cmd::Revoke("others".into()), false, cx)),
-        );
-        for (i, d) in g.devices.1.iter().enumerate() {
-            let id = d["device"].as_str().unwrap_or_default().to_owned();
-            let this_device = id == g.devices.0;
-            p =
-                p.child(
-                    row()
-                        .child(format!(
-                            "{}{} · {}",
-                            d["name"].as_str().unwrap_or_default(),
-                            if this_device { "（本机）" } else { "" },
-                            fmt_date(d["last"].as_i64().unwrap_or_default().saturating_mul(1000))
-                        ))
+
+        // 5. Logged-in Devices Card
+        let dev_count = g.devices.1.len();
+        let has_others = g
+            .devices
+            .1
+            .iter()
+            .any(|d| d["device"].as_str().unwrap_or_default() != g.devices.0);
+
+        let mut card = v_flex()
+            .w_full()
+            .rounded(px(12.))
+            .bg(t::bg1())
+            .border_1()
+            .border_color(t::line())
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .w_full()
+                    .px(px(16.))
+                    .py(px(11.))
+                    .bg(t::bg0())
+                    .border_b_1()
+                    .border_color(t::line())
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t::fg())
+                                    .child("设备列表"),
+                            )
+                            .when(dev_count > 0, |r| {
+                                r.child(
+                                    div()
+                                        .px(px(7.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(t::bg3())
+                                        .text_size(px(11.))
+                                        .text_color(t::fg2())
+                                        .child(format!("{dev_count} 台")),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .id("dev-refresh")
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(px(6.))
+                                    .bg(t::bg3())
+                                    .border_1()
+                                    .border_color(t::line())
+                                    .text_size(px(12.))
+                                    .text_color(t::fg2())
+                                    .hover(|s| s.bg(t::bg4()).text_color(t::fg()))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.dispatch_security(Cmd::Devices, w, cx)
+                                    }))
+                                    .child("刷新"),
+                            )
+                            .when(has_others, |r| {
+                                r.child(
+                                    div()
+                                        .id("dev-revoke-others")
+                                        .px(px(10.))
+                                        .py(px(4.))
+                                        .rounded(px(6.))
+                                        .bg(t::red_bg())
+                                        .border_1()
+                                        .border_color(t::red().opacity(0.32))
+                                        .text_size(px(12.))
+                                        .text_color(t::red())
+                                        .hover(|s| {
+                                            s.bg(t::red_bg_hover())
+                                                .border_color(t::red().opacity(0.55))
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, w, cx| {
+                                            this.dispatch_security(
+                                                Cmd::Revoke("others".into()),
+                                                w,
+                                                cx,
+                                            )
+                                        }))
+                                        .child("退出其他设备"),
+                                )
+                            }),
+                    ),
+            );
+
+        if g.devices.1.is_empty() {
+            card = card.child(
+                div()
+                    .w_full()
+                    .px(px(16.))
+                    .py(px(22.))
+                    .flex()
+                    .justify_center()
+                    .text_size(px(12.5))
+                    .text_color(t::fg3())
+                    .child(if g.running.is_some() {
+                        "正在获取已登录设备…"
+                    } else {
+                        "暂无设备记录，点击右上角「刷新」重试"
+                    }),
+            );
+        } else {
+            for (i, d) in g.devices.1.iter().enumerate() {
+                let id = d["device"].as_str().unwrap_or_default().to_owned();
+                let this_device = id == g.devices.0;
+                let raw_name = d["name"].as_str().unwrap_or_default();
+                let (display_name, os_badge) = match raw_name.to_ascii_lowercase().as_str() {
+                    "macos" => ("macOS".to_string(), "MAC"),
+                    "windows" => ("Windows".to_string(), "WIN"),
+                    "linux" => ("Linux".to_string(), "LIN"),
+                    _ => (
+                        if raw_name.is_empty() {
+                            "未知设备".to_string()
+                        } else {
+                            raw_name.to_string()
+                        },
+                        "DEV",
+                    ),
+                };
+                let last_seen =
+                    fmt_date(d["last"].as_i64().unwrap_or_default().saturating_mul(1000));
+
+                card = card.child(
+                    h_flex()
+                        .w_full()
+                        .px(px(16.))
+                        .py(px(12.))
+                        .when(i > 0, |r| r.border_t_1().border_color(t::line()))
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .gap(px(12.))
+                                .items_center()
+                                .min_w(px(0.))
+                                .child(
+                                    div()
+                                        .w(px(36.))
+                                        .h(px(30.))
+                                        .flex_shrink_0()
+                                        .rounded(px(7.))
+                                        .bg(if this_device { t::teal_bg() } else { t::bg3() })
+                                        .border_1()
+                                        .border_color(if this_device {
+                                            t::teal().opacity(0.32)
+                                        } else {
+                                            t::line()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if this_device { t::teal() } else { t::fg2() })
+                                        .child(os_badge),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap(px(2.))
+                                        .min_w(px(0.))
+                                        .child(
+                                            h_flex()
+                                                .gap(px(7.))
+                                                .items_center()
+                                                .min_w(px(0.))
+                                                .child(
+                                                    div()
+                                                        .min_w(px(0.))
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .text_size(px(13.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(t::fg())
+                                                        .child(display_name),
+                                                )
+                                                .when(this_device, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(px(6.))
+                                                            .py(px(1.))
+                                                            .rounded(px(4.))
+                                                            .bg(t::teal_bg())
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(t::teal())
+                                                            .child("当前设备"),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w(px(0.))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(11.5))
+                                                .text_color(t::fg3())
+                                                .child(format!("最近活跃 · {last_seen}")),
+                                        ),
+                                ),
+                        )
                         .when(!this_device, |r| {
-                            r.child(action_btn(("revoke", i), "移除设备", false).on_click(
-                                cx.listener(move |this, _, w, cx| {
-                                    this.dispatch_security(Cmd::Revoke(id.clone()), w, cx)
-                                }),
-                            ))
+                            r.child(
+                                div()
+                                    .id(("revoke", i))
+                                    .flex_shrink_0()
+                                    .px(px(10.))
+                                    .py(px(5.))
+                                    .rounded(px(6.))
+                                    .bg(t::bg3())
+                                    .border_1()
+                                    .border_color(t::line())
+                                    .text_size(px(12.))
+                                    .text_color(t::fg2())
+                                    .hover(|s| {
+                                        s.bg(t::red_bg())
+                                            .border_color(t::red().opacity(0.45))
+                                            .text_color(t::red())
+                                    })
+                                    .active(|a| a.bg(t::red_bg_hover()))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.dispatch_security(Cmd::Revoke(id.clone()), w, cx)
+                                    }))
+                                    .child("移除"),
+                            )
                         }),
                 );
+            }
         }
-        p
+        p.child(card)
     }
     pub fn lock_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         v_flex()
@@ -809,33 +1401,34 @@ impl MyNoteApp {
                     .w_full()
                     .items_center()
                     .justify_center()
-                    .child(
+                    .child(if self.config.local_path.is_some() {
+                        div()
+                            .w(px(420.))
+                            .child(self.account_panel(cx))
+                            .into_any_element()
+                    } else {
+                        let g = &self.guard;
                         v_flex()
                             .w(px(392.))
                             .p(px(24.))
                             .bg(t::bg1())
+                            .border_1()
+                            .border_color(t::line())
                             .rounded(px(15.))
                             .gap(px(12.))
-                            .child(if self.config.local_path.is_some() {
-                                self.account_panel(cx).into_any_element()
-                            } else {
-                                let g = &self.guard;
-                                v_flex()
-                                    .gap(px(12.))
-                                    .child(section_h3("解锁已有笔记库"))
-                                    .child(section_hint(&g.message))
-                                    .child(g.input("pass"))
-                                    .child(
-                                        h_flex()
-                                            .gap(px(8.))
-                                            .child(g.button("解锁", Cmd::Unlock, true, cx))
-                                            .child(g.button("切换笔记库", Cmd::Switch, false, cx)),
-                                    )
-                                    .child(g.input("new"))
-                                    .child(g.button("使用恢复密钥", Cmd::Recover, false, cx))
-                                    .into_any_element()
-                            }),
-                    ),
+                            .child(section_h3("解锁已有笔记库"))
+                            .child(section_hint(&g.message))
+                            .child(g.input("pass"))
+                            .child(
+                                h_flex()
+                                    .gap(px(8.))
+                                    .child(g.button("解锁", Cmd::Unlock, true, cx))
+                                    .child(g.button("切换笔记库", Cmd::Switch, false, cx)),
+                            )
+                            .child(g.input("new"))
+                            .child(g.button("使用恢复密钥", Cmd::Recover, false, cx))
+                            .into_any_element()
+                    }),
             )
             .into_any_element()
     }
