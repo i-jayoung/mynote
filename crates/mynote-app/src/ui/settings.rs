@@ -386,7 +386,10 @@ impl MyNoteApp {
                                 div()
                                     .w(px(110.))
                                     .flex_shrink_0()
-                                    .child(Input::new(&self.api_port_input).small()),
+                                    .child(self.smooth_input(
+                                        &self.api_port_input,
+                                        Input::new(&self.api_port_input).small(),
+                                    )),
                             )
                             .child(action_btn("btn-apply-port", "应用端口", true).on_click(
                                 cx.listener(|this, _, _, cx| {

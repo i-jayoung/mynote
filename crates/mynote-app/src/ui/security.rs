@@ -1,5 +1,6 @@
 use super::{
     MyNoteApp,
+    editor::{CaretBg, SmoothCaretOverlay},
     helpers::{action_btn, fmt_date, section_h3, section_hint},
     state::SettingsTab,
 };
@@ -34,6 +35,7 @@ pub(super) struct Guard {
     dirty_during_sync: bool,
     realtime: Option<RealtimeHandle>,
     inputs: HashMap<&'static str, Entity<InputState>>,
+    carets: HashMap<&'static str, Entity<SmoothCaretOverlay>>,
     pub running: Option<(Cmd, mpsc::Receiver<anyhow::Result<Outcome>>)>,
     pub code: Option<Zeroizing<String>>,
     devices: (String, Vec<serde_json::Value>, Vec<Header>),
@@ -64,19 +66,29 @@ const PRIVATE: [(&str, &str); 4] = [
 impl Guard {
     pub fn new(c: &AppConfig, window: &mut Window, cx: &mut Context<MyNoteApp>) -> Self {
         let mut inputs = HashMap::new();
+        let mut carets = HashMap::new();
         for (key, hint) in PRIVATE {
-            inputs.insert(key, field(hint, "", true, window, cx));
+            let input = field(hint, "", true, window, cx);
+            let caret =
+                cx.new(|cx| SmoothCaretOverlay::for_input(&input, CaretBg::ThemeInputOn(t::bg1()), cx));
+            inputs.insert(key, input);
+            carets.insert(key, caret);
         }
         for (key, hint, value) in [
             ("member", "新账号用户名", ""),
             ("user", "用户名", &c.username),
             ("name", "设备名称", std::env::consts::OS),
         ] {
-            inputs.insert(key, field(hint, value, false, window, cx));
+            let input = field(hint, value, false, window, cx);
+            let caret =
+                cx.new(|cx| SmoothCaretOverlay::for_input(&input, CaretBg::ThemeInputOn(t::bg1()), cx));
+            inputs.insert(key, input);
+            carets.insert(key, caret);
         }
         let now = Instant::now();
         Self {
             inputs,
+            carets,
             locked: c.secure,
             pending: false,
             next: now,
@@ -126,18 +138,37 @@ impl Guard {
             .as_ref()
             .is_some_and(|rt| rt.state() == RealtimeState::Connected)
     }
+    fn reset_secret_input(
+        &mut self,
+        key: &'static str,
+        hint: &'static str,
+        window: &mut Window,
+        cx: &mut Context<MyNoteApp>,
+    ) {
+        let input = field(hint, "", true, window, cx);
+        let caret =
+            cx.new(|cx| SmoothCaretOverlay::for_input(&input, CaretBg::ThemeInputOn(t::bg1()), cx));
+        self.inputs.insert(key, input);
+        self.carets.insert(key, caret);
+    }
     pub fn clear_restore_inputs(&mut self, window: &mut Window, cx: &mut Context<MyNoteApp>) {
         for (key, hint) in [
             ("pass", "主密码或恢复密钥"),
             ("new", "新主密码（至少 10 个字符）"),
         ] {
-            self.inputs.insert(key, field(hint, "", true, window, cx));
+            self.reset_secret_input(key, hint, window, cx);
         }
     }
     pub(super) fn input(&self, key: &str) -> impl IntoElement + use<> {
-        Input::new(&self.inputs[key])
-            .small()
-            .when(PRIVATE.iter().any(|(k, _)| *k == key), |s| s.mask_toggle())
+        div()
+            .relative()
+            .w_full()
+            .child(
+                Input::new(&self.inputs[key])
+                    .small()
+                    .when(PRIVATE.iter().any(|(k, _)| *k == key), |s| s.mask_toggle()),
+            )
+            .children(self.carets.get(key).cloned())
     }
     fn button(
         &self,
@@ -171,7 +202,7 @@ impl Guard {
         } else {
             target
         };
-        if self.failures == 0 && !self.status.contains("冲突副本") {
+        if self.failures == 0 && !self.status.contains("冲突副本") && self.status != "待同步" {
             self.status = "待同步".into();
         }
     }
@@ -650,7 +681,7 @@ impl MyNoteApp {
                                             .text_color(t::fg2())
                                             .child("用户名"),
                                     )
-                                    .child(Input::new(&g.inputs["user"]).small()),
+                                    .child(g.input("user")),
                             )
                             .child(
                                 v_flex()
@@ -661,7 +692,7 @@ impl MyNoteApp {
                                             .text_color(t::fg2())
                                             .child("密码"),
                                     )
-                                    .child(Input::new(&g.inputs["account"]).small().mask_toggle()),
+                                    .child(g.input("account")),
                             ),
                     )
                     .child(
@@ -718,7 +749,7 @@ impl MyNoteApp {
                     this.guard.menu = if this.guard.menu == key { "" } else { key };
                     this.guard.message.clear();
                     for (k, h) in PRIVATE {
-                        this.guard.inputs.insert(k, field(h, "", true, window, cx));
+                        this.guard.reset_secret_input(k, h, window, cx);
                     }
                     if this.guard.menu == "devices" {
                         this.dispatch_security(Cmd::Devices, window, cx);

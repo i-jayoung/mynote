@@ -17,7 +17,7 @@ use gpui_component::highlighter::HighlightTheme;
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_component::text::{TextView, TextViewStyle};
-use gpui_component::{h_flex, v_flex, Icon, IconName, Sizable as _};
+use gpui_component::{h_flex, v_flex, ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit_assets::IconName as LucideIcon;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -107,7 +107,8 @@ impl MyNoteApp {
                     .items_center()
                     .border_b_1()
                     .border_color(t::line())
-                    .child(
+                    .child({
+                        let local_storage = super::show_local_storage(&self.config);
                         div()
                             .id("ed-crumbs")
                             .flex_1()
@@ -116,17 +117,39 @@ impl MyNoteApp {
                             .text_color(t::fg2())
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .hover(|h| h.text_color(t::fg()))
-                            .active(|a| a.text_color(t::amber()))
-                            .cursor_pointer()
+                            .when(local_storage, |s| {
+                                s.hover(|h| h.text_color(t::fg()))
+                                    .active(|a| a.text_color(t::amber()))
+                                    .cursor_pointer()
+                            })
                             .when_some(note, |s, n| {
                                 let fp = n.file_path.clone();
-                                s.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.copy_str(fp.clone(), "文件路径已复制", cx);
-                                }))
-                                .child(n.rel_path.replace('/', "  ›  "))
-                            }),
-                    )
+                                let crumb_text = if local_storage {
+                                    n.rel_path.replace('/', "  ›  ")
+                                } else {
+                                    let display_title = if n.title.trim().is_empty() {
+                                        "无标题"
+                                    } else {
+                                        n.title.as_str()
+                                    };
+                                    if n.folder.is_empty() {
+                                        display_title.to_string()
+                                    } else {
+                                        format!(
+                                            "{}  ›  {}",
+                                            n.folder.replace('/', "  ›  "),
+                                            display_title
+                                        )
+                                    }
+                                };
+                                s.when(local_storage, |el| {
+                                    el.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_str(fp.clone(), "文件路径已复制", cx);
+                                    }))
+                                })
+                                .child(crumb_text)
+                            })
+                    })
                     .child(
                         h_flex()
                             .relative()
@@ -642,11 +665,12 @@ impl MyNoteApp {
                                         div()
                                             .w_full()
                                             .mt(px(4.))
-                                            .child(
+                                            .child(self.smooth_input(
+                                                &self.unlock_input,
                                                 Input::new(&self.unlock_input)
                                                     .small()
                                                     .mask_toggle(),
-                                            ),
+                                            )),
                                     )
                                     .child(
                                         h_flex()
@@ -834,7 +858,9 @@ impl MyNoteApp {
                                                                         gpui::FontWeight::BOLD,
                                                                     ),
                                                             )
-                                                            .child(self.title_caret.clone()),
+                                                            .children(
+                                                                self.caret_for(&self.title_input),
+                                                            ),
                                                     )
                                                     .child(
                                                         h_flex()
@@ -950,6 +976,7 @@ impl MyNoteApp {
                                                     .when(!in_trash, |meta_row| {
                                                         meta_row.child(
                                                             div()
+                                                                .relative()
                                                                 .w(px(108.))
                                                                 .rounded(px(6.))
                                                                 .border_1()
@@ -960,6 +987,9 @@ impl MyNoteApp {
                                                                         .xsmall()
                                                                         .appearance(false)
                                                                         .bordered(false),
+                                                                )
+                                                                .children(
+                                                                    self.caret_for(&self.tag_input),
                                                                 ),
                                                         )
                                                     }),
@@ -980,7 +1010,7 @@ impl MyNoteApp {
                                                             .pb(px(16.))
                                                             .h_full(),
                                                     )
-                                                    .child(self.body_caret.clone()),
+                                                    .children(self.caret_for(&self.body_input)),
                                             ),
                                     )
                                 })
@@ -1492,7 +1522,17 @@ fn build_markdown_style() -> TextViewStyle {
     style
 }
 
-/// Snapshot of an editor's live caret geometry (all O(1), zero text allocation).
+/// Background color matching strategy for `SmoothCaretOverlay`'s native-caret mask
+/// and character ink-fade veil so it blends seamlessly and opaquely on any surface.
+#[derive(Clone, Copy)]
+pub(super) enum CaretBg {
+    Custom(gpui::Hsla),
+    /// Bordered `gpui_component::Input` whose `input_background()` is semi-transparent
+    /// in dark mode; composited over the parent container surface so the mask is 100% opaque.
+    ThemeInputOn(gpui::Hsla),
+}
+
+/// Snapshot of an input's live caret geometry (all O(1), zero text allocation).
 #[derive(Clone, Copy)]
 struct CaretSample {
     focused: bool,
@@ -1505,14 +1545,14 @@ struct CaretSample {
 }
 
 enum CaretTarget {
-    Body(Entity<TextareaState>),
-    Title(Entity<InputState>),
+    Textarea(Entity<TextareaState>),
+    Input(Entity<InputState>),
 }
 
 impl CaretTarget {
     fn sample(&self, window: &Window, cx: &gpui::App) -> Option<CaretSample> {
         match self {
-            CaretTarget::Body(entity) => {
+            CaretTarget::Textarea(entity) => {
                 let st = entity.read(cx);
                 let focused = st.focus_handle(cx).is_focused(window);
                 let geom = st.prepaint_caret_geometry()?;
@@ -1527,7 +1567,7 @@ impl CaretTarget {
                     clip: geom.input_bounds(),
                 })
             }
-            CaretTarget::Title(entity) => {
+            CaretTarget::Input(entity) => {
                 let st = entity.read(cx);
                 let focused = st.focus_handle(cx).is_focused(window);
                 let geom = st.prepaint_caret_geometry()?;
@@ -1566,36 +1606,44 @@ struct SmoothCaretAnimState {
     prev_scroll_x: f32,
     prev_scroll_y: f32,
     prev_clip_x: f32,
+    prev_clip_y: f32,
     last_frame: Option<Instant>,
     ink_fades: Vec<InkFadeRect>,
 }
 
-/// Zero-overhead GPU smooth-caret & character ink-fade overlay for `Textarea` and `Input`.
+/// Zero-overhead GPU smooth-caret & character ink-fade overlay for every `Textarea` and `Input`.
 ///
 /// Observes the underlying input entity directly (never triggers `MyNoteApp::render`),
 /// glides a crisp 2px rounded warm-amber caret exponentially between positions (like VS Code
-/// smooth caret / Typora), masks the snapped 1px native caret while mid-glide to avoid any
-/// double-caret flicker, and softly fades newly typed characters in over 165ms.
+/// smooth caret / Typora), masks the snapped native caret while mid-glide to avoid any
+/// double-caret flicker, and softly fades newly typed characters in over 115ms.
 pub(super) struct SmoothCaretOverlay {
     target: Rc<CaretTarget>,
+    bg: CaretBg,
     anim: Rc<RefCell<SmoothCaretAnimState>>,
     _sub: Subscription,
 }
 
 impl SmoothCaretOverlay {
-    pub fn for_body(entity: &Entity<TextareaState>, cx: &mut Context<Self>) -> Self {
+    pub fn for_textarea(
+        entity: &Entity<TextareaState>,
+        bg: CaretBg,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let _sub = cx.observe(entity, |_, _, cx| cx.notify());
         Self {
-            target: Rc::new(CaretTarget::Body(entity.clone())),
+            target: Rc::new(CaretTarget::Textarea(entity.clone())),
+            bg,
             anim: Rc::new(RefCell::new(SmoothCaretAnimState::default())),
             _sub,
         }
     }
 
-    pub fn for_title(entity: &Entity<InputState>, cx: &mut Context<Self>) -> Self {
+    pub fn for_input(entity: &Entity<InputState>, bg: CaretBg, cx: &mut Context<Self>) -> Self {
         let _sub = cx.observe(entity, |_, _, cx| cx.notify());
         Self {
-            target: Rc::new(CaretTarget::Title(entity.clone())),
+            target: Rc::new(CaretTarget::Input(entity.clone())),
+            bg,
             anim: Rc::new(RefCell::new(SmoothCaretAnimState::default())),
             _sub,
         }
@@ -1609,6 +1657,7 @@ impl SmoothCaretOverlay {
 impl Render for SmoothCaretOverlay {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let target = self.target.clone();
+        let bg = self.bg;
         let anim = self.anim.clone();
         div()
             .absolute()
@@ -1637,10 +1686,12 @@ impl Render for SmoothCaretOverlay {
 
                         let tx: f32 = sample.caret.origin.x.into();
                         let ty: f32 = sample.caret.origin.y.into();
+                        let tw: f32 = sample.caret.size.width.into();
                         let th: f32 = sample.caret.size.height.into();
                         let sx: f32 = sample.scroll_x.into();
                         let sy: f32 = sample.scroll_y.into();
                         let cx_origin: f32 = sample.clip.origin.x.into();
+                        let cy_origin: f32 = sample.clip.origin.y.into();
 
                         if !st.initialized {
                             st.initialized = true;
@@ -1653,13 +1704,14 @@ impl Render for SmoothCaretOverlay {
                             st.prev_scroll_x = sx;
                             st.prev_scroll_y = sy;
                             st.prev_clip_x = cx_origin;
+                            st.prev_clip_y = cy_origin;
                             st.last_frame = None;
                             return;
                         }
 
-                        // Keep caret & active ink-fade veils locked cleanly to scrolling and focus-mode pane sliding
+                        // Keep caret & active ink-fade veils locked cleanly to scrolling, modal motion, and focus-mode sliding
                         let dsx = (sx - st.prev_scroll_x) + (cx_origin - st.prev_clip_x);
-                        let dsy = sy - st.prev_scroll_y;
+                        let dsy = (sy - st.prev_scroll_y) + (cy_origin - st.prev_clip_y);
                         if dsx.abs() > 0.01 || dsy.abs() > 0.01 {
                             st.cur_x += dsx;
                             st.prev_target_x += dsx;
@@ -1672,12 +1724,16 @@ impl Render for SmoothCaretOverlay {
                             st.prev_scroll_x = sx;
                             st.prev_scroll_y = sy;
                             st.prev_clip_x = cx_origin;
+                            st.prev_clip_y = cy_origin;
                         }
 
-                        // Detect newly typed character / IME commit on the same line -> soft fade-in reveal
+                        // Detect newly typed character / IME commit on the same line -> soft fade-in reveal;
+                        // on deletion, immediately clear pending ink-fade veils so rapid Backspace feels crisp.
                         let dx_target = tx - st.prev_target_x;
                         let dy_target = ty - st.prev_target_y;
-                        if sample.text_len > st.prev_text_len
+                        if sample.text_len < st.prev_text_len {
+                            st.ink_fades.clear();
+                        } else if sample.text_len > st.prev_text_len
                             && dx_target > 1.5
                             && dx_target < 220.0
                             && dy_target.abs() < 2.5
@@ -1702,8 +1758,8 @@ impl Render for SmoothCaretOverlay {
                             st.cur_y = ty;
                             st.cur_h = th;
                         } else {
-                            // Critically damped exponential glide (~55ms crisp settle, frame-rate independent)
-                            let factor = 1.0 - (-30.0 * dt).exp();
+                            // Fast critically damped exponential glide (~42ms crisp settle, low GPU frame count)
+                            let factor = 1.0 - (-38.0 * dt).exp();
                             st.cur_x += (tx - st.cur_x) * factor;
                             st.cur_y += (ty - st.cur_y) * factor;
                             st.cur_h += (th - st.cur_h) * factor;
@@ -1713,13 +1769,13 @@ impl Render for SmoothCaretOverlay {
                         st.prev_target_y = ty;
                         st.prev_text_len = sample.text_len;
 
-                        // Prune finished ink-fade reveals (> 175ms)
-                        const FADE_MS: f32 = 175.0;
+                        // Prune finished ink-fade reveals (> 115ms)
+                        const FADE_MS: f32 = 115.0;
                         st.ink_fades
                             .retain(|f| now.duration_since(f.started).as_secs_f32() * 1000.0 < FADE_MS);
 
                         let dist = (tx - st.cur_x).hypot(ty - st.cur_y);
-                        let gliding = dist > 0.35;
+                        let gliding = dist > 0.5;
                         let fading = !st.ink_fades.is_empty();
 
                         if !gliding && !fading {
@@ -1732,10 +1788,16 @@ impl Render for SmoothCaretOverlay {
                             return;
                         }
 
+                        let bg_col = match bg {
+                            CaretBg::Custom(c) => c,
+                            CaretBg::ThemeInputOn(surface) => {
+                                surface.blend(cx.theme().input_background())
+                            }
+                        };
+
                         let clip = ContentMask { bounds: sample.clip };
                         window.with_content_mask(Some(clip), |window| {
-                            // 1. Subtle character ink-fade reveal veil (dissolves bg2 over newly inserted glyphs)
-                            let bg_col = t::bg2();
+                            // 1. Subtle character ink-fade reveal veil (dissolves background over newly inserted glyphs)
                             for f in &st.ink_fades {
                                 let p = (now.duration_since(f.started).as_secs_f32() * 1000.0 / FADE_MS)
                                     .clamp(0.0, 1.0);
@@ -1754,12 +1816,12 @@ impl Render for SmoothCaretOverlay {
                                 );
                             }
 
-                            // 2. While mid-glide, tightly mask only the snapped 1px native caret at target
-                            // (1.5px wide so it never clips adjacent glyphs) so only ONE smooth caret shows.
+                            // 2. While mid-glide, tightly mask only the snapped native caret at target
+                            // so only ONE crisp smooth caret shows on both 1x Windows and 2x macOS Retina.
                             if gliding {
                                 let mask_bounds = Bounds::new(
-                                    point(px(tx - 0.25), px(ty)),
-                                    size(px(1.5), px(th)),
+                                    point(px(tx - 0.25), px(ty - 0.5)),
+                                    size(px(tw.max(1.5) + 0.5), px(th + 1.0)),
                                 );
                                 window.paint_quad(fill(mask_bounds, bg_col));
 

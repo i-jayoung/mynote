@@ -395,12 +395,17 @@ impl MyNoteApp {
                                     }),
                             )
                             .child(
-                                div().flex_1().min_w(px(0.)).child(
-                                    Input::new(&self.search_input)
-                                        .xsmall()
-                                        .appearance(false)
-                                        .bordered(false),
-                                ),
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(
+                                        Input::new(&self.search_input)
+                                            .xsmall()
+                                            .appearance(false)
+                                            .bordered(false),
+                                    )
+                                    .children(self.caret_for(&self.search_input)),
                             )
                             .when(has_query, |row| {
                                 row.child(

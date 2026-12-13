@@ -207,7 +207,12 @@ impl MyNoteApp {
                     .p(px(12.))
                     .border_b_1()
                     .border_color(t::line())
-                    .child(Input::new(&self.palette_input).appearance(false).bordered(false)),
+                    .child(self.smooth_input(
+                        &self.palette_input,
+                        Input::new(&self.palette_input)
+                            .appearance(false)
+                            .bordered(false),
+                    )),
             )
             .child(
                 div()
@@ -334,15 +339,20 @@ impl MyNoteApp {
                     .child(div().text_size(px(12.)).text_color(t::fg3()).child("存入「收件箱」")),
             )
             .child(
-                div().h(px(150.)).w_full().child(
-                    Textarea::new(&self.capture_input)
-                        .appearance(false)
-                        .bordered(false)
-                        .pl(px(14.))
-                        .pr(px(16.))
-                        .pb(px(10.))
-                        .h_full(),
-                ),
+                div()
+                    .relative()
+                    .h(px(150.))
+                    .w_full()
+                    .child(
+                        Textarea::new(&self.capture_input)
+                            .appearance(false)
+                            .bordered(false)
+                            .pl(px(14.))
+                            .pr(px(16.))
+                            .pb(px(10.))
+                            .h_full(),
+                    )
+                    .children(self.caret_for(&self.capture_input)),
             )
             .child(
                 h_flex()
@@ -414,7 +424,7 @@ impl MyNoteApp {
                     .child(title),
             )
             .child(div().text_size(px(12.5)).text_color(t::fg3()).child(desc))
-            .child(Input::new(&self.folder_input).small())
+            .child(self.smooth_input(&self.folder_input, Input::new(&self.folder_input).small()))
             .child(
                 h_flex()
                     .justify_end()
@@ -484,7 +494,10 @@ impl MyNoteApp {
                     .child(title),
             )
             .child(div().text_size(px(12.5)).text_color(t::fg3()).child(desc))
-            .child(Input::new(&self.tag_modal_input).small())
+            .child(self.smooth_input(
+                &self.tag_modal_input,
+                Input::new(&self.tag_modal_input).small(),
+            ))
             .child(
                 h_flex()
                     .justify_end()
@@ -582,12 +595,21 @@ impl MyNoteApp {
                     .child(title),
             )
             .child(div().text_size(px(12.5)).text_color(t::fg3()).child(desc))
-            .child(Input::new(&self.crypto_pass_input).small().mask_toggle())
+            .child(self.smooth_input(
+                &self.crypto_pass_input,
+                Input::new(&self.crypto_pass_input).small().mask_toggle(),
+            ))
             .when(show_confirm, |s| {
-                s.child(Input::new(&self.crypto_confirm_input).small().mask_toggle())
+                s.child(self.smooth_input(
+                    &self.crypto_confirm_input,
+                    Input::new(&self.crypto_confirm_input).small().mask_toggle(),
+                ))
             })
             .when(show_confirm2, |s| {
-                s.child(Input::new(&self.crypto_confirm2_input).small().mask_toggle())
+                s.child(self.smooth_input(
+                    &self.crypto_confirm2_input,
+                    Input::new(&self.crypto_confirm2_input).small().mask_toggle(),
+                ))
             })
             .child(
                 h_flex()

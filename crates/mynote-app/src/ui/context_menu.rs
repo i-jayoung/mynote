@@ -30,23 +30,25 @@ impl MyNoteApp {
         };
 
         let bounds = window.viewport_size();
-        let (menu_w, menu_h) = match &menu.kind {
-            ContextMenuKind::Note { .. } if self.is_trash_view() => (px(176.), px(90.)),
-            ContextMenuKind::Note { .. } => (px(220.), px(430.)),
-            ContextMenuKind::Folder { .. } => (px(188.), px(210.)),
-            ContextMenuKind::FolderSection => (px(164.), px(56.)),
-            ContextMenuKind::Tag { .. } => (px(168.), px(96.)),
+        let local_storage = super::show_local_storage(&self.config);
+        let menu_w = match &menu.kind {
+            ContextMenuKind::Note { .. } if self.is_trash_view() => px(176.),
+            ContextMenuKind::Note { .. } => px(220.),
+            ContextMenuKind::Folder { .. } => px(188.),
+            ContextMenuKind::FolderSection => px(164.),
+            ContextMenuKind::Tag { .. } => px(168.),
         };
-        let left = menu
-            .position
-            .x
-            .min((bounds.width - menu_w - px(12.)).max(px(8.)));
-        let top = menu
-            .position
-            .y
-            .min((bounds.height - menu_h - px(12.)).max(px(42.)));
 
         let mut rows: Vec<AnyElement> = Vec::new();
+        // Track exact rendered menu height (padding 5*2 + border 1*2 = 12) so the popup
+        // anchors directly at the cursor and flips upward cleanly near the bottom edge.
+        let mut est_h: f32 = 12.0;
+        let add_row = |est_h: &mut f32, h: f32| {
+            if *est_h > 12.0 {
+                *est_h += 2.0; // v_flex gap(px(2.))
+            }
+            *est_h += h;
+        };
         match &menu.kind {
             ContextMenuKind::Note {
                 note_id,
@@ -304,57 +306,59 @@ impl MyNoteApp {
                                 .into_any_element(),
                         );
                     }
-                    rows.push(
-                        h_flex()
-                            .id("ctx-copy-path")
-                            .h(px(30.))
-                            .px(px(10.))
-                            .gap(px(8.))
-                            .items_center()
-                            .rounded(px(6.))
-                            .text_size(px(12.5))
-                            .text_color(t::fg())
-                            .hover(|s| s.bg(t::bg3()))
-                            .active(|a| a.bg(t::bg4()))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                this.copy_str(fp_copy.clone(), "文件路径已复制", cx);
-                            }))
-                            .child(Icon::new(IconName::Copy).xsmall().text_color(t::fg3()))
-                            .child("复制文件路径")
-                            .into_any_element(),
-                    );
-                    rows.push(
-                        h_flex()
-                            .id("ctx-reveal")
-                            .h(px(30.))
-                            .px(px(10.))
-                            .gap(px(8.))
-                            .items_center()
-                            .rounded(px(6.))
-                            .text_size(px(12.5))
-                            .text_color(t::fg())
-                            .hover(|s| s.bg(t::bg3()))
-                            .active(|a| a.bg(t::bg4()))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                open_in_explorer(&fp_open);
-                                cx.notify();
-                            }))
-                            .child(
-                                Icon::new(IconName::ExternalLink)
-                                    .xsmall()
-                                    .text_color(t::fg3()),
-                            )
-                            .child(if cfg!(target_os = "macos") {
-                                "在访达中显示"
-                            } else {
-                                "在资源管理器中显示"
-                            })
-                            .into_any_element(),
-                    );
+                    if local_storage {
+                        rows.push(
+                            h_flex()
+                                .id("ctx-copy-path")
+                                .h(px(30.))
+                                .px(px(10.))
+                                .gap(px(8.))
+                                .items_center()
+                                .rounded(px(6.))
+                                .text_size(px(12.5))
+                                .text_color(t::fg())
+                                .hover(|s| s.bg(t::bg3()))
+                                .active(|a| a.bg(t::bg4()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.copy_str(fp_copy.clone(), "文件路径已复制", cx);
+                                }))
+                                .child(Icon::new(IconName::Copy).xsmall().text_color(t::fg3()))
+                                .child("复制文件路径")
+                                .into_any_element(),
+                        );
+                        rows.push(
+                            h_flex()
+                                .id("ctx-reveal")
+                                .h(px(30.))
+                                .px(px(10.))
+                                .gap(px(8.))
+                                .items_center()
+                                .rounded(px(6.))
+                                .text_size(px(12.5))
+                                .text_color(t::fg())
+                                .hover(|s| s.bg(t::bg3()))
+                                .active(|a| a.bg(t::bg4()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    open_in_explorer(&fp_open);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    Icon::new(IconName::ExternalLink)
+                                        .xsmall()
+                                        .text_color(t::fg3()),
+                                )
+                                .child(if cfg!(target_os = "macos") {
+                                    "在访达中显示"
+                                } else {
+                                    "在资源管理器中显示"
+                                })
+                                .into_any_element(),
+                        );
+                    }
 
                     let other_folders: Vec<AnyElement> = self
                         .ordered_folders()
@@ -397,6 +401,11 @@ impl MyNoteApp {
                         })
                         .collect();
                     if !other_folders.is_empty() {
+                        let folder_list_h =
+                            ((other_folders.len() as f32) * 30.0 - 2.0).clamp(28.0, 148.0);
+                        add_row(&mut est_h, 7.0); // divider
+                        add_row(&mut est_h, 20.0); // "移动到文件夹"
+                        add_row(&mut est_h, folder_list_h);
                         rows.push(div().h(px(1.)).my(px(3.)).bg(t::line()).into_any_element());
                         rows.push(
                             div()
@@ -423,6 +432,8 @@ impl MyNoteApp {
                                 .into_any_element(),
                         );
                     }
+                    add_row(&mut est_h, 7.0); // divider
+                    add_row(&mut est_h, 30.0); // delete
                     rows.push(div().h(px(1.)).my(px(3.)).bg(t::line()).into_any_element());
                     rows.push(
                         h_flex()
@@ -658,6 +669,60 @@ impl MyNoteApp {
             }
         }
 
+        // Compute exact height for non-folder-list rows we pushed above
+        match &menu.kind {
+            ContextMenuKind::Note { .. } if self.is_trash_view() => {
+                // 2 action rows (restore, purge)
+                add_row(&mut est_h, 30.0);
+                add_row(&mut est_h, 30.0);
+            }
+            ContextMenuKind::Note { encrypted, .. } => {
+                // open + pin + (1 encrypt OR 3 encrypted actions) + (2 local path actions if local)
+                let action_rows = 2 + if *encrypted { 3 } else { 1 } + if local_storage { 2 } else { 0 };
+                for _ in 0..action_rows {
+                    add_row(&mut est_h, 30.0);
+                }
+            }
+            ContextMenuKind::Folder { can_delete, .. } => {
+                // 3 top actions + divider + rename + optional delete
+                for _ in 0..3 {
+                    add_row(&mut est_h, 30.0);
+                }
+                add_row(&mut est_h, 7.0);
+                add_row(&mut est_h, 30.0);
+                if *can_delete {
+                    add_row(&mut est_h, 30.0);
+                }
+            }
+            ContextMenuKind::FolderSection => {
+                add_row(&mut est_h, 30.0);
+            }
+            ContextMenuKind::Tag { .. } => {
+                add_row(&mut est_h, 30.0);
+                add_row(&mut est_h, 7.0);
+                add_row(&mut est_h, 30.0);
+            }
+        }
+
+        let menu_h = px(est_h);
+        let left = if menu.position.x + menu_w + px(12.) <= bounds.width {
+            menu.position.x.max(px(8.))
+        } else if menu.position.x >= menu_w + px(8.) {
+            (menu.position.x - menu_w).max(px(8.))
+        } else {
+            (bounds.width - menu_w - px(12.)).max(px(8.))
+        };
+        let flipped_up = menu.position.y + menu_h + px(12.) > bounds.height
+            && menu.position.y >= menu_h + px(42.);
+        let top = if !flipped_up && menu.position.y + menu_h + px(12.) <= bounds.height {
+            menu.position.y.max(px(42.))
+        } else if flipped_up {
+            (menu.position.y - menu_h).max(px(42.))
+        } else {
+            (bounds.height - menu_h - px(12.)).max(px(42.))
+        };
+        let slide_px = if flipped_up { 6.0_f32 } else { -6.0_f32 };
+
         let anim_id: SharedString = format!("ctx-menu-{}", menu.seq).into();
 
         Some(
@@ -707,9 +772,9 @@ impl MyNoteApp {
                                 move |el, d| {
                                     if closing {
                                         let k = 1.0 - d;
-                                        el.opacity(k).mt(px(d * -6.0))
+                                        el.opacity(k).mt(px(d * slide_px))
                                     } else {
-                                        el.opacity(d).mt(px((1.0 - d) * -6.0))
+                                        el.opacity(d).mt(px((1.0 - d) * slide_px))
                                     }
                                 },
                             ),
@@ -734,16 +799,20 @@ impl MyNoteApp {
         };
         let cur_folder = self.active_note.as_ref()?.folder.clone();
         let bounds = window.viewport_size();
+        let ordered = self.ordered_folders();
         let menu_w = px(236.);
-        let menu_h = px(280.);
+        let list_h = ((ordered.len() as f32) * 32.0 + 10.0).clamp(40.0, 210.0);
+        let menu_h = px(32.0 + list_h + 42.0);
         let left = (dd.position.x - px(24.))
             .max(px(12.))
             .min((bounds.width - menu_w - px(12.)).max(px(12.)));
-        let top = (dd.position.y + px(18.))
-            .min((bounds.height - menu_h - px(12.)).max(px(48.)));
+        let top = if dd.position.y + px(18.) + menu_h + px(12.) <= bounds.height {
+            (dd.position.y + px(18.)).max(px(48.))
+        } else {
+            (bounds.height - menu_h - px(12.)).max(px(48.))
+        };
 
-        let rows: Vec<AnyElement> = self
-            .ordered_folders()
+        let rows: Vec<AnyElement> = ordered
             .into_iter()
             .enumerate()
             .map(|(i, f)| {

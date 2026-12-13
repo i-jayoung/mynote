@@ -171,11 +171,10 @@ pub struct MyNoteApp {
     pub(super) unlocked_passwords: HashMap<String, String>,
     suppress_editor_events: bool,
 
-    // Cached Markdown preview, outline, word counts & smooth caret overlays (zero-lag typing)
+    // Cached Markdown preview, outline, word counts & unified smooth caret overlays (zero-lag typing)
     pub(super) preview_state: Entity<TextViewState>,
     pub(super) preview_scroll: ScrollHandle,
-    title_caret: Entity<editor::SmoothCaretOverlay>,
-    body_caret: Entity<editor::SmoothCaretOverlay>,
+    carets: HashMap<gpui::EntityId, Entity<editor::SmoothCaretOverlay>>,
     pub(super) outline_open_preview: bool,
     pub(super) outline_open_split: bool,
     pub(super) active_outline_idx: Option<usize>,
@@ -186,6 +185,7 @@ pub struct MyNoteApp {
     pub(super) search_focused: bool,
     pub(super) search_focus_seq: usize,
     pub(super) save_done_seq: usize,
+    save_gen: u64,
     dirty_title: bool,
     dirty_body: bool,
 
@@ -275,8 +275,34 @@ impl MyNoteApp {
 
         let preview_state = cx.new(|cx| TextViewState::markdown("", cx));
         let preview_scroll = ScrollHandle::new();
-        let title_caret = cx.new(|cx| editor::SmoothCaretOverlay::for_title(&title_input, cx));
-        let body_caret = cx.new(|cx| editor::SmoothCaretOverlay::for_body(&body_input, cx));
+        let mut carets = HashMap::new();
+        for (entity, bg) in [
+            (&search_input, editor::CaretBg::Custom(t::bg2())),
+            (&title_input, editor::CaretBg::Custom(t::bg2())),
+            (&tag_input, editor::CaretBg::Custom(t::bg1())),
+            (&palette_input, editor::CaretBg::Custom(t::bg2())),
+            (&folder_input, editor::CaretBg::ThemeInputOn(t::bg2())),
+            (&tag_modal_input, editor::CaretBg::ThemeInputOn(t::bg2())),
+            (&unlock_input, editor::CaretBg::ThemeInputOn(t::bg1())),
+            (&crypto_pass_input, editor::CaretBg::ThemeInputOn(t::bg2())),
+            (&crypto_confirm_input, editor::CaretBg::ThemeInputOn(t::bg2())),
+            (&crypto_confirm2_input, editor::CaretBg::ThemeInputOn(t::bg2())),
+            (&api_port_input, editor::CaretBg::ThemeInputOn(t::bg1())),
+        ] {
+            carets.insert(
+                entity.entity_id(),
+                cx.new(|cx| editor::SmoothCaretOverlay::for_input(entity, bg, cx)),
+            );
+        }
+        for (entity, bg) in [
+            (&body_input, editor::CaretBg::Custom(t::bg2())),
+            (&capture_input, editor::CaretBg::Custom(t::bg2())),
+        ] {
+            carets.insert(
+                entity.entity_id(),
+                cx.new(|cx| editor::SmoothCaretOverlay::for_textarea(entity, bg, cx)),
+            );
+        }
 
         let mut subs = Vec::new();
 
@@ -501,7 +527,7 @@ impl MyNoteApp {
 
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(60))
+                    .timer(Duration::from_millis(120))
                     .await;
 
                 let mut got_capture = false;
@@ -765,8 +791,7 @@ impl MyNoteApp {
             suppress_editor_events: false,
             preview_state,
             preview_scroll,
-            title_caret,
-            body_caret,
+            carets,
             outline_open_preview: true,
             outline_open_split: false,
             active_outline_idx: None,
@@ -777,6 +802,7 @@ impl MyNoteApp {
             search_focused: false,
             search_focus_seq: 0,
             save_done_seq: 0,
+            save_gen: 0,
             dirty_title: false,
             dirty_body: false,
             search_input,
@@ -809,6 +835,25 @@ impl MyNoteApp {
         let first_id = app.notes.first().map(|n| n.id.clone());
         app.select_note(first_id, window, cx);
         app
+    }
+
+    fn caret_for<T: 'static>(
+        &self,
+        entity: &Entity<T>,
+    ) -> Option<Entity<editor::SmoothCaretOverlay>> {
+        self.carets.get(&entity.entity_id()).cloned()
+    }
+
+    fn smooth_input<T: 'static>(
+        &self,
+        entity: &Entity<T>,
+        el: impl IntoElement,
+    ) -> gpui::Div {
+        div()
+            .relative()
+            .w_full()
+            .child(el)
+            .children(self.caret_for(entity))
     }
 
     pub(super) fn refresh_vault_data(&mut self, _cx: &mut Context<Self>) {
@@ -993,8 +1038,8 @@ impl MyNoteApp {
         }
     }
 
-    /// Ultra-lightweight keystroke handler: avoids cloning the entire Rope or re-rendering
-    /// the whole application window on every character typed.
+    /// Ultra-lightweight keystroke handler: avoids cloning the entire Rope, re-rendering
+    /// the root window, or running synchronous APFS fsync I/O on the UI thread during typing.
     fn on_editor_keystroke(&mut self, title_changed: bool, body_changed: bool, cx: &mut Context<Self>) {
         if self.is_trash_view() || self.is_active_note_locked() || self.active_note.is_none() {
             return;
@@ -1005,35 +1050,248 @@ impl MyNoteApp {
         if body_changed {
             self.dirty_body = true;
         }
+        self.save_gen = self.save_gen.wrapping_add(1);
+        let target_gen = self.save_gen;
         self.guard.local_change(&self.config, false);
 
         // Only notify the root view ONCE when transitioning from saved -> typing,
-        // so rapid typing runs natively inside Textarea at 120 FPS with zero root re-renders!
+        // so rapid typing runs natively inside Textarea with zero root re-renders!
         if !self.saving {
             self.saving = true;
             cx.notify();
         }
 
-        // Debounced (180ms) lightweight sync for word count + Split-mode Markdown preview.
-        self.preview_sync_task = Some(cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(180))
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                this.preview_sync_task = None;
-                this.pull_editor_draft_into_active(cx);
-                this.sync_preview_and_stats(false, cx);
-                cx.notify();
-            });
-        }));
+        // Only run live preview sync in Split mode (320ms debounce); in Edit-only mode,
+        // do ZERO full-document Rope cloning or root re-renders between keystrokes!
+        if self.mode == EditorMode::Split {
+            self.preview_sync_task = Some(cx.spawn(async move |weak, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(320))
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    this.preview_sync_task = None;
+                    this.pull_editor_draft_into_active(cx);
+                    let old_outline_len = this.cached_outline.len();
+                    this.sync_preview_and_stats(false, cx);
+                    // TextViewState notifies itself; only notify root if outline count changed.
+                    if this.cached_outline.len() != old_outline_len {
+                        cx.notify();
+                    }
+                });
+            }));
+        } else {
+            self.preview_sync_task = None;
+        }
 
-        // Debounced (550ms) disk save so continuous typing never stalls on file I/O.
+        // Debounced (850ms) ASYNC background autosave so macOS APFS F_FULLFSYNC and
+        // SecureStore encryption / vault lock contention NEVER freeze the UI thread while typing.
         self.save_task = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(550))
+                .timer(Duration::from_millis(850))
                 .await;
+            let payload = weak
+                .update(cx, |this, cx| {
+                    if !this.saving
+                        || this.save_gen != target_gen
+                        || this.is_trash_view()
+                        || this.is_active_note_locked()
+                    {
+                        return None;
+                    }
+                    this.pull_editor_draft_into_active(cx);
+                    let note = this.active_note.as_ref()?.clone();
+                    let pwd = this.unlocked_passwords.get(&note.id).cloned();
+                    if note.encrypted && pwd.is_none() {
+                        return None;
+                    }
+                    let linked = this.config.linked.contains_key(&this.config.vault_path);
+                    let base = this.active_note_base.clone();
+                    let backend = this.backend.clone();
+                    Some((backend, note, pwd, linked, base))
+                })
+                .ok()
+                .flatten();
+
+            let Some((backend, note, pwd, linked, base_opt)) = payload else {
+                return;
+            };
+
+            let old_rel_path = note.rel_path.clone();
+            let old_title = base_opt
+                .as_ref()
+                .map(|b| b.title.clone())
+                .unwrap_or_else(|| note.title.clone());
+            let note_id = note.id.clone();
+
+            let bg_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let input = UpdateNoteInput {
+                        title: Some(note.title.clone()),
+                        body: Some(note.body.clone()),
+                        ..Default::default()
+                    };
+                    let vault = backend.vault.write().unwrap();
+                    let disk_note = vault.get_note(&note.id).ok();
+                    let diverged = linked
+                        && disk_note.as_ref().map_or(true, |disk| {
+                            disk.updated != note.updated
+                                || disk.rel_path != note.rel_path
+                                || disk.encrypted != note.encrypted
+                        });
+                    let mut merged_in_place = false;
+                    let mut created_conflict = false;
+                    backend.mark_internal_write();
+                    let res = if diverged {
+                        let merged_input = if !note.encrypted
+                            && let Some(ref disk) = disk_note
+                            && !disk.encrypted
+                            && let Some(ref base) = base_opt
+                            && base.id == note.id
+                        {
+                            let merged_title = if note.title == disk.title {
+                                Some(note.title.clone())
+                            } else if note.title == base.title {
+                                Some(disk.title.clone())
+                            } else if disk.title == base.title {
+                                Some(note.title.clone())
+                            } else {
+                                None
+                            };
+                            let merged_body = mynote_sync::merge::three_way_merge_text(
+                                &base.body,
+                                &note.body,
+                                &disk.body,
+                            );
+                            match (merged_title, merged_body) {
+                                (Some(t), Some(b)) => Some(UpdateNoteInput {
+                                    title: Some(t),
+                                    body: Some(b),
+                                    ..Default::default()
+                                }),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(mi) = merged_input {
+                            merged_in_place = true;
+                            vault.update_note(&note.id, mi)
+                        } else {
+                            created_conflict = true;
+                            vault.create_with_password(
+                                CreateNoteInput {
+                                    title: Some(format!("{}（冲突副本）", note.title)),
+                                    body: Some(note.body.clone()),
+                                    tags: Some(note.tags.clone()),
+                                    folder: Some(note.folder.clone()),
+                                    ..Default::default()
+                                },
+                                pwd.as_deref(),
+                            )
+                        }
+                    } else if note.encrypted {
+                        vault.update_encrypted_note(&note.id, input, pwd.as_deref().unwrap())
+                    } else {
+                        vault.update_note(&note.id, input)
+                    };
+                    drop(vault);
+                    backend.mark_internal_write();
+                    (res, merged_in_place, created_conflict, pwd)
+                })
+                .await;
+
             let _ = weak.update(cx, |this, cx| {
-                this.flush_save_sync(cx);
+                let (res, merged_in_place, created_conflict, pwd) = bg_res;
+                let still_same_note = this
+                    .active_note
+                    .as_ref()
+                    .is_some_and(|n| n.id == note_id);
+                let still_latest = this.save_gen == target_gen;
+
+                match res {
+                    Ok(updated) => {
+                        if created_conflict {
+                            if let Some(pass) = pwd {
+                                this.unlocked_passwords.insert(updated.id.clone(), pass);
+                            }
+                            if still_same_note {
+                                this.pending_editor_sync = true;
+                            }
+                            this.show_toast("文件已更改，当前编辑已另存为冲突副本", false, cx);
+                        } else if merged_in_place {
+                            if still_same_note {
+                                this.pending_editor_sync = true;
+                            }
+                            this.show_toast("已自动合并远端更改", false, cx);
+                        }
+                        let structure_changed = created_conflict
+                            || merged_in_place
+                            || updated.rel_path != old_rel_path
+                            || updated.title != old_title;
+
+                        if still_same_note {
+                            this.active_note_base = Some(updated.clone());
+                            if still_latest {
+                                this.active_note = Some(updated.clone());
+                                this.saving = false;
+                                this.save_task = None;
+                                this.save_done_seq = this.save_done_seq.wrapping_add(1);
+                                this.sync_preview_and_stats(false, cx);
+                            } else if let Some(ref mut cur) = this.active_note {
+                                // User continued typing while background save ran: update disk metadata
+                                // without overwriting newer in-editor text, and keep `saving = true`.
+                                cur.updated = updated.updated;
+                                cur.rel_path = updated.rel_path.clone();
+                                cur.file_path = updated.file_path.clone();
+                            }
+                        }
+
+                        this.guard.local_change(&this.config, true);
+                        if structure_changed {
+                            this.refresh_vault_data(cx);
+                        } else if let Some(entry) =
+                            this.notes.iter_mut().find(|n| n.id == updated.id)
+                        {
+                            entry.title = updated.title.clone();
+                            entry.updated = updated.updated;
+                            entry.snippet = if updated.encrypted {
+                                String::new()
+                            } else {
+                                updated
+                                    .body
+                                    .lines()
+                                    .map(str::trim)
+                                    .filter(|l| !l.is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                                    .chars()
+                                    .take(120)
+                                    .collect()
+                            };
+                            entry.tags = updated.tags.clone();
+                            entry.pinned = updated.pinned;
+                            entry.folder = updated.folder.clone();
+                            entry.rel_path = updated.rel_path.clone();
+                            entry.file_path = updated.file_path.clone();
+                            this.notes.sort_by(|a, b| {
+                                b.pinned
+                                    .cmp(&a.pinned)
+                                    .then_with(|| b.updated.cmp(&a.updated))
+                            });
+                        } else {
+                            this.refresh_vault_data(cx);
+                        }
+                        cx.notify();
+                    }
+                    Err(_) => {
+                        if still_latest {
+                            this.saving = true;
+                            this.show_toast("保存失败，请检查笔记库写入权限", false, cx);
+                            cx.notify();
+                        }
+                    }
+                }
             });
         }));
     }
@@ -1262,10 +1520,15 @@ impl MyNoteApp {
         self.suppress_editor_events = false;
         self.dirty_title = false;
         self.dirty_body = false;
+        self.save_gen = self.save_gen.wrapping_add(1);
         self.preview_sync_task = None;
         self.active_outline_idx = None;
-        self.title_caret.update(cx, |c, _| c.reset());
-        self.body_caret.update(cx, |c, _| c.reset());
+        if let Some(c) = self.caret_for(&self.title_input) {
+            c.update(cx, |c, _| c.reset());
+        }
+        if let Some(c) = self.caret_for(&self.body_input) {
+            c.update(cx, |c, _| c.reset());
+        }
         self.preview_scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.sync_preview_and_stats(true, cx);
 
@@ -1297,6 +1560,7 @@ impl MyNoteApp {
     }
 
     pub(super) fn flush_save_sync(&mut self, cx: &mut Context<Self>) {
+        self.save_gen = self.save_gen.wrapping_add(1);
         self.preview_sync_task = None;
         self.pull_editor_draft_into_active(cx);
         if !self.saving {

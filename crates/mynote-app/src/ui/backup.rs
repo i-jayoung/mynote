@@ -1,5 +1,6 @@
 use super::{
     MyNoteApp,
+    editor::{CaretBg, SmoothCaretOverlay},
     helpers::{action_btn, fmt_date, section_h3, section_hint},
     state::{ActiveOverlay, SettingsTab},
 };
@@ -25,6 +26,7 @@ use std::{collections::HashMap, sync::mpsc};
 pub(super) struct Panel {
     draft: BackupConfig,
     inputs: HashMap<&'static str, Entity<InputState>>,
+    carets: HashMap<&'static str, Entity<SmoothCaretOverlay>>,
     history: Option<Vec<RemoteBackupItem>>,
     message: String,
     error: bool,
@@ -45,6 +47,7 @@ impl Panel {
         subs: &mut Vec<Subscription>,
     ) -> Self {
         let mut inputs = HashMap::new();
+        let mut carets = HashMap::new();
         let keep = cfg.keep_count.to_string();
         for (key, value, hint) in [
             ("local", &cfg.local.target_dir, "选择笔记库以外的文件夹"),
@@ -87,11 +90,15 @@ impl Panel {
                     }
                 }),
             );
+            let caret =
+                cx.new(|cx| SmoothCaretOverlay::for_input(&input, CaretBg::ThemeInputOn(t::bg2()), cx));
             inputs.insert(key, input);
+            carets.insert(key, caret);
         }
         Self {
             draft: cfg.clone(),
             inputs,
+            carets,
             history: None,
             message: String::new(),
             error: false,
@@ -506,11 +513,16 @@ impl MyNoteApp {
                 .items_center()
                 .child(div().w(px(90.)).flex_shrink_0().child(section_hint(label)))
                 .child(
-                    div().flex_1().min_w(px(0.)).child(
-                        Input::new(&p.inputs[key])
-                            .small()
-                            .when(secret(key), |s| s.mask_toggle()),
-                    ),
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
+                            Input::new(&p.inputs[key])
+                                .small()
+                                .when(secret(key), |s| s.mask_toggle()),
+                        )
+                        .children(p.carets.get(key).cloned()),
                 )
         };
         let row = || h_flex().gap(px(7.)).items_center();
