@@ -1,0 +1,20 @@
+{
+  "private": true,
+  "scripts": {
+    "staging": "node package-worker.mjs staging && cf deploy --mode staging --prebuilt",
+    "production": "node package-worker.mjs production && cf deploy --mode production --prebuilt",
+    "local": "node package-worker.mjs staging && node local.mjs"
+  },
+  "type": "module",
+  "devDependencies": {
+    "cf": "1.1.0",
+    "miniflare": "4.20260730.0"
+  },
+  "overrides": {
+    "miniflare": {
+      "undici": "7.30.5",
+      "ws": "8.23.2",
+      "sharp": "0.35.6"
+    }
+  }
+}

@@ -1,0 +1,114 @@
+use mynote_core::{AppConfig, Vault, handle_mcp_payload};
+use serde_json::Value;
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+
+fn resolve_vault_path() -> PathBuf {
+    let args: Vec<String> = std::env::args().collect();
+    for i in 0..args.len() {
+        if (args[i] == "--vault" || args[i] == "-v") && i + 1 < args.len() {
+            return PathBuf::from(&args[i + 1]);
+        }
+    }
+    if let Ok(env_path) = std::env::var("MYNOTE_VAULT") {
+        if !env_path.trim().is_empty() {
+            return PathBuf::from(env_path);
+        }
+    }
+    AppConfig::load()
+        .map(|c| c.vault_path)
+        .unwrap_or_else(|_| AppConfig::default().vault_path)
+}
+
+fn main() {
+    let vault_path = resolve_vault_path();
+    let secure = mynote_core::secure_vault::is_secure(&vault_path);
+    if secure {
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .unwrap();
+        for line in io::stdin().lock().lines().map_while(Result::ok) {
+            let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let response = (|| -> anyhow::Result<Option<Value>> {
+                let cfg = AppConfig::load()?;
+                anyhow::ensure!(cfg.api_enabled, "API disabled");
+                anyhow::ensure!(
+                    cfg.vault_path.canonicalize()? == vault_path.canonicalize()?,
+                    "VAULT_LOCKED"
+                );
+                let id = mynote_core::secure_vault::header(&vault_path)?.id;
+                let r = client
+                    .post(format!("http://127.0.0.1:{}/mcp", cfg.api_port))
+                    .bearer_auth(cfg.api_token)
+                    .header("X-MyNote-Vault", id)
+                    .json(&req)
+                    .send()?;
+                if r.status().as_u16() == 423 {
+                    anyhow::bail!("VAULT_LOCKED")
+                }
+                if r.status().as_u16() == 202 {
+                    return Ok(None);
+                }
+                Ok(Some(r.error_for_status()?.json()?))
+            })();
+            match response {
+                Ok(Some(v)) => println!("{v}"),
+                Ok(None) => (),
+                Err(e) => println!(
+                    "{}",
+                    serde_json::json!({"jsonrpc":"2.0","id":req.get("id"),"error":{"code":-32001,"message":if e.to_string()=="VAULT_LOCKED" {"VAULT_LOCKED"}else{"MyNote desktop unavailable or API disabled"}}})
+                ),
+            }
+        }
+        return;
+    }
+    let vault = match Vault::open(vault_path.clone()) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!(
+                "mynote-mcp: failed to open vault {}: {}",
+                vault_path.display(),
+                e
+            );
+            std::process::exit(1);
+        }
+    };
+
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    for line in stdin.lock().lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {}", e) }
+                });
+                let _ = writeln!(stdout, "{}", err);
+                let _ = stdout.flush();
+                continue;
+            }
+        };
+
+        let (resp_opt, _events) = handle_mcp_payload(&vault, &req);
+        if let Some(resp) = resp_opt {
+            let _ = writeln!(stdout, "{}", resp);
+            let _ = stdout.flush();
+        }
+    }
+}

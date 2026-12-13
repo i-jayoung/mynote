@@ -1,0 +1,650 @@
+use crate::protocol::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use ed25519_dalek::{Signature, VerifyingKey};
+use opaque_ke::{
+    CredentialFinalization, CredentialRequest, RegistrationRequest, RegistrationUpload,
+    ServerLogin, ServerRegistration, ServerSetup,
+};
+use rand::{RngCore, rngs::OsRng};
+use serde_json::{Value as V, json};
+use worker::*;
+type Res<T> = anyhow::Result<T>;
+use anyhow::{Context as AnyContext, ensure};
+#[event(fetch)]
+async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    if req.method() == Method::Get && req.path() == "/v1/health" {
+        return Response::from_json(
+            &json!({"service":"mynote-sync","version":env!("CARGO_PKG_VERSION")}),
+        );
+    }
+    env.durable_object("COORDINATOR")?
+        .get_by_name("owner-v1")?
+        .fetch_with_request(req)
+        .await
+}
+
+fn token() -> String {
+    let mut bytes = [0; 32];
+    OsRng.fill_bytes(&mut bytes);
+    B64.encode(bytes)
+}
+fn now() -> i64 {
+    (Date::now().as_millis() / 1000) as i64
+}
+fn text<'a>(body: &'a V, k: &str) -> Res<&'a str> {
+    body[k].as_str().context("field")
+}
+fn id(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+fn ok(v: V) -> Res<Response> {
+    Ok(Response::from_json(&v)?)
+}
+fn reject(n: u16) -> Res<Response> {
+    Ok(Response::error("request denied", n)?)
+}
+#[durable_object]
+pub struct Coordinator {
+    env: Env,
+    state: State,
+}
+impl DurableObject for Coordinator {
+    fn new(state: State, env: Env) -> Self {
+        Self { env, state }
+    }
+    async fn fetch(&self, req: Request) -> Result<Response> {
+        match self.route(req).await {
+            Ok(r) => Ok(r),
+            Err(_) => Response::error("invalid request", 400),
+        }
+    }
+}
+#[derive(serde::Deserialize)]
+struct Row {
+    v: String,
+}
+impl Coordinator {
+    fn sql(&self, q: &str, args: Vec<SqlStorageValue>) -> Res<SqlCursor> {
+        Ok(self.state.storage().sql().exec(q, args)?)
+    }
+    fn get(&self, k: &str) -> Res<V> {
+        let rows = self
+            .sql(
+                "SELECT v FROM kv WHERE k=? AND expires>?",
+                vec![k.into(), now().into()],
+            )?
+            .to_array::<Row>()?;
+        match rows.first() {
+            Some(r) => Ok(serde_json::from_str(&r.v)?),
+            None => Ok(V::Null),
+        }
+    }
+    fn put(&self, k: &str, v: V, ttl: i64) -> Res<()> {
+        self.sql(
+            "INSERT OR REPLACE INTO kv(k,v,expires) VALUES(?,?,?)",
+            vec![k.into(), v.to_string().into(), (now() + ttl).into()],
+        )?;
+        Ok(())
+    }
+    fn del(&self, k: &str) -> Res<()> {
+        self.sql("DELETE FROM kv WHERE k=?", vec![k.into()])?;
+        Ok(())
+    }
+    fn list(&self, pattern: &str) -> Res<Vec<V>> {
+        self.sql(
+            "SELECT v FROM kv WHERE k GLOB ? AND expires>? ORDER BY k DESC",
+            vec![pattern.into(), now().into()],
+        )?
+        .to_array::<Row>()?
+        .into_iter()
+        .map(|r| Ok(serde_json::from_str(&r.v)?))
+        .collect()
+    }
+    fn rate(&self, key: &str, max: i64) -> Res<bool> {
+        let k = format!("limit:{key}:{}", now() / 60);
+        let count = self.get(&k)?.as_i64().unwrap_or(0);
+        if count >= max {
+            return Ok(false);
+        }
+        self.put(&k, json!(count + 1), 120)?;
+        Ok(true)
+    }
+    fn grant(&self, mut d: V) -> Res<Response> {
+        let a = token();
+        let r = token();
+        let device = text(&d, "device")?.to_owned();
+        d["access"] = digest(a.as_bytes()).into();
+        d["refresh"] = digest(r.as_bytes()).into();
+        d["last"] = now().into();
+        let expires = now() + 900;
+        d["expires"] = expires.into();
+        self.put(&format!("device:{device}"), d, 2592000)?;
+        ok(json!({"access":a,"refresh":r,"device":device,"expires":expires}))
+    }
+    fn authenticated(&self, device: &str, auth: &str) -> Res<bool> {
+        let d = self.get(&format!("device:{device}"))?;
+        Ok(d["access"] == digest(auth.as_bytes()) && d["expires"].as_i64().unwrap_or(0) > now())
+    }
+    fn account(&self, path: &str, b: &V, ip: &str, auth: &str, device: &str) -> Res<Response> {
+        self.sql("DELETE FROM kv WHERE expires<=?", vec![now().into()])?;
+        if !self.rate(ip, 40)? || !self.rate("owner", 80)? {
+            return reject(429);
+        }
+        let owner = self.get("owner")?;
+        if path == "/v1/auth/refresh" {
+            let d = self.get(&format!("device:{device}"))?;
+            if d["refresh"] != digest(text(b, "refresh")?.as_bytes()) {
+                return reject(401);
+            }
+            return self.grant(d);
+        }
+        let user = text(b, "username")?;
+        ensure!(!user.is_empty() && user.len() < 100, "user");
+        let msg = B64.decode(text(b, "message")?)?;
+        let member = path == "/v1/auth/member";
+        let scope = if owner["user"] == user || path.ends_with("/bootstrap") {
+            String::new()
+        } else {
+            digest(user.as_bytes())
+        };
+        let key = if scope.is_empty() {
+            "owner".to_string()
+        } else {
+            format!("member:{scope}")
+        };
+        let record = self.get(&key)?;
+        let home = self.get(&format!("home:{scope}"))?;
+        let session = self.get(&format!("device:{device}"))?;
+        let sid = session["scope"].as_str().unwrap_or("");
+        if member
+            || path == "/v1/auth/bootstrap"
+            || path == "/v1/auth/password"
+            || path == "/v1/auth/reset"
+        {
+            let resetting = path.ends_with("/reset");
+            if member {
+                if !self.authenticated(device, auth)?
+                    || !sid.is_empty()
+                    || scope.is_empty()
+                    || !record.is_null()
+                    || user.trim() != user
+                {
+                    return reject(403);
+                }
+            } else if path.ends_with("bootstrap") {
+                if !record.is_null()
+                    || auth.len() < 32
+                    || digest(auth.as_bytes())
+                        != digest(self.env.secret("BOOTSTRAP")?.to_string().as_bytes())
+                {
+                    return reject(403);
+                }
+            } else if resetting {
+                if !scope.is_empty()
+                    || !home.is_null()
+                    || record["user"] != user
+                    || auth.len() < 32
+                    || digest(auth.as_bytes())
+                        != digest(self.env.secret("RESET")?.to_string().as_bytes())
+                    || !self
+                        .get(&format!("reset:{}", digest(auth.as_bytes())))?
+                        .is_null()
+                {
+                    return reject(403);
+                }
+            } else if sid != scope || !self.authenticated(device, auth)? || record["user"] != user {
+                return reject(403);
+            }
+            let pending = format!("register:{path}:{scope}:{}", digest(auth.as_bytes()));
+            if b["finish"] != true {
+                let setup = ServerSetup::<Suite>::new(&mut OsRng);
+                let start = ServerRegistration::start(
+                    &setup,
+                    RegistrationRequest::deserialize(&msg)?,
+                    user.as_bytes(),
+                )?;
+                self.put(
+                    &pending,
+                    json!({"user":user,"setup":B64.encode(setup.serialize())}),
+                    180,
+                )?;
+                return ok(json!({"message":B64.encode(start.message.serialize())}));
+            }
+            let mut setup = self.get(&pending)?;
+            ensure!(setup["user"] == user, "registration");
+            let reg = ServerRegistration::<Suite>::finish(RegistrationUpload::deserialize(&msg)?);
+            setup["file"] = B64.encode(reg.serialize()).into();
+            if resetting {
+                self.put(
+                    &format!("reset:{}", digest(auth.as_bytes())),
+                    json!(true),
+                    3153600000,
+                )?;
+                self.sql(
+                    "DELETE FROM kv WHERE k GLOB 'device:*' AND coalesce(json_extract(v,'$.scope'),'')=''",
+                    vec![],
+                )?;
+            }
+            if let Some(id) = home.as_str() {
+                ensure!(path.ends_with("/password"), "already initialized");
+                let vkey = format!("vault:{id}");
+                let mut info = self.get(&vkey)?;
+                let next = &b["home"];
+                ensure!(
+                    next["public"] == info["public"]
+                        && next["header"]["id"] == id
+                        && next["header"]["mode"] == info["header"]["mode"]
+                        && next["header"]["generation"].as_u64()
+                            == info["header"]["generation"]
+                                .as_u64()
+                                .and_then(|n| n.checked_add(1)),
+                    "account data key"
+                );
+                info["header"] = next["header"].clone();
+                // Commit credentials and the rewrapped key in one SQLite statement.
+                // A partial password change would permanently strand the cloud data.
+                let expiry = now() + 3153600000;
+                self.sql(
+                    "INSERT OR REPLACE INTO kv(k,v,expires) VALUES(?,?,?),(?,?,?)",
+                    vec![
+                        vkey.into(),
+                        info.to_string().into(),
+                        expiry.into(),
+                        key.into(),
+                        setup.to_string().into(),
+                        expiry.into(),
+                    ],
+                )?;
+            } else {
+                self.put(&key, setup, 3153600000)?;
+            }
+            self.del(&pending)?;
+            self.sql(
+                "DELETE FROM kv WHERE ((k GLOB 'device:*' AND k<>?) OR k GLOB 'login:*') AND coalesce(json_extract(v,'$.scope'),'')=?",
+                vec![format!("device:{device}").into(),scope.into()],
+            )?;
+            return ok(json!({}));
+        }
+        if record["user"] != user {
+            return reject(401);
+        }
+        if path.ends_with("/start") {
+            if !self.rate("login", 12)? {
+                return reject(429);
+            }
+            let setup = ServerSetup::<Suite>::deserialize(&B64.decode(text(&record, "setup")?)?)?;
+            let file = ServerRegistration::deserialize(&B64.decode(text(&record, "file")?)?)?;
+            let start = ServerLogin::start(
+                &mut OsRng,
+                &setup,
+                Some(file),
+                CredentialRequest::deserialize(&msg)?,
+                user.as_bytes(),
+                Default::default(),
+            )?;
+            let ticket = token();
+            self.put(
+                &format!("login:{ticket}"),
+                json!({"state":B64.encode(start.state.serialize()),"scope":scope}),
+                90,
+            )?;
+            return ok(json!({"message":B64.encode(start.message.serialize()),"ticket":ticket}));
+        }
+        ensure!(path == "/v1/auth/login/finish", "login");
+        let k = format!("login:{}", text(b, "ticket")?);
+        let state = self.get(&k)?;
+        self.del(&k)?;
+        ensure!(state["scope"] == scope, "wrong account");
+        let login = ServerLogin::<Suite>::deserialize(&B64.decode(text(&state, "state")?)?)?;
+        if login
+            .finish(
+                CredentialFinalization::deserialize(&msg)?,
+                Default::default(),
+            )
+            .is_err()
+        {
+            return reject(401);
+        }
+        let name = text(b, "name")?;
+        ensure!(name.len() < 160, "name");
+        self.grant(json!({"device":token(),"name":name,"created":now(),"scope":scope}))
+    }
+    async fn route(&self, mut req: Request) -> Res<Response> {
+        self.sql("CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT NOT NULL,expires INTEGER NOT NULL)",vec![])?;
+        self.sql("CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY AUTOINCREMENT,vault TEXT,obj TEXT,op TEXT,rev INTEGER,v TEXT,ts INTEGER, UNIQUE(vault,obj,rev), UNIQUE(vault,op))",vec![])?;
+        self.sql(
+            "CREATE INDEX IF NOT EXISTS changelog ON changes(vault,seq)",
+            vec![],
+        )?;
+        let method = req.method();
+        let path = req.path();
+        let auth = req.headers().get("Authorization")?.unwrap_or_default();
+        let auth = auth.strip_prefix("Bearer ").unwrap_or("");
+        let device = req.headers().get("X-Device")?.unwrap_or_default();
+        let ip = req.headers().get("CF-Connecting-IP")?.unwrap_or_default();
+        let parts = path.trim_matches('/').split('/').collect::<Vec<_>>();
+        let binary =
+            method == Method::Put && matches!(parts.get(3), Some(&"objects") | Some(&"backups"));
+        let len = req
+            .headers()
+            .get("content-length")?
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        if len == 0 && matches!(method, Method::Put | Method::Post) {
+            return reject(411);
+        }
+        if len > if binary { 32 * 1024 * 1024 } else { 65536 } {
+            return reject(413);
+        }
+        let b: V = if !binary && matches!(method, Method::Post | Method::Put) {
+            req.json().await?
+        } else {
+            V::Null
+        };
+        if method == Method::Post && path.starts_with("/v1/auth/") && !path.ends_with("/logout") {
+            return self.account(&path, &b, &ip, auth, &device);
+        }
+        if !self.authenticated(&device, auth)? {
+            return reject(401);
+        }
+        if !self.rate(&format!("sync:{device}"), 2400)? {
+            return reject(429);
+        }
+        let dev = format!("device:{device}");
+        let mut last = self.get(&dev)?;
+        if last["last"].as_i64().unwrap_or_default() + 60 < now() {
+            last["last"] = now().into();
+            self.sql(
+                "UPDATE kv SET v=? WHERE k=?",
+                vec![last.to_string().into(), dev.clone().into()],
+            )?;
+        }
+        let scope = last["scope"].as_str().unwrap_or("");
+        let owns = |value: &V| value["scope"].as_str().unwrap_or("") == scope;
+        let home_key = format!("home:{scope}");
+        let home = self.get(&home_key)?;
+        match (method.clone(), parts.as_slice()) {
+            (Method::Get, ["v1", "home"]) => {
+                let mut header = V::Null;
+                if let Some(id) = home.as_str() {
+                    let info = self.get(&format!("vault:{id}"))?;
+                    ensure!(owns(&info) && info["header"]["id"] == id, "home");
+                    header = info["header"].clone();
+                }
+                return ok(json!({"header":header,"owner":scope.is_empty()}));
+            }
+            (Method::Post, ["v1", "auth", "logout"]) => {
+                self.del(&dev)?;
+                return ok(json!({}));
+            }
+            (Method::Get, ["v1", "devices"]) => {
+                let mut devices = self.list("device:*")?;
+                devices.retain(owns);
+                for d in &mut devices {
+                    d.as_object_mut().unwrap().retain(|k, _| {
+                        matches!(k.as_str(), "device" | "name" | "last" | "created")
+                    });
+                }
+                return ok(json!(devices));
+            }
+            (Method::Delete, ["v1", "devices", other]) => {
+                if *other == "others" {
+                    self.sql(
+                        "DELETE FROM kv WHERE k GLOB 'device:*' AND k<>? AND coalesce(json_extract(v,'$.scope'),'')=?",
+                        vec![dev.into(),scope.into()],
+                    )?;
+                } else {
+                    let target = format!("device:{other}");
+                    if !owns(&self.get(&target)?) {
+                        return reject(403);
+                    }
+                    self.del(&target)?;
+                }
+                return ok(json!({}));
+            }
+            (Method::Put, ["v1", "devices", other]) => {
+                if *other != device {
+                    return reject(403);
+                }
+                let key = format!("device:{other}");
+                let mut d = self.get(&key)?;
+                ensure!(d.is_object() && text(&b, "name")?.len() < 160, "device");
+                d["name"] = b["name"].clone();
+                self.put(&key, d, 2592000)?;
+                return ok(json!({}));
+            }
+            (Method::Get, ["v1", "vaults"]) => {
+                let mut list = self.list("vault:*")?;
+                list.retain(|v| owns(v) && v["header"]["id"] != home);
+                return ok(json!(list));
+            }
+            (Method::Post, ["v1", "vaults" | "home"]) => {
+                let primary = path == "/v1/home";
+                if primary && !home.is_null() {
+                    return reject(409);
+                }
+                let v = text(&b["header"], "id")?;
+                ensure!(
+                    id(v) && self.get(&format!("vault:{v}"))?.is_null(),
+                    "duplicate vault"
+                );
+                ensure!(
+                    B64.decode(text(&b, "public")?)?.len() == 32
+                        && b["header"]["format"] == 1
+                        && b["header"]["version"] == 1,
+                    "public"
+                );
+                let mut info = b.clone();
+                info["scope"] = json!(scope);
+                let vkey = format!("vault:{v}");
+                if primary {
+                    let expiry = now() + 3153600000;
+                    self.sql(
+                        "INSERT INTO kv(k,v,expires) VALUES(?,?,?),(?,?,?)",
+                        vec![
+                            vkey.into(),
+                            info.to_string().into(),
+                            expiry.into(),
+                            home_key.into(),
+                            json!(v).to_string().into(),
+                            expiry.into(),
+                        ],
+                    )?;
+                } else {
+                    self.put(&vkey, info, 3153600000)?;
+                }
+                return ok(json!({}));
+            }
+            _ => (),
+        }
+        let ["v1", "vaults", vault, action, rest @ ..] = parts.as_slice() else {
+            return reject(404);
+        };
+        let v = *vault;
+        ensure!(id(v), "vault");
+        let info = self.get(&format!("vault:{v}"))?;
+        if info.is_null() || !owns(&info) {
+            return reject(404);
+        }
+        let join = format!("join:{device}:{v}");
+        let access = format!("grant:{device}:{v}");
+        if *action == "keys" && method == Method::Get {
+            let n = token();
+            self.put(&join, json!(n), 120)?;
+            return ok(json!({"header":info["header"],"nonce":n}));
+        }
+        if *action == "join" && method == Method::Post {
+            let n = self.get(&join)?;
+            self.del(&join)?;
+            let vk = VerifyingKey::from_bytes(
+                &B64.decode(text(&info, "public")?)?.as_slice().try_into()?,
+            )?;
+            let sig = Signature::from_slice(&B64.decode(text(&b, "signature")?)?)?;
+            vk.verify_strict(
+                challenge(v, &device, n.as_str().context("nonce")?).as_bytes(),
+                &sig,
+            )?;
+            self.put(&access, info["public"].clone(), 3153600000)?;
+            return ok(json!({}));
+        }
+        if self.get(&access)? != info["public"] {
+            return reject(403);
+        }
+
+        let bucket = self.env.bucket(if *action == "backups" {
+            "BACKUPS"
+        } else {
+            "SYNC"
+        })?;
+        let item = rest.first().copied().unwrap_or("");
+        match (*action, method) {
+            ("keys", Method::Put) => {
+                ensure!(
+                    b["header"]["id"] == v
+                        && b["header"]["mode"] == info["header"]["mode"]
+                        && b["public"] == info["public"],
+                    "key mismatch"
+                );
+                if home == v {
+                    return reject(403);
+                }
+                let mut updated = b;
+                updated["scope"] = json!(scope);
+                self.put(&format!("vault:{v}"), updated, 3153600000)?;
+                ok(json!({}))
+            }
+            ("objects" | "backups", m) => {
+                let backup = *action == "backups";
+                if backup && m == Method::Get && item.is_empty() {
+                    return ok(json!(self.list(&format!("backup:{v}:*"))?));
+                }
+                ensure!(
+                    if backup {
+                        item.starts_with("mynote-backup-")
+                            && item.ends_with(".mnbak")
+                            && item.len() < 80
+                            && item
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+                    } else {
+                        item.len() == 64 && item.bytes().all(|b| b.is_ascii_hexdigit())
+                    },
+                    "object"
+                );
+                let key = format!("v1/{v}/{action}/{item}");
+                match m {
+                    Method::Put => {
+                        ensure!(len > 0, "size");
+                        let data = req.bytes().await?;
+                        ensure!(
+                            data.len() as u64 == len
+                                && if backup {
+                                    data.starts_with(b"MyNoteBackup\x01")
+                                } else {
+                                    digest(&data) == item
+                                },
+                            "hash"
+                        );
+                        bucket
+                            .put(&key, data)
+                            .only_if(Conditional {
+                                etag_does_not_match: Some("*".into()),
+                                ..Default::default()
+                            })
+                            .execute()
+                            .await?;
+                        if backup {
+                            self.put(
+                                &format!("backup:{v}:{item}"),
+                                json!({"name":item,"sizeBytes":len,"modifiedMs":now()*1000}),
+                                3153600000,
+                            )?;
+                        }
+                        ok(json!({}))
+                    }
+                    Method::Get => {
+                        let Some(obj) = bucket.get(&key).execute().await? else {
+                            return reject(404);
+                        };
+                        Ok(Response::from_bytes(
+                            obj.body().context("body")?.bytes().await?,
+                        )?)
+                    }
+                    Method::Delete if backup => {
+                        bucket.delete(&key).await?;
+                        self.del(&format!("backup:{v}:{item}"))?;
+                        ok(json!({}))
+                    }
+                    _ => reject(405),
+                }
+            }
+            ("commit", Method::Post) => {
+                let mut op: SyncOperation = serde_json::from_value(b)?;
+                ensure!(
+                    id(&op.object)
+                        && id(&op.op)
+                        && (0..i64::MAX).contains(&op.base)
+                        && op.digest.len() == 64
+                        && op.digest.bytes().all(|b| b.is_ascii_hexdigit())
+                        && info["header"]["version"] == op.key_version,
+                    "op"
+                );
+                ensure!(
+                    bucket
+                        .head(format!("v1/{v}/objects/{}", op.digest))
+                        .await?
+                        .is_some(),
+                    "missing blob"
+                );
+                if !self.authenticated(&device, auth)? || self.get(&access)? != info["public"] {
+                    return reject(403);
+                }
+                op.device = device;
+                op.seq = 0;
+                // Single conditional INSERT is the linearization point after the R2 await.
+                self.sql("INSERT OR IGNORE INTO changes(vault,obj,op,rev,v,ts) SELECT ?,?,?,?,?,? WHERE COALESCE((SELECT MAX(rev) FROM changes WHERE vault=? AND obj=?),0)=?",
+                vec![v.into(),op.object.clone().into(),op.op.clone().into(),(op.base+1).into(),serde_json::to_string(&op)?.into(),now().into(),v.into(),op.object.clone().into(),op.base.into()])?;
+                let rows = self
+                    .sql(
+                        "SELECT v FROM changes WHERE vault=? AND op=?",
+                        vec![v.into(), op.op.clone().into()],
+                    )?
+                    .to_array::<Row>()?;
+                if rows
+                    .first()
+                    .is_none_or(|r| r.v != serde_json::to_string(&op).unwrap_or_default())
+                {
+                    return reject(409);
+                }
+                ok(json!({}))
+            }
+            ("changes" | "history" | "snapshot", Method::Get) => {
+                let after = req
+                    .url()?
+                    .query_pairs()
+                    .find(|(k, _)| k == "after")
+                    .and_then(|(_, s)| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                let mut q =
+                    "SELECT json_set(v,'$.seq',seq) AS v FROM changes c WHERE vault=? AND seq>?"
+                        .to_owned();
+                let mut args = vec![v.into(), after.into()];
+                if *action == "history" {
+                    q.push_str(" AND obj=?");
+                    args.push(item.into());
+                }
+                if *action == "snapshot" {
+                    q.push_str(" AND rev=(SELECT MAX(rev) FROM changes x WHERE x.vault=c.vault AND x.obj=c.obj)");
+                }
+                q.push_str(" ORDER BY seq LIMIT 200");
+                let rows = self.sql(&q, args)?.to_array::<Row>()?;
+                let data = rows
+                    .iter()
+                    .map(|r| serde_json::from_str::<V>(&r.v))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                ok(json!(data))
+            }
+            _ => reject(404),
+        }
+    }
+}

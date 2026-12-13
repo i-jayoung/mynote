@@ -1,0 +1,779 @@
+//! Settings modal including backup and restore.
+
+use super::MyNoteApp;
+use super::helpers::{action_btn, code_box, ease_out_cubic, fmt_hm, section_h3, section_hint};
+use super::state::{ActiveOverlay, SettingsTab, ShortcutField};
+use crate::backend::open_in_explorer;
+use crate::theme as t;
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    Animation, AnimationExt, AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    SharedString, SpringAnimation, SpringConfig, StatefulInteractiveElement, Styled, div, px,
+};
+use gpui_component::input::Input;
+use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::{Sizable as _, h_flex, v_flex};
+use std::time::Duration;
+
+type TabItem = (SettingsTab, &'static str, &'static str);
+const TABS: &[TabItem] = &[
+    (SettingsTab::Storage, "st-storage", "存储位置"),
+    (SettingsTab::Shortcuts, "st-keys", "快捷键"),
+    (SettingsTab::Api, "st-api", "本地 API"),
+    (SettingsTab::Mcp, "st-mcp", "AI 与 MCP"),
+    (SettingsTab::Backup, "st-backup", "备份与恢复"),
+    (SettingsTab::Account, "st-account", "账号与同步"),
+];
+
+fn visible_tabs(local: bool) -> &'static [TabItem] {
+    if local { TABS } else { &TABS[1..] }
+}
+
+pub(super) fn visible_tab(requested: SettingsTab, local: bool) -> SettingsTab {
+    if !local && requested == SettingsTab::Storage {
+        SettingsTab::Account
+    } else {
+        requested
+    }
+}
+
+impl MyNoteApp {
+    pub(super) fn render_settings_modal(
+        &self,
+        tab: SettingsTab,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let local = super::show_local_storage(&self.config);
+        let tabs = visible_tabs(local);
+        let tab = visible_tab(tab, local);
+        let tab_idx = tabs.iter().position(|item| item.0 == tab).expect("visible settings tab");
+        let tab_title = tabs[tab_idx].2;
+        let tab_btn =
+            |id: &'static str, label: &'static str, target: SettingsTab, cx: &mut Context<Self>| {
+                let active = tab == target;
+                h_flex()
+                    .id(id)
+                    .h(px(32.))
+                    .flex_shrink_0()
+                    .pl(px(15.))
+                    .pr(px(10.))
+                    .gap(px(8.))
+                    .items_center()
+                    .rounded(px(7.))
+                    .when(active, |s| s.text_color(t::fg()))
+                    .when(!active, |s| {
+                        s.text_color(t::fg2())
+                            .hover(|h| h.bg(t::hover_subtle()).text_color(t::fg()))
+                    })
+                    .text_size(px(13.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.overlay != ActiveOverlay::Settings(target) {
+                            this.recording_shortcut = None;
+                            this.settings_tab_seq = this.settings_tab_seq.wrapping_add(1);
+                            this.overlay = ActiveOverlay::Settings(target);
+                            if target == SettingsTab::Backup {
+                                this.enter_backup(cx);
+                            }
+                            cx.notify();
+                        }
+                    }))
+                    .child(label)
+            };
+
+        let body: AnyElement = match tab {
+            SettingsTab::Account => self.account_panel(cx).into_any_element(),
+            SettingsTab::Backup => self.render_backup(cx).into_any_element(),
+            SettingsTab::Storage => {
+                let vault_str = self.config.vault_path.to_string_lossy().to_string();
+                let vault_open = vault_str.clone();
+                let mut tree = vec![vault_str.clone()];
+                for f in &self.folders {
+                    tree.push(format!("├─ {}/  ({} 篇)", f.path, f.note_count));
+                }
+                tree.push("└─ assets/  (附件图片)".into());
+                v_flex()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap(px(12.))
+                    .child(section_h3("笔记存放位置"))
+                    .child(section_hint(
+                        if self.config.secure {"当前是旧版加密笔记库。可以打开其他已有笔记库。"}else{"本地笔记只保存在这台设备上。更改文件夹会迁移笔记、附件和回收站。"},
+                    ))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w(px(0.))
+                            .gap(px(8.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .rounded(px(7.))
+                                    .bg(t::bg0())
+                                    .border_1()
+                                    .border_color(t::line())
+                                    .text_size(px(12.))
+                                    .text_color(t::fg())
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(vault_str),
+                            )
+                            .child(
+                                action_btn("btn-pick-vault", "选择文件夹", true)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.pick_vault_folder(window, cx);
+                                    })),
+                            )
+                            .child(action_btn("btn-open-vault", "打开目录", false).on_click(
+                                move |_, _, _| open_in_explorer(&vault_open),
+                            )),
+                    )
+                    .child(h_flex().child(action_btn("switch-existing","打开已有笔记库",false).on_click(cx.listener(|this,_,w,cx| this.dispatch_security(crate::backend::sync::Command::Switch,w,cx)))))
+                    .child(section_h3("目录结构"))
+                    .child(code_box(tree.join("\n")))
+                    .into_any_element()
+            }
+            SettingsTab::Shortcuts => {
+                v_flex()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap(px(10.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w(px(0.))
+                            .gap(px(12.))
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .gap(px(2.))
+                                    .child(section_h3("快捷键（点击按键直接录制）"))
+                                    .child(section_hint(
+                                        "点击右侧快捷键胶囊，然后直接按下新的组合键即可生效；标记「全局」的快捷键在后台也有效。",
+                                    )),
+                            )
+                            .child(action_btn("btn-sc-reset", "恢复默认", false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.recording_shortcut = None;
+                                    this.reset_shortcuts(cx);
+                                }),
+                            )),
+                    )
+                    .children(ShortcutField::all().into_iter().enumerate().map(|(i, field)| {
+                        let is_rec = self.recording_shortcut == Some(field);
+                        let key_disp =
+                            mynote_core::format_shortcut_display(self.shortcut_value(field));
+                        h_flex()
+                            .w_full()
+                            .min_w(px(0.))
+                            .py(px(8.))
+                            .border_b_1()
+                            .border_color(t::line())
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(t::fg())
+                                            .child(field.label()),
+                                    )
+                                    .when(field.is_global(), |s| {
+                                        s.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.))
+                                                .rounded(px(4.))
+                                                .bg(t::teal_bg())
+                                                .text_color(t::teal())
+                                                .text_size(px(10.5))
+                                                .child("全局"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(("sc-pill", i))
+                                    .flex_shrink_0()
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .when(is_rec, |s| {
+                                        s.bg(t::amber_bg())
+                                            .border_color(t::amber())
+                                            .text_color(t::amber())
+                                    })
+                                    .when(!is_rec, |s| {
+                                        s.bg(t::bg1())
+                                            .border_color(t::line2())
+                                            .text_color(t::fg2())
+                                            .hover(|h| {
+                                                h.bg(t::bg3())
+                                                    .border_color(t::amber())
+                                                    .text_color(t::fg())
+                                            })
+                                    })
+                                    .active(|a| a.bg(t::bg4()))
+                                    .text_size(px(11.5))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.start_recording_shortcut(field, window, cx);
+                                    }))
+                                    .child(if is_rec {
+                                        "请按下新快捷键… (Esc 取消)".to_string()
+                                    } else {
+                                        key_disp
+                                    }),
+                            )
+                    }))
+                    .into_any_element()
+            }
+            SettingsTab::Api => {
+                let bind_addr = format!("http://127.0.0.1:{}", self.config.api_port);
+                let bind_addr_cp = bind_addr.clone();
+                let bind_error = self.backend.api_bind_error.read().ok().and_then(|g| g.clone());
+                let tok_cp = self.config.api_token.clone();
+                let tok_view = if self.show_token {
+                    self.config.api_token.clone()
+                } else {
+                    format!(
+                        "{}••••••••••••••••",
+                        &self.config.api_token.chars().take(6).collect::<String>()
+                    )
+                };
+                let sample_host = "127.0.0.1";
+                let curl = format!(
+                    "curl -X POST http://{}:{}/v1/notes \\\n  -H \"Authorization: Bearer {}\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{{\"title\":\"AI 每日摘要\",\"folder\":\"收件箱\",\"body\":\"## 今日重点\\n- ...\"}}'",
+                    sample_host, self.config.api_port, self.config.api_token
+                );
+                let curl_cp = curl.clone();
+                let curl = curl.replace(&self.config.api_token, &tok_view);
+
+                v_flex()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap(px(10.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w(px(0.))
+                            .gap(px(12.))
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .gap(px(2.))
+                                    .child(section_h3("启用 HTTP API 服务"))
+                                    .child(section_hint(
+                                        "仅监听本机 127.0.0.1，需携带 Bearer Token 鉴权。",
+                                    )),
+                            )
+                            .child(
+                                action_btn(
+                                    "btn-api-toggle",
+                                    if self.config.api_enabled {
+                                        if bind_error.is_some() {"启动失败（点击关闭）"}else{"运行中（点击关闭）"}
+                                    } else {
+                                        "已关闭（点击启用）"
+                                    },
+                                    self.config.api_enabled,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next = !this.config.api_enabled;
+                                    if let Err(e) = this.backend.set_api_enabled(next) {
+                                        this.show_toast(e.to_string(), true, cx);
+                                    } else {
+                                        this.refresh_vault_data(cx);
+                                        this.show_toast(
+                                            if next { "API 服务已启用" } else { "API 服务已关闭" },
+                                            false,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                            ),
+                    )
+                    .when_some(bind_error, |s, err_msg| {
+                        s.child(
+                            div()
+                                .w_full()
+                                .px(px(10.))
+                                .py(px(7.))
+                                .rounded(px(7.))
+                                .bg(t::red_bg())
+                                .border_1()
+                                .border_color(t::red())
+                                .text_size(px(12.))
+                                .text_color(t::red())
+                                .child(err_msg),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w(px(0.))
+                            .gap(px(10.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(52.))
+                                    .flex_shrink_0()
+                                    .text_size(px(12.))
+                                    .text_color(t::fg3())
+                                    .child("监听地址"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(12.))
+                                    .text_color(t::fg())
+                                    .child(bind_addr),
+                            )
+                            .child(action_btn("cp-addr", "复制", false).on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.copy_str(bind_addr_cp.clone(), "监听地址已复制", cx);
+                                },
+                            ))),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w(px(0.))
+                            .gap(px(10.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(52.))
+                                    .flex_shrink_0()
+                                    .text_size(px(12.))
+                                    .text_color(t::fg3())
+                                    .child("端口"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(110.))
+                                    .flex_shrink_0()
+                                    .child(Input::new(&self.api_port_input).small()),
+                            )
+                            .child(action_btn("btn-apply-port", "应用端口", true).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.apply_api_port(cx);
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(px(11.5))
+                                    .text_color(t::fg3())
+                                    .child(if self.config.api_enabled {"修改后立即生效"}else{"启用后使用此端口"}),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w(px(0.))
+                            .gap(px(8.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(52.))
+                                    .flex_shrink_0()
+                                    .text_size(px(12.))
+                                    .text_color(t::fg3())
+                                    .child("令牌"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(12.))
+                                    .text_color(t::fg())
+                                    .child(tok_view),
+                            )
+                            .child(
+                                action_btn(
+                                    "btn-tok-show",
+                                    if self.show_token { "隐藏" } else { "显示" },
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_token = !this.show_token;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(action_btn("cp-tok", "复制", false).on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.copy_str(tok_cp.clone(), "访问令牌已复制", cx);
+                                },
+                            )))
+                            .child(action_btn("btn-tok-reset", "重置", false).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    if this.backend.regenerate_token().is_ok() {
+                                        this.refresh_vault_data(cx);
+                                        this.show_toast("已重新生成访问令牌", false, cx);
+                                    }
+                                },
+                            ))),
+                    )
+                    .child(section_h3("调用示例"))
+                    .child(code_box(curl))
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .child(action_btn("btn-sim-api", "模拟一次 AI 写入", true).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    match this.backend.simulate_api_write() {
+                                        Ok(_) => this.refresh_vault_data(cx),
+                                        Err(e) => this.show_toast(e.to_string(), true, cx),
+                                    }
+                                }),
+                            ))
+                            .child(action_btn("cp-curl", "复制 curl", false).on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.copy_str(curl_cp.clone(), "curl 命令已复制", cx);
+                                },
+                            ))),
+                    )
+                    .child(section_h3("最近请求"))
+                    .when(self.api_log.is_empty(), |s| {
+                        s.child(section_hint("还没有 API 请求记录。"))
+                    })
+                    .children(self.api_log.iter().take(6).map(|l| {
+                        h_flex()
+                            .w_full()
+                            .min_w(px(0.))
+                            .gap(px(10.))
+                            .py(px(4.))
+                            .border_b_1()
+                            .border_color(t::line())
+                            .text_size(px(11.5))
+                            .child(div().flex_shrink_0().text_color(t::fg3()).child(fmt_hm(l.time)))
+                            .child(
+                                div()
+                                    .w(px(48.))
+                                    .flex_shrink_0()
+                                    .text_color(t::amber())
+                                    .child(l.method.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_color(t::fg2())
+                                    .child(l.path.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(t::teal())
+                                    .child(l.status.to_string()),
+                            )
+                    }))
+                    .into_any_element()
+            }
+            SettingsTab::Mcp => {
+                let stdio_json = self.mcp_info.stdio_config_json.clone();
+                let stdio_cp = stdio_json.clone();
+                let http_json = self.mcp_info.http_config_json.clone();
+                let http_cp = http_json.clone();
+                let http_json = http_json.replace(&self.config.api_token, "••••••••");
+                v_flex()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap(px(12.))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w(px(0.))
+                            .p(px(14.))
+                            .gap(px(8.))
+                            .rounded(px(10.))
+                            .bg(t::teal_bg())
+                            .border_1()
+                            .border_color(t::teal())
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .gap(px(12.))
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .gap(px(2.))
+                                            .child(section_h3("MyNote AI Skill"))
+                                            .child(section_hint(
+                                                "一键安装到本机 Agent Skills 目录，让 Antigravity / Claude Code / Codex 自动读写笔记。",
+                                            )),
+                                    )
+                                    .child(
+                                        action_btn(
+                                            "btn-install-skill",
+                                            if self.mcp_info.skill_installed {
+                                                "重新安装 Skill"
+                                            } else {
+                                                "一键安装 Skill"
+                                            },
+                                            true,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            match this.backend.install_ai_skill() {
+                                                Ok(path) => {
+                                                    this.refresh_vault_data(cx);
+                                                    this.show_toast(
+                                                        format!("AI Skill 已安装到 {}", path),
+                                                        true,
+                                                        cx,
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    this.show_toast(
+                                                        format!("安装失败：{}", e),
+                                                        false,
+                                                        cx,
+                                                    );
+                                                }
+                                            }
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(11.))
+                                    .text_color(t::fg2())
+                                    .child(self.mcp_info.skill_target_path.clone()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w(px(0.))
+                            .gap(px(10.))
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(section_h3(if self.config.secure {"Stdio MCP（需要打开桌面端和本地 API）"}else{"Stdio MCP（无需打开桌面端）"})),
+                            )
+                            .child(action_btn("cp-mcp-stdio", "复制配置", false).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.copy_str(stdio_cp.clone(), "Stdio MCP 配置已复制", cx);
+                                }),
+                            )),
+                    )
+                    .child(code_box(stdio_json))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w(px(0.))
+                            .gap(px(10.))
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(section_h3("方式二：Streamable HTTP MCP（桌面端实时联动）")),
+                            )
+                            .child(action_btn("cp-mcp-http", "复制配置", false).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.copy_str(http_cp.clone(), "HTTP MCP 配置已复制", cx);
+                                }),
+                            )),
+                    )
+                    .child(code_box(http_json))
+                    .into_any_element()
+            }
+        };
+
+        v_flex()
+            .w(px(820.))
+            .h(px(580.))
+            .rounded(px(12.))
+            .bg(t::bg2())
+            .border_1()
+            .border_color(t::line2())
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .h(px(46.))
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(18.))
+                    .items_center()
+                    .justify_between()
+                    .bg(t::bg1())
+                    .border_b_1()
+                    .border_color(t::line())
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t::fg())
+                                    .child("设置"),
+                            )
+                            .child(div().text_size(px(12.)).text_color(t::fg3()).child("›"))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(t::fg2())
+                                    .child(tab_title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-set-close")
+                            .w(px(28.))
+                            .h(px(28.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .text_size(px(15.))
+                            .text_color(t::fg3())
+                            .hover(|s| s.bg(t::bg3()).text_color(t::fg()))
+                            .active(|a| a.bg(t::bg4()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_overlay(cx);
+                            }))
+                            .child("×"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .w_full()
+                    .child(
+                        v_flex()
+                            .relative()
+                            .w(px(172.))
+                            .h_full()
+                            .flex_shrink_0()
+                            .bg(t::bg1())
+                            .border_r_1()
+                            .border_color(t::line())
+                            .p(px(10.))
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(10.))
+                                    .right(px(10.))
+                                    .h(px(32.))
+                                    .pl(px(6.))
+                                    .rounded(px(7.))
+                                    .bg(t::bg2())
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div().w(px(2.5)).h(px(14.)).rounded(px(2.)).bg(t::amber()),
+                                    )
+                                    .with_spring(
+                                        "settings-tab-spring",
+                                        SpringAnimation::new(SpringConfig::new(460.0, 38.0, 1.0))
+                                            .to(px(10.0 + tab_idx as f32 * 35.0))
+                                            .with_epsilon(0.25),
+                                        |el, y| el.top(y),
+                                    ),
+                            )
+                            .children(tabs.iter().map(|&(target, id, label)| {
+                                tab_btn(id, label, target, cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("settings-scroll")
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h_full()
+                            .overflow_y_scrollbar()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .pl(px(22.))
+                                    .pr(px(26.))
+                                    .py(px(20.))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .child(body)
+                                            .with_animation(
+                                                SharedString::from(format!(
+                                                    "set-tab-{}",
+                                                    self.settings_tab_seq
+                                                )),
+                                                Animation::new(Duration::from_millis(220))
+                                                    .with_easing(ease_out_cubic),
+                                                |el, d| el.opacity(d).pt(px((1.0 - d) * 10.0)),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_disappears_from_navigation_and_default_selection_in_cloud_mode() {
+        let local = visible_tabs(true);
+        let cloud = visible_tabs(false);
+        assert_eq!(local[0].0, SettingsTab::Storage);
+        assert_eq!(cloud, &local[1..]);
+        assert!(cloud.iter().all(|item| item.0 != SettingsTab::Storage));
+        assert_eq!(visible_tab(SettingsTab::Storage, false), SettingsTab::Account);
+        assert_eq!(visible_tab(SettingsTab::Storage, true), SettingsTab::Storage);
+        for &(tab, _, _) in cloud {
+            assert_eq!(visible_tab(tab, false), tab);
+        }
+    }
+}

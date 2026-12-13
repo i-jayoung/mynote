@@ -1,0 +1,762 @@
+use super::{
+    MyNoteApp,
+    helpers::{action_btn, fmt_date, section_h3, section_hint},
+    state::SettingsTab,
+};
+use crate::{
+    backend::sync::{Command as Cmd, Form, Outcome},
+    theme as t,
+};
+use gpui::{Context, prelude::*, *};
+use gpui_component::{
+    Sizable as _, h_flex,
+    input::{Input, InputState},
+    v_flex,
+};
+use mynote_core::{AppConfig, key_manager::Header};
+use std::{
+    collections::HashMap,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+pub(super) struct Guard {
+    pub locked: bool,
+    pub pending: bool,
+    pub next: Instant,
+    pub activity: Instant,
+    pub status: String,
+    tick: Instant,
+    active: bool,
+    failures: u32,
+    dirty_during_sync: bool,
+    inputs: HashMap<&'static str, Entity<InputState>>,
+    pub running: Option<(Cmd, mpsc::Receiver<anyhow::Result<Outcome>>)>,
+    pub code: Option<Zeroizing<String>>,
+    devices: (String, Vec<serde_json::Value>, Vec<Header>),
+    message: String,
+    menu: &'static str,
+    pub quitting: Option<Instant>,
+}
+fn field(
+    hint: &'static str,
+    value: &str,
+    secret: bool,
+    window: &mut Window,
+    cx: &mut Context<MyNoteApp>,
+) -> Entity<InputState> {
+    cx.new(|cx| {
+        let mut s = InputState::new(window, cx).placeholder(hint);
+        s.set_value(value.to_owned(), window, cx);
+        s.set_masked(secret, window, cx);
+        s
+    })
+}
+const PRIVATE: [(&str, &str); 4] = [
+    ("account", "密码"),
+    ("replacement", "新密码（至少 10 个字符）"),
+    ("pass", "主密码或恢复密钥"),
+    ("new", "新主密码（至少 10 个字符）"),
+];
+impl Guard {
+    pub fn new(c: &AppConfig, window: &mut Window, cx: &mut Context<MyNoteApp>) -> Self {
+        let mut inputs = HashMap::new();
+        for (key, hint) in PRIVATE {
+            inputs.insert(key, field(hint, "", true, window, cx));
+        }
+        for (key, hint, value) in [
+            ("member", "新账号用户名", ""),
+            ("user", "用户名", &c.username),
+            ("name", "设备名称", std::env::consts::OS),
+        ] {
+            inputs.insert(key, field(hint, value, false, window, cx));
+        }
+        let now = Instant::now();
+        Self {
+            inputs,
+            locked: c.secure,
+            pending: false,
+            next: now,
+            activity: now,
+            tick: now,
+            active: false,
+            status: if c.paused.contains(&c.vault_path) {
+                "同步已暂停"
+            } else if c.linked.contains_key(&c.vault_path) {
+                "等待同步"
+            } else {
+                "本地笔记"
+            }
+            .into(),
+            running: None,
+            code: None,
+            devices: Default::default(),
+            message: String::new(),
+            menu: "",
+            failures: 0,
+            dirty_during_sync: false,
+            quitting: None,
+        }
+    }
+    pub(super) fn input(&self, key: &str) -> impl IntoElement + use<> {
+        Input::new(&self.inputs[key])
+            .small()
+            .when(PRIVATE.iter().any(|(k, _)| *k == key), |s| s.mask_toggle())
+    }
+    fn button(
+        &self,
+        label: &'static str,
+        cmd: Cmd,
+        main: bool,
+        cx: &mut Context<MyNoteApp>,
+    ) -> impl IntoElement + use<> {
+        action_btn(label, label, main).on_click(
+            cx.listener(move |this, _, window, cx| this.dispatch_security(cmd.clone(), window, cx)),
+        )
+    }
+    pub fn local_change(&mut self, config: &AppConfig) {
+        if config.username.is_empty()
+            || !config.linked.contains_key(&config.vault_path)
+            || config.paused.contains(&config.vault_path)
+        {
+            return;
+        }
+        self.dirty_during_sync = true;
+        self.next = Instant::now() + Duration::from_secs(3);
+        if self.failures == 0 && !self.status.contains("冲突副本") {
+            self.status = "待同步".into();
+        }
+    }
+    pub fn short_status(&self) -> &'static str {
+        let s = self.status.as_str();
+        if s.contains("重新登录") || s.contains("请先登录") {
+            "请登录"
+        } else if s.contains("批量删除") {
+            "待确认"
+        } else if s.starts_with("同步失败") {
+            "同步失败"
+        } else if s.contains("冲突副本") {
+            "有冲突"
+        } else if s.starts_with("等待解锁") {
+            "等待解锁"
+        } else if s.starts_with("同步已暂停") {
+            "已暂停"
+        } else if s.starts_with("正在同步") {
+            "同步中"
+        } else if s.starts_with("已同步") {
+            "已同步"
+        } else if s == "本地笔记" {
+            "本地笔记"
+        } else {
+            "待同步"
+        }
+    }
+    pub fn exclusive(&self) -> bool {
+        self.running.as_ref().is_some_and(|(cmd, _)| {
+            matches!(
+                cmd,
+                Cmd::Switch
+                    | Cmd::Login
+                    | Cmd::Logout
+                    | Cmd::RestoreCopy(_)
+                    | Cmd::Unlock
+                    | Cmd::Recover
+            )
+        })
+    }
+}
+
+impl MyNoteApp {
+    pub(super) fn dispatch_security(
+        &mut self,
+        cmd: Cmd,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.guard.running.is_some() || self.backup.busy() {
+            self.guard.message = "后台任务尚未完成，请稍后重试".into();
+            cx.notify();
+            return;
+        }
+        if !self.guard.locked {
+            self.flush_save_sync(cx);
+            if self.saving {
+                return;
+            }
+        } else if self.saving && !matches!(cmd, Cmd::Unlock | Cmd::Recover) {
+            return;
+        }
+        let mut folder = Default::default();
+        if matches!(cmd, Cmd::Switch | Cmd::RestoreCopy(_)) {
+            let Some(p) = rfd::FileDialog::new()
+                .set_title(if matches!(cmd, Cmd::Switch) {
+                    "选择已有库"
+                } else {
+                    "选择独立空目录"
+                })
+                .pick_folder()
+            else {
+                return;
+            };
+            folder = p;
+        }
+        let read = |k: &str| self.guard.inputs[k].read(cx).value().to_string();
+        let secret = |k: &str| {
+            Zeroizing::new(if matches!(cmd, Cmd::Sync(_)) {
+                String::new()
+            } else {
+                read(k)
+            })
+        };
+        let f = Form {
+            user: read("user").trim().into(),
+            name: read("name"),
+            account: secret(if matches!(cmd, Cmd::AccountPassword | Cmd::AddMember) {
+                "replacement"
+            } else {
+                "account"
+            }),
+            password: secret(if matches!(cmd, Cmd::AccountPassword) {
+                "account"
+            } else {
+                "pass"
+            }),
+            member: read("member").trim().into(),
+            new: secret("new"),
+            folder,
+        };
+        if !matches!(cmd, Cmd::Sync(_) | Cmd::Devices | Cmd::Pause) {
+            for (key, hint) in PRIVATE {
+                self.guard
+                    .inputs
+                    .insert(key, field(hint, "", true, window, cx));
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        self.guard.running = Some((cmd.clone(), rx));
+        let backend = self.backend.clone();
+        if matches!(cmd, Cmd::Sync(_)) {
+            self.guard.dirty_during_sync = false;
+            self.guard.status = "正在同步…".into();
+        }
+        std::thread::spawn(move || {
+            let _ = tx.send(backend.execute(cmd, f));
+        });
+        cx.notify()
+    }
+    pub fn start_exit_sync(&mut self, cx: &mut Context<Self>) {
+        if self.guard.running.is_none()
+            && !self.config.username.is_empty()
+            && self.config.linked.contains_key(&self.config.vault_path)
+            && !self.config.paused.contains(&self.config.vault_path)
+        {
+            let backend = self.backend.clone();
+            let (tx, rx) = mpsc::channel();
+            self.guard.running = Some((Cmd::Sync(false), rx));
+            std::thread::spawn(move || {
+                let _ = tx.send(backend.execute(Cmd::Sync(false), Default::default()));
+            });
+        }
+        if self.guard.running.is_some() {
+            self.guard.quitting = Some(Instant::now());
+            cx.notify();
+        } else {
+            self.close_backup(true, cx);
+        }
+    }
+    pub fn lock_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.config.local_path.is_some() {
+            return;
+        }
+        self.clear_view(window, cx)
+    }
+    fn clear_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.config.secure || self.guard.locked {
+            return;
+        }
+        self.flush_save_sync(cx);
+        self.backend.vault.read().unwrap().lock();
+        self.backend.vault_signal("vault_locked");
+        self.backend.api_log.write().unwrap().clear();
+        self.guard.locked = true;
+        self.guard.pending = false;
+        if self.saving {
+            self.guard.message = "保存失败，草稿暂存在内存。请解锁重试。".into();
+        } else {
+            // Drop editor entities, subscriptions, previews, undo stacks and passwords together.
+            let mut fresh = Self::new(self.backend.clone(), window, cx);
+            fresh.guard.running = self.guard.running.take();
+            fresh.guard.quitting = self.guard.quitting.take();
+            if self.backup.busy() {
+                std::mem::swap(&mut fresh.backup, &mut self.backup);
+            }
+            *self = fresh;
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+    pub fn poll_security(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let gap = now.duration_since(self.guard.tick);
+        self.guard.tick = now;
+        let active = window.is_window_active();
+        if active && !self.guard.active {
+            self.guard.next = now;
+        }
+        self.guard.active = active;
+        if let Some((cmd, rx)) = &self.guard.running {
+            let res = match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!("后台任务中断"))),
+                _ => None,
+            };
+            if let Some(res) = res {
+                let sync = matches!(cmd, Cmd::Sync(_) | Cmd::Acknowledge);
+                let account_switch = matches!(cmd, Cmd::Login | Cmd::Logout);
+                let close_menu = matches!(cmd, Cmd::AddMember | Cmd::AccountPassword);
+                let logged_out = matches!(cmd, Cmd::Logout);
+                let restore = matches!(cmd, Cmd::RestoreCopy(_));
+                self.guard.running = None;
+                self.config = self.backend.config.read().unwrap().clone();
+                match res {
+                    Ok(mut result) => {
+                        if close_menu {
+                            self.guard.menu = "";
+                        }
+                        if result.switched {
+                            *self = Self::new(self.backend.clone(), window, cx);
+                            self.guard.locked = self.backend.vault.read().unwrap().locked();
+                            if logged_out && !self.guard.locked {
+                                self.show_toast(result.message.clone(), false, cx);
+                            } else if !account_switch && !self.guard.locked {
+                                self.open_settings(
+                                    if restore {
+                                        SettingsTab::Backup
+                                    } else {
+                                        SettingsTab::Storage
+                                    },
+                                    cx,
+                                );
+                            }
+                        }
+                        if !sync && !self.guard.locked {
+                            if self.config.paused.contains(&self.config.vault_path) {
+                                self.guard.status = "同步已暂停".into();
+                            } else if self.config.username.is_empty() {
+                                self.guard.status = "本地笔记".into();
+                            }
+                        }
+                        if let Some(code) = result.code.take() {
+                            self.guard.code = Some(Zeroizing::new(code));
+                            self.open_settings(SettingsTab::Backup, cx);
+                        }
+                        if let Some(list) = result.devices.take() {
+                            self.guard.devices = list;
+                        }
+                        if sync {
+                            self.guard.status = result.message;
+                            self.guard.failures = 0;
+                        } else {
+                            self.guard.message = result.message;
+                            self.guard.next = now;
+                            self.guard.activity = now;
+                        }
+                        if result.refresh {
+                            self.guard.locked = self.backend.vault.read().unwrap().locked();
+                            if !self.guard.locked && !self.saving {
+                                let id = self.active_note.as_ref().map(|n| n.id.clone());
+                                self.refresh_vault_data(cx);
+                                self.select_note(
+                                    id.filter(|i| self.notes.iter().any(|n| &n.id == i))
+                                        .or_else(|| self.notes.first().map(|n| n.id.clone())),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let text = e.to_string();
+                        if self.config.local_path.is_some()
+                            && !self.guard.locked
+                            && matches!(text.as_str(), "需要重新登录" | "请先登录")
+                        {
+                            self.flush_save_sync(cx);
+                            if !self.saving {
+                                self.clear_view(window, cx);
+                                if let Some(id) = self.config.linked.get(&self.config.vault_path) {
+                                    let _ = mynote_core::credentials::store(
+                                        &format!("cache-{id}"),
+                                        b"revoked",
+                                    );
+                                }
+                                self.guard.status = "需要重新登录".into();
+                                self.guard.message = "登录已失效，请重新输入密码。".into();
+                                cx.notify();
+                                return;
+                            }
+                        }
+                        if sync {
+                            // Pull may have committed locally before a later upload failed.
+                            if !self.saving && !self.guard.locked {
+                                let id = self.active_note.as_ref().map(|n| n.id.clone());
+                                self.refresh_vault_data(cx);
+                                if let Some(id) = id {
+                                    let changed = self.active_note.as_ref().is_some_and(|old| {
+                                        let v = self.backend.vault.read().unwrap();
+                                        let fresh = if self.is_trash_view() {
+                                            v.get_trash_note(&id)
+                                        } else {
+                                            v.get_note(&id)
+                                        };
+                                        fresh.map_or(true, |n| {
+                                            n.updated != old.updated
+                                                || n.rel_path != old.rel_path
+                                                || n.encrypted != old.encrypted
+                                        })
+                                    });
+                                    if changed {
+                                        self.select_note(Some(id), window, cx);
+                                    }
+                                }
+                            }
+                            self.guard.status = format!("同步失败 · {e}");
+                            self.guard.failures = (self.guard.failures + 1).min(6);
+                        } else {
+                            self.guard.message = e.to_string();
+                            if restore || !account_switch {
+                                self.show_toast(e.to_string(), true, cx);
+                            }
+                        }
+                    }
+                }
+                if sync && self.guard.dirty_during_sync && self.guard.failures == 0 {
+                    if self.guard.status == "已同步" {
+                        self.guard.status = "待同步".into();
+                    }
+                    // Keep the debounce deadline from the newer edit.
+                } else if sync {
+                    self.guard.next = now
+                        + Duration::from_secs(if self.guard.failures > 0 {
+                            5 << self.guard.failures
+                        } else if active {
+                            30
+                        } else {
+                            120
+                        });
+                }
+                cx.notify();
+            }
+        }
+        if self.config.local_path.is_none() && self.config.secure && !self.guard.locked {
+            let idle = self.config.lock_minutes;
+            if self.guard.pending
+                || gap.as_secs() > 5
+                || (idle > 0 && self.guard.activity.elapsed().as_secs() >= idle as u64 * 60)
+                || session_locked()
+            {
+                self.lock_vault(window, cx);
+                return;
+            }
+        }
+        if let Some(start) = self.guard.quitting {
+            if self.guard.running.is_none() || start.elapsed().as_secs() >= 10 {
+                self.guard.quitting = None;
+                self.close_backup(true, cx);
+            }
+            return;
+        }
+        if now >= self.guard.next
+            && self.guard.running.is_none()
+            && !self.saving
+            && !(self.guard.locked && self.config.local_path.is_some())
+            && !self.backup.busy()
+            && !self.config.username.is_empty()
+            && self.config.linked.contains_key(&self.config.vault_path)
+            && !self.config.paused.contains(&self.config.vault_path)
+        {
+            self.dispatch_security(Cmd::Sync(false), window, cx);
+        }
+    }
+
+    pub fn recovery_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let code = self.guard.code.as_ref()?.to_string();
+        Some(
+            v_flex()
+                .gap(px(8.))
+                .child(section_h3("新库恢复密钥 · 请离线保存"))
+                .child(code.clone())
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .child(
+                            action_btn("copy-code", "复制恢复密钥", true).on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.copy_str(code.clone(), "已复制，请离线保存", cx)
+                                },
+                            )),
+                        )
+                        .child(
+                            action_btn("forget-code", "已保存", false).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.guard.code = None;
+                                    cx.notify()
+                                },
+                            )),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+    pub fn account_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let g = &self.guard;
+        let row = || h_flex().gap(px(8.)).flex_wrap().items_center();
+        let cloud = self.config.local_path.is_some();
+        let paused = self.config.paused.contains(&self.config.vault_path);
+        let retry =
+            cloud && (g.locked || g.status.contains("重新登录") || g.status.contains("请先登录"));
+        let mut p = v_flex().gap(px(14.)).w_full();
+        if !cloud || retry {
+            p = p
+                .child(section_h3(if retry {
+                    "请重新登录"
+                } else {
+                    "登录 MyNote"
+                }))
+                .child(section_hint(if retry {
+                    "重新登录后继续同步这台设备上的修改。"
+                } else {
+                    "登录后自动同步云端笔记。本地笔记不会上传。"
+                }))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .max_w(px(360.))
+                        .gap(px(10.))
+                        .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                            if ev.keystroke.key == "enter" && this.guard.running.is_none() {
+                                cx.stop_propagation();
+                                this.dispatch_security(Cmd::Login, window, cx);
+                            }
+                        }))
+                        .child(Input::new(&g.inputs["user"]))
+                        .child(Input::new(&g.inputs["account"]).mask_toggle()),
+                )
+                .child(
+                    row()
+                        .child(g.button("登录", Cmd::Login, true, cx))
+                        .when(retry || (!self.config.username.is_empty() && !cloud), |r| {
+                            r.child(g.button("退出账号", Cmd::Logout, false, cx))
+                        }),
+                );
+            if !g.message.is_empty() {
+                p = p.child(section_hint(&g.message));
+            }
+            return p;
+        }
+        let menu = |key: &'static str, label: &'static str, cx: &mut Context<Self>| {
+            action_btn(key, label, false).on_click(cx.listener(move |this, _, window, cx| {
+                this.guard.menu = if this.guard.menu == key { "" } else { key };
+                this.guard.message.clear();
+                for (k, h) in PRIVATE {
+                    this.guard.inputs.insert(k, field(h, "", true, window, cx));
+                }
+                if this.guard.menu == "devices" {
+                    this.dispatch_security(Cmd::Devices, window, cx);
+                }
+                cx.notify();
+            }))
+        };
+        let status = if paused {
+            "同步已暂停"
+        } else {
+            g.status.as_str()
+        };
+        p = p
+            .child(
+                v_flex()
+                    .w_full()
+                    .rounded(px(10.))
+                    .p(px(16.))
+                    .bg(t::bg2())
+                    .gap(px(10.))
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(section_h3(&self.config.username))
+                            .child(g.button("退出账号", Cmd::Logout, false, cx)),
+                    )
+                    .child(
+                        row()
+                            .child(
+                                div()
+                                    .size(px(7.))
+                                    .rounded(px(8.))
+                                    .bg(if status == "已同步" {
+                                        t::teal()
+                                    } else {
+                                        t::amber()
+                                    }),
+                            )
+                            .child(section_hint(status)),
+                    )
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(section_hint(&format!("云端笔记  {} 篇", self.notes.len())))
+                            .child(if paused {
+                                g.button("确认恢复同步", Cmd::Pause, true, cx)
+                            } else {
+                                g.button("立即同步", Cmd::Sync(false), true, cx)
+                            }),
+                    ),
+            )
+            .child(
+                row()
+                    .child(menu("devices", "已登录设备", cx))
+                    .child(menu("password", "修改密码", cx))
+                    .when(self.config.account_owner, |r| {
+                        r.child(menu("member", "创建账号", cx))
+                    }),
+            );
+        if g.menu == "member" || g.menu == "password" {
+            let member = g.menu == "member";
+            p = p.child(
+                v_flex()
+                    .gap(px(10.))
+                    .max_w(px(360.))
+                    .child(section_h3(if member {
+                        "创建独立账号"
+                    } else {
+                        "修改账号密码"
+                    }))
+                    .when(member, |r| r.child(g.input("member")))
+                    .when(!member, |r| {
+                        r.child(section_hint("请输入当前密码和新密码。"))
+                            .child(g.input("account"))
+                    })
+                    .child(g.input("replacement"))
+                    .child(row().child(if member {
+                        g.button("确认创建", Cmd::AddMember, true, cx)
+                    } else {
+                        g.button("保存新密码", Cmd::AccountPassword, true, cx)
+                    })),
+            );
+        }
+        if !g.message.is_empty() {
+            p = p.child(section_hint(&g.message));
+        }
+        if g.status.contains("批量删除") {
+            p = p.child(row().child(g.button("确认同步批量删除", Cmd::Sync(true), false, cx)));
+        }
+        if g.status.contains("请查看冲突") {
+            p = p.child(row().child(g.button("保留全部副本", Cmd::Acknowledge, false, cx)));
+        }
+        for (i, n) in self
+            .notes
+            .iter()
+            .filter(|n| n.title.contains("（冲突副本）"))
+            .enumerate()
+        {
+            let id = n.id.clone();
+            p = p.child(row().child(n.title.clone()).child(
+                action_btn(("conflict-note", i), "查看副本", false).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.close_overlay(cx);
+                        this.view = "all".into();
+                        this.select_note(Some(id.clone()), window, cx);
+                    },
+                )),
+            ));
+        }
+        if g.menu != "devices" {
+            return p;
+        }
+        p = p.child(
+            row()
+                .child(g.button("刷新设备", Cmd::Devices, false, cx))
+                .child(g.button("退出其他设备", Cmd::Revoke("others".into()), false, cx)),
+        );
+        for (i, d) in g.devices.1.iter().enumerate() {
+            let id = d["device"].as_str().unwrap_or_default().to_owned();
+            let this_device = id == g.devices.0;
+            p =
+                p.child(
+                    row()
+                        .child(format!(
+                            "{}{} · {}",
+                            d["name"].as_str().unwrap_or_default(),
+                            if this_device { "（本机）" } else { "" },
+                            fmt_date(d["last"].as_i64().unwrap_or_default().saturating_mul(1000))
+                        ))
+                        .when(!this_device, |r| {
+                            r.child(action_btn(("revoke", i), "移除设备", false).on_click(
+                                cx.listener(move |this, _, w, cx| {
+                                    this.dispatch_security(Cmd::Revoke(id.clone()), w, cx)
+                                }),
+                            ))
+                        }),
+                );
+        }
+        p
+    }
+    pub fn lock_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .size_full()
+            .bg(t::bg0())
+            .text_color(t::fg())
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w(px(392.))
+                    .p(px(24.))
+                    .bg(t::bg1())
+                    .rounded(px(15.))
+                    .gap(px(12.))
+                    .child(if self.config.local_path.is_some() {
+                        self.account_panel(cx).into_any_element()
+                    } else {
+                        let g = &self.guard;
+                        v_flex()
+                            .gap(px(12.))
+                            .child(section_h3("解锁已有笔记库"))
+                            .child(section_hint(&g.message))
+                            .child(g.input("pass"))
+                            .child(
+                                h_flex()
+                                    .gap(px(8.))
+                                    .child(g.button("解锁", Cmd::Unlock, true, cx))
+                                    .child(g.button("切换笔记库", Cmd::Switch, false, cx)),
+                            )
+                            .child(g.input("new"))
+                            .child(g.button("使用恢复密钥", Cmd::Recover, false, cx))
+                            .into_any_element()
+                    }),
+            )
+            .into_any_element()
+    }
+}
+#[cfg(windows)]
+fn session_locked() -> bool {
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        CloseDesktop, DESKTOP_READOBJECTS, OpenInputDesktop,
+    };
+    unsafe {
+        let d = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if d.is_null() {
+            return true;
+        }
+        CloseDesktop(d);
+        false
+    }
+}
+#[cfg(target_os = "macos")]
+fn session_locked() -> bool {
+    crate::backend::mac::take_lock()
+}
+#[cfg(not(any(windows, target_os = "macos")))]
+fn session_locked() -> bool {
+    false
+}

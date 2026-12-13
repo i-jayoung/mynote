@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#282c38"/>
+      <stop offset="100%" stop-color="#15171e"/>
+    </linearGradient>
+    <linearGradient id="pageGrad" x1="16" y1="12" x2="48" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f5cf86"/>
+      <stop offset="55%" stop-color="#e3b25f"/>
+      <stop offset="100%" stop-color="#c9913b"/>
+    </linearGradient>
+    <linearGradient id="foldGrad" x1="36" y1="12" x2="48" y2="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a87628"/>
+      <stop offset="100%" stop-color="#875c1b"/>
+    </linearGradient>
+  </defs>
+  <!-- Dark rounded squircle base with subtle amber rim -->
+  <rect x="3" y="3" width="58" height="58" rx="15" fill="url(#bgGrad)" stroke="#e3b25f" stroke-opacity="0.45" stroke-width="2"/>
+  <!-- Folded golden-amber Markdown note sheet -->
+  <path d="M20 13 H38 L48 23 V47 C48 49.2 46.2 51 44 51 H20 C17.8 51 16 49.2 16 47 V17 C16 14.8 17.8 13 20 13 Z" fill="url(#pageGrad)"/>
+  <!-- Dog-ear folded corner -->
+  <path d="M38 13 V20 C38 21.7 39.3 23 41 23 H48 L38 13 Z" fill="url(#foldGrad)"/>
+  <!-- Crisp minimalist note lines -->
+  <rect x="22" y="29" width="16" height="3.2" rx="1.6" fill="#181a21" fill-opacity="0.82"/>
+  <rect x="22" y="36" width="20" height="3.2" rx="1.6" fill="#181a21" fill-opacity="0.68"/>
+  <rect x="22" y="43" width="12" height="3.2" rx="1.6" fill="#181a21" fill-opacity="0.52"/>
+  <!-- Subtle teal AI spark accent dot -->
+  <circle cx="42" cy="44.6" r="2.6" fill="#6fc3b2"/>
+</svg>

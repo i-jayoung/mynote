@@ -1,0 +1,119 @@
+//! Reusable micro-components, easing curves, and date/time formatting helpers.
+
+use crate::theme as t;
+use chrono::{Local, TimeZone};
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    div, px, InteractiveElement, IntoElement, ParentElement, Stateful, StatefulInteractiveElement,
+    Styled,
+};
+
+pub fn ease_out_cubic(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(3)
+}
+
+pub fn kbd_chip(text: &str) -> impl IntoElement {
+    div()
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .bg(t::bg1())
+        .border_1()
+        .border_color(t::line2())
+        .text_size(px(10.5))
+        .text_color(t::fg3())
+        .child(text.to_string())
+}
+
+pub fn section_h3(text: &str) -> impl IntoElement {
+    div()
+        .text_size(px(13.5))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(t::fg())
+        .child(text.to_string())
+}
+
+pub fn section_hint(text: &str) -> impl IntoElement {
+    div()
+        .text_size(px(12.))
+        .text_color(t::fg3())
+        .child(text.to_string())
+}
+
+pub fn code_box(text: String) -> impl IntoElement {
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .p(px(12.))
+        .rounded(px(8.))
+        .bg(t::bg0())
+        .border_1()
+        .border_color(t::line())
+        .overflow_hidden()
+        .text_size(px(11.5))
+        .line_height(px(18.))
+        .text_color(t::fg2())
+        .child(text)
+}
+
+pub fn action_btn(id: impl Into<gpui::ElementId>, label: &'static str, primary: bool) -> Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px(px(11.))
+        .py(px(5.))
+        .rounded(px(7.))
+        .text_size(px(12.))
+        .whitespace_nowrap()
+        .when(primary, |s| {
+            s.bg(t::amber())
+                .text_color(t::bg0())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .hover(|h| h.bg(t::amber_hover()))
+                .active(|a| a.bg(t::amber_active()))
+        })
+        .when(!primary, |s| {
+            s.bg(t::bg3())
+                .border_1()
+                .border_color(t::line2())
+                .text_color(t::fg())
+                .hover(|h| h.bg(t::bg4()).border_color(t::fg3()))
+                .active(|a| a.bg(t::bg2()))
+        })
+        .cursor_pointer()
+        .child(label)
+}
+
+pub fn fmt_hm(ms: i64) -> String {
+    Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map(|d| d.format("%H:%M").to_string())
+        .unwrap_or_default()
+}
+
+pub fn fmt_date(ms: i64) -> String {
+    Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map(|d| d.format("%Y年%m月%d日 %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+pub fn fmt_rel_time(ms: i64) -> String {
+    let now = chrono::Utc::now().timestamp_millis();
+    let diff = (now - ms).max(0);
+    if diff < 60_000 {
+        "刚刚".into()
+    } else if diff < 3_600_000 {
+        format!("{} 分钟前", diff / 60_000)
+    } else if diff < 86_400_000 {
+        format!("今天 {}", fmt_hm(ms))
+    } else {
+        Local
+            .timestamp_millis_opt(ms)
+            .single()
+            .map(|d| d.format("%m月%d日").to_string())
+            .unwrap_or_default()
+    }
+}

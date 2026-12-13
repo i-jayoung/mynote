@@ -1,0 +1,1508 @@
+use crate::crypto::{decrypt_note_body, encrypt_note_body, is_encrypted_payload};
+use crate::frontmatter::{Frontmatter, iso_to_ms, ms_to_iso, parse_markdown, serialize_markdown};
+use crate::models::{
+    CreateNoteInput, FolderInfo, Note, NoteSummary, SearchFilter, TagInfo, UpdateNoteInput,
+};
+use anyhow::{Context, Result, anyhow};
+use chrono::Utc;
+use rand::Rng;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use walkdir::WalkDir;
+
+const IGNORED_DIRS: &[&str] = &[".mynote", ".git", ".obsidian", "assets", "node_modules"];
+
+pub struct Vault {
+    pub(crate) root: PathBuf,
+    pub(crate) secure: Option<std::sync::Mutex<Option<crate::secure_vault::SecureStore>>>,
+}
+
+impl Vault {
+    pub fn open(root: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&root)
+            .with_context(|| format!("Failed to create vault dir: {}", root.display()))?;
+        if crate::secure_vault::is_secure(&root) {
+            return Ok(Self {
+                root,
+                secure: Some(std::sync::Mutex::new(None)),
+            });
+        }
+        let vault = Self { root, secure: None };
+        if !vault.root.join(".mynote/sync.json").exists() {
+            vault.ensure_seeded()?;
+        }
+        Ok(vault)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn ensure_seeded(&self) -> Result<()> {
+        let mut has_any = false;
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with('.') {
+                has_any = true;
+                break;
+            }
+        }
+        if has_any {
+            return Ok(());
+        }
+
+        for dir in ["收件箱", "工作", "读书"] {
+            let _ = fs::create_dir_all(self.root.join(dir));
+        }
+
+        let _ = self.create_note(CreateNoteInput {
+            title: Some("欢迎使用 MyNote".to_string()),
+            folder: Some("收件箱".to_string()),
+            pinned: Some(true),
+            source: Some("user".to_string()),
+            tags: Some(vec!["指南".to_string()]),
+            body: Some(
+                r#"MyNote 把每条笔记存成标准的 Markdown (`.md`) 文件，放在你指定的本地文件夹里。
+
+## 常用快捷键
+- `Ctrl N` 新建笔记
+- `Alt Q` 全局快速记录（应用在后台也能呼出）
+- `Alt E` 全局显示 / 隐藏窗口
+- `Ctrl K` 命令面板与全局搜索
+- `Ctrl E` 切换编辑 / 分栏 / 预览
+- `Ctrl \` 专注模式，`Esc` 退出
+- `Ctrl Shift S` 加密 / 锁定当前笔记
+- `Alt ↑` / `Alt ↓` 切换上一条 / 下一条笔记
+
+## 完整 Markdown 支持
+- [x] GFM 表格、任务列表、删除线、脚注[^1]
+- [x] 代码块语法高亮与一键复制
+- [x] 数学公式（KaTeX），例如行内 $E = mc^2$
+- [x] Mermaid 流程图与时序图
+- [ ] 在「设置 > AI 与 MCP」里一键接入 Claude / Cursor / Antigravity
+
+| 功能 | 说明 | 状态 |
+|---|---|---|
+| 本地 `.md` 存储 | 可随时更改文件夹，支持 Git / 网盘同步 | 已就绪 |
+| 文件夹管理 | 支持多级嵌套文件夹、新建、重命名、删除 | 已就绪 |
+| 本地 HTTP API | `127.0.0.1:7878` + Bearer Token + SSE | 已就绪 |
+| MCP Server & Skill | 让 AI 助手直接读写、整理你的笔记 | 已就绪 |
+
+$$
+\text{知识} = \int \text{记录} \, dt
+$$
+
+```mermaid
+flowchart LR
+  A[快捷键记录] --> B[(本地 .md 文件)]
+  C[AI / MCP / API] --> B
+  B --> D[实时同步到界面]
+```
+
+[^1]: 你可以在任何外部编辑器修改这些 `.md` 文件，MyNote 会自动监听并刷新。
+"#
+                .to_string(),
+            ),
+        });
+
+        let _ = self.create_note(CreateNoteInput {
+            title: Some("本地 API 与 MCP 接入说明".to_string()),
+            folder: Some("收件箱".to_string()),
+            pinned: Some(false),
+            source: Some("user".to_string()),
+            tags: Some(vec!["API".to_string(), "AI".to_string()]),
+            body: Some(
+                r###"MyNote 提供三种自动化接入方式，全部读写同一个本地笔记库：
+
+## 1. MCP Server（推荐给 AI 助手）
+打开左下角 **设置 → AI 与 MCP**，可以一键复制 Claude Desktop / Cursor / Antigravity 的 MCP 配置，也可以直接安装 MyNote Skill。
+
+## 2. 本地 HTTP API
+在设置中开启本地 API，将令牌放入当前终端的环境变量 `MYNOTE_TOKEN`。
+```bash
+curl -X POST http://127.0.0.1:7878/v1/notes \
+  -H "Authorization: Bearer $MYNOTE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"AI 每日摘要","folder":"收件箱","body":"## 今日重点\n- ..."}'
+```
+
+## 3. Streamable HTTP MCP 端点
+启用本地 API 后，MyNote 同时在 `http://127.0.0.1:7878/mcp` 提供 JSON-RPC MCP 接口，脚本和远程 Agent 也能直接调用。
+"###
+                .to_string(),
+            ),
+        });
+
+        Ok(())
+    }
+
+    pub fn list_notes(&self, filter: &SearchFilter) -> Result<Vec<NoteSummary>> {
+        let mut notes = self.scan_all_notes()?;
+        let q = filter
+            .query
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let folder_filter = filter.folder.as_deref().map(normalize_folder);
+        let tag_filter = filter.tag.as_deref().map(|s| s.trim().to_lowercase());
+        let source_filter = filter.source.as_deref();
+
+        notes.retain(|n| {
+            if let Some(p) = filter.pinned {
+                if n.pinned != p {
+                    return false;
+                }
+            }
+            if let Some(ref f) = folder_filter {
+                if !f.is_empty() && n.folder != *f && !n.folder.starts_with(&format!("{}/", f)) {
+                    return false;
+                }
+            }
+            if let Some(ref t) = tag_filter {
+                if !n.tags.iter().any(|nt| nt.to_lowercase() == *t) {
+                    return false;
+                }
+            }
+            if let Some(s) = source_filter {
+                if s == "api" {
+                    if n.source != "api" && n.source != "mcp" {
+                        return false;
+                    }
+                } else if n.source != s {
+                    return false;
+                }
+            }
+            if let Some(ref query) = q {
+                let hay = if n.encrypted {
+                    format!("{}\n{}\n{}", n.title, n.folder, n.tags.join(" ")).to_lowercase()
+                } else {
+                    format!(
+                        "{}\n{}\n{}\n{}",
+                        n.title,
+                        n.body,
+                        n.folder,
+                        n.tags.join(" ")
+                    )
+                    .to_lowercase()
+                };
+                if !hay.contains(query) {
+                    return false;
+                }
+            }
+            true
+        });
+
+        notes.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.updated.cmp(&a.updated))
+        });
+
+        if let Some(limit) = filter.limit {
+            notes.truncate(limit);
+        }
+
+        Ok(notes.iter().map(NoteSummary::from).collect())
+    }
+
+    pub fn get_note(&self, id_or_title: &str) -> Result<Note> {
+        let key = id_or_title.trim();
+        if key.is_empty() {
+            return Err(anyhow!("Note ID or title cannot be empty"));
+        }
+        let notes = self.scan_all_notes()?;
+        notes
+            .into_iter()
+            .find(|n| n.id == key || (!n.title.is_empty() && n.title.eq_ignore_ascii_case(key)))
+            .ok_or_else(|| anyhow!("Note not found: {}", key))
+    }
+
+    pub fn create_note(&self, input: CreateNoteInput) -> Result<Note> {
+        self.create_with_password(input, None)
+    }
+
+    pub fn create_with_password(
+        &self,
+        input: CreateNoteInput,
+        password: Option<&str>,
+    ) -> Result<Note> {
+        let now = Utc::now().timestamp_millis();
+        let id = new_id();
+        let title = input.title.unwrap_or_default().trim().to_string();
+        let folder = normalize_folder(input.folder.as_deref().unwrap_or("收件箱"));
+        let body = input.body.unwrap_or_default();
+        let pinned = input.pinned.unwrap_or(false);
+        let source = input.source.unwrap_or_else(|| "user".to_string());
+        let tags = clean_tags(input.tags.unwrap_or_default());
+
+        let dir = if folder.is_empty() {
+            self.root.clone()
+        } else {
+            self.safe_join(&folder)?
+        };
+        self.mkdir(&dir)?;
+
+        let file_path = self.unique_md_path(&dir, &title)?;
+        let fm = Frontmatter {
+            id: id.clone(),
+            title: title.clone(),
+            created: ms_to_iso(now),
+            updated: ms_to_iso(now),
+            pinned,
+            source: source.clone(),
+            tags: tags.clone(),
+            encrypted: password.is_some(),
+        };
+        let encoded = password.map(|p| encrypt_note_body(&body, p)).transpose()?;
+        self.write_markdown(
+            &file_path,
+            &serialize_markdown(&fm, encoded.as_deref().unwrap_or(&body)),
+        )?;
+
+        let rel_path = make_rel_path(&self.root, &file_path);
+        Ok(Note {
+            id,
+            title,
+            folder,
+            body,
+            pinned,
+            encrypted: password.is_some(),
+            source,
+            tags,
+            created: now,
+            updated: now,
+            file_path: file_path.to_string_lossy().to_string(),
+            rel_path,
+        })
+    }
+
+    pub fn update_note(&self, id: &str, input: UpdateNoteInput) -> Result<Note> {
+        let mut note = self.get_note(id)?;
+        if note.encrypted && (input.body.is_some() || input.append.is_some()) {
+            return Err(anyhow!(
+                "该笔记已加密，请先在客户端输入密码解锁后再修改正文"
+            ));
+        }
+        let old_path = PathBuf::from(&note.file_path);
+        let old_title = note.title.clone();
+        let old_folder = note.folder.clone();
+
+        if let Some(t) = input.title {
+            note.title = t.trim().to_string();
+        }
+        if let Some(b) = input.body {
+            note.body = b;
+        }
+        if let Some(app) = input.append {
+            if !note.body.is_empty() && !note.body.ends_with('\n') {
+                note.body.push('\n');
+            }
+            if !note.body.is_empty() {
+                note.body.push('\n');
+            }
+            note.body.push_str(&app);
+        }
+        if let Some(f) = input.folder {
+            note.folder = normalize_folder(&f);
+        }
+        if let Some(p) = input.pinned {
+            note.pinned = p;
+        }
+        if let Some(tags) = input.tags {
+            note.tags = clean_tags(tags);
+        }
+        note.updated = Utc::now().timestamp_millis();
+
+        let target_dir = if note.folder.is_empty() {
+            self.root.clone()
+        } else {
+            self.safe_join(&note.folder)?
+        };
+        self.mkdir(&target_dir)?;
+
+        let title_or_folder_changed = note.title != old_title || note.folder != old_folder;
+        let new_path = if title_or_folder_changed {
+            let candidate = target_dir.join(format!("{}.md", sanitize_filename(&note.title)));
+            if candidate == old_path {
+                old_path.clone()
+            } else {
+                self.unique_md_path(&target_dir, &note.title)?
+            }
+        } else {
+            old_path.clone()
+        };
+
+        let fm = Frontmatter {
+            id: note.id.clone(),
+            title: note.title.clone(),
+            created: ms_to_iso(note.created),
+            updated: ms_to_iso(note.updated),
+            pinned: note.pinned,
+            source: note.source.clone(),
+            tags: note.tags.clone(),
+            encrypted: note.encrypted,
+        };
+        self.write_updated(&old_path, &new_path, &serialize_markdown(&fm, &note.body))?;
+
+        if new_path != old_path && self.exists(&old_path)? {
+            self.move_or_drop(&old_path, None)?;
+        }
+
+        note.file_path = new_path.to_string_lossy().to_string();
+        note.rel_path = make_rel_path(&self.root, &new_path);
+        Ok(note)
+    }
+
+    /// Encrypts an existing plaintext note on disk with `password`.
+    pub fn encrypt_note(&self, id: &str, password: &str) -> Result<Note> {
+        let mut note = self.get_note(id)?;
+        if note.encrypted {
+            return Err(anyhow!("该笔记已经处于加密状态"));
+        }
+        let ciphertext = encrypt_note_body(&note.body, password)?;
+        note.encrypted = true;
+        note.body = ciphertext;
+        note.updated = Utc::now().timestamp_millis();
+
+        let fm = Frontmatter {
+            id: note.id.clone(),
+            title: note.title.clone(),
+            created: ms_to_iso(note.created),
+            updated: ms_to_iso(note.updated),
+            pinned: note.pinned,
+            source: note.source.clone(),
+            tags: note.tags.clone(),
+            encrypted: true,
+        };
+        self.write_markdown(
+            Path::new(&note.file_path),
+            &serialize_markdown(&fm, &note.body),
+        )?;
+        Ok(note)
+    }
+
+    /// Decrypts an encrypted note's body in memory using `password` without touching disk.
+    pub fn decrypt_note_content(&self, id: &str, password: &str, in_trash: bool) -> Result<Note> {
+        let mut note = if in_trash {
+            self.get_trash_note(id)?
+        } else {
+            self.get_note(id)?
+        };
+        if !note.encrypted {
+            return Ok(note);
+        }
+        note.body = decrypt_note_body(&note.body, password)?;
+        Ok(note)
+    }
+
+    /// Updates an encrypted note, re-encrypting its body with a fresh salt & nonce.
+    /// Returns the updated `Note` with plaintext body in memory (`encrypted: true`).
+    pub fn update_encrypted_note(
+        &self,
+        id: &str,
+        input: UpdateNoteInput,
+        password: &str,
+    ) -> Result<Note> {
+        let mut note = self.get_note(id)?;
+        if !note.encrypted {
+            return self.update_note(id, input);
+        }
+        // Verify password against existing stored ciphertext before overwriting
+        let mut plain_body = decrypt_note_body(&note.body, password)?;
+        let old_path = PathBuf::from(&note.file_path);
+        let old_title = note.title.clone();
+        let old_folder = note.folder.clone();
+
+        if let Some(t) = input.title {
+            note.title = t.trim().to_string();
+        }
+        if let Some(b) = input.body {
+            plain_body = b;
+        }
+        if let Some(app) = input.append {
+            if !plain_body.is_empty() && !plain_body.ends_with('\n') {
+                plain_body.push('\n');
+            }
+            if !plain_body.is_empty() {
+                plain_body.push('\n');
+            }
+            plain_body.push_str(&app);
+        }
+        if let Some(f) = input.folder {
+            note.folder = normalize_folder(&f);
+        }
+        if let Some(p) = input.pinned {
+            note.pinned = p;
+        }
+        if let Some(tags) = input.tags {
+            note.tags = clean_tags(tags);
+        }
+        note.updated = Utc::now().timestamp_millis();
+
+        let target_dir = if note.folder.is_empty() {
+            self.root.clone()
+        } else {
+            self.safe_join(&note.folder)?
+        };
+        self.mkdir(&target_dir)?;
+
+        let title_or_folder_changed = note.title != old_title || note.folder != old_folder;
+        let new_path = if title_or_folder_changed {
+            let candidate = target_dir.join(format!("{}.md", sanitize_filename(&note.title)));
+            if candidate == old_path {
+                old_path.clone()
+            } else {
+                self.unique_md_path(&target_dir, &note.title)?
+            }
+        } else {
+            old_path.clone()
+        };
+
+        let ciphertext = encrypt_note_body(&plain_body, password)?;
+        let fm = Frontmatter {
+            id: note.id.clone(),
+            title: note.title.clone(),
+            created: ms_to_iso(note.created),
+            updated: ms_to_iso(note.updated),
+            pinned: note.pinned,
+            source: note.source.clone(),
+            tags: note.tags.clone(),
+            encrypted: true,
+        };
+        self.write_updated(&old_path, &new_path, &serialize_markdown(&fm, &ciphertext))?;
+
+        if new_path != old_path && self.exists(&old_path)? {
+            self.move_or_drop(&old_path, None)?;
+        }
+
+        note.body = plain_body;
+        note.file_path = new_path.to_string_lossy().to_string();
+        note.rel_path = make_rel_path(&self.root, &new_path);
+        Ok(note)
+    }
+
+    /// Permanently removes encryption from a note after verifying `password`.
+    pub fn remove_note_encryption(&self, id: &str, password: &str) -> Result<Note> {
+        let mut note = self.get_note(id)?;
+        if !note.encrypted {
+            return Ok(note);
+        }
+        let plain_body = decrypt_note_body(&note.body, password)?;
+        note.encrypted = false;
+        note.body = plain_body;
+        note.updated = Utc::now().timestamp_millis();
+
+        let fm = Frontmatter {
+            id: note.id.clone(),
+            title: note.title.clone(),
+            created: ms_to_iso(note.created),
+            updated: ms_to_iso(note.updated),
+            pinned: note.pinned,
+            source: note.source.clone(),
+            tags: note.tags.clone(),
+            encrypted: false,
+        };
+        self.write_markdown(
+            Path::new(&note.file_path),
+            &serialize_markdown(&fm, &note.body),
+        )?;
+        Ok(note)
+    }
+
+    /// Changes the encryption password of an encrypted note.
+    pub fn change_note_password(
+        &self,
+        id: &str,
+        old_password: &str,
+        new_password: &str,
+    ) -> Result<Note> {
+        let mut note = self.get_note(id)?;
+        if !note.encrypted {
+            return Err(anyhow!("该笔记未加密"));
+        }
+        let plain_body = decrypt_note_body(&note.body, old_password)?;
+        let new_cipher = encrypt_note_body(&plain_body, new_password)?;
+        note.updated = Utc::now().timestamp_millis();
+
+        let fm = Frontmatter {
+            id: note.id.clone(),
+            title: note.title.clone(),
+            created: ms_to_iso(note.created),
+            updated: ms_to_iso(note.updated),
+            pinned: note.pinned,
+            source: note.source.clone(),
+            tags: note.tags.clone(),
+            encrypted: true,
+        };
+        self.write_markdown(
+            Path::new(&note.file_path),
+            &serialize_markdown(&fm, &new_cipher),
+        )?;
+        note.body = plain_body;
+        Ok(note)
+    }
+
+    pub fn delete_note(&self, id: &str) -> Result<Note> {
+        let note = self.get_note(id)?;
+        let path = PathBuf::from(&note.file_path);
+        if self.exists(&path)? {
+            let trash_dir = if note.folder.is_empty() {
+                self.root.join(".trash")
+            } else {
+                self.root.join(".trash").join(&note.folder)
+            };
+            self.mkdir(&trash_dir)?;
+            let dst = self.unique_md_path(&trash_dir, &note.title)?;
+            self.move_or_drop(&path, Some(&dst))?;
+        }
+        Ok(note)
+    }
+
+    pub fn list_trash(&self) -> Result<Vec<NoteSummary>> {
+        let mut notes = self.scan_trash_notes()?;
+        notes.sort_by(|a, b| b.updated.cmp(&a.updated));
+        Ok(notes.iter().map(NoteSummary::from).collect())
+    }
+
+    pub fn get_trash_note(&self, id: &str) -> Result<Note> {
+        let key = id.trim();
+        if key.is_empty() {
+            return Err(anyhow!("Trash note ID cannot be empty"));
+        }
+        self.scan_trash_notes()?
+            .into_iter()
+            .find(|n| n.id == key)
+            .ok_or_else(|| anyhow!("Trash note not found: {}", key))
+    }
+
+    pub fn restore_note(&self, id: &str) -> Result<Note> {
+        let mut note = self.get_trash_note(id)?;
+        let src = PathBuf::from(&note.file_path);
+        let target_dir = if note.folder.is_empty() {
+            self.root.clone()
+        } else {
+            self.safe_join(&note.folder)?
+        };
+        self.mkdir(&target_dir)?;
+        let dst = self.unique_md_path(&target_dir, &note.title)?;
+        self.move_or_drop(&src, Some(&dst))?;
+        note.file_path = dst.to_string_lossy().to_string();
+        note.rel_path = make_rel_path(&self.root, &dst);
+        Ok(note)
+    }
+
+    pub fn purge_note(&self, id: &str) -> Result<Note> {
+        let note = self.get_trash_note(id)?;
+        let path = PathBuf::from(&note.file_path);
+        if self.exists(&path)? {
+            self.move_or_drop(&path, None)?;
+        }
+        Ok(note)
+    }
+
+    pub fn empty_trash(&self) -> Result<usize> {
+        let notes = self.scan_trash_notes()?;
+        let count = notes.len();
+        let trash_root = self.root.join(".trash");
+        if self.exists(&trash_root)? {
+            self.move_or_drop(&trash_root, None)?;
+        }
+        Ok(count)
+    }
+
+    fn scan_trash_notes(&self) -> Result<Vec<Note>> {
+        let trash_root = self.root.join(".trash");
+        if self.secure() {
+            return self.virtual_notes(true);
+        }
+        if !trash_root.exists() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for entry in WalkDir::new(&trash_root).min_depth(1).into_iter().flatten() {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if !entry
+                .path()
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("md"))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if let Ok(mut note) = self.read_note_file(entry.path()) {
+                let rel = make_rel_path(&trash_root, entry.path());
+                note.folder = parent_folder(&rel);
+                note.rel_path = rel;
+                out.push(note);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_folders(&self) -> Result<Vec<FolderInfo>> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut dirs: BTreeSet<String> = BTreeSet::new();
+
+        if self.secure() {
+            for (p, dir) in self.virtual_paths()? {
+                if p.starts_with('.') || p == "assets" || p.starts_with("assets/") {
+                    continue;
+                }
+                if dir {
+                    dirs.insert(p);
+                } else if p.to_lowercase().ends_with(".md") {
+                    *counts.entry(parent_folder(&p)).or_default() += 1;
+                }
+            }
+        } else {
+            for entry in WalkDir::new(&self.root)
+                .min_depth(1)
+                .into_iter()
+                .filter_entry(|e| {
+                    let name = e.file_name().to_string_lossy();
+                    !name.starts_with('.') && !IGNORED_DIRS.contains(&name.as_ref())
+                })
+            {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(_) => continue,
+                };
+                let rel = make_rel_path(&self.root, entry.path());
+                if entry.file_type().is_dir() {
+                    dirs.insert(rel);
+                } else if entry.file_type().is_file()
+                    && entry
+                        .path()
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("md"))
+                        .unwrap_or(false)
+                {
+                    let folder = parent_folder(&rel);
+                    if !folder.is_empty() {
+                        dirs.insert(folder.clone());
+                        *counts.entry(folder).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        let mut list: Vec<FolderInfo> = dirs
+            .into_iter()
+            .map(|path| {
+                let parts: Vec<&str> = path.split('/').collect();
+                let name = parts.last().copied().unwrap_or("").to_string();
+                let depth = parts.len().saturating_sub(1);
+                let parent = if parts.len() > 1 {
+                    Some(parts[..parts.len() - 1].join("/"))
+                } else {
+                    None
+                };
+                let direct_or_child_count: usize = counts
+                    .iter()
+                    .filter(|(k, _)| *k == &path || k.starts_with(&format!("{}/", path)))
+                    .map(|(_, v)| *v)
+                    .sum();
+                FolderInfo {
+                    path,
+                    name,
+                    parent,
+                    depth,
+                    note_count: direct_or_child_count,
+                }
+            })
+            .collect();
+
+        // Keep "收件箱" and its subfolders first if present
+        list.sort_by(|a, b| {
+            let a_inbox = a.path == "收件箱" || a.path.starts_with("收件箱/");
+            let b_inbox = b.path == "收件箱" || b.path.starts_with("收件箱/");
+            b_inbox.cmp(&a_inbox).then_with(|| a.path.cmp(&b.path))
+        });
+        Ok(list)
+    }
+
+    pub fn create_folder(&self, folder_path: &str) -> Result<FolderInfo> {
+        let norm = normalize_folder(folder_path);
+        if norm.is_empty() {
+            return Err(anyhow!("文件夹名称不能为空"));
+        }
+        let target = self.safe_join(&norm)?;
+        if self.exists(&target)? {
+            return Err(anyhow!("文件夹「{}」已存在", norm));
+        }
+        self.mkdir(&target)?;
+        let parts: Vec<&str> = norm.split('/').collect();
+        Ok(FolderInfo {
+            name: parts.last().copied().unwrap_or("").to_string(),
+            parent: if parts.len() > 1 {
+                Some(parts[..parts.len() - 1].join("/"))
+            } else {
+                None
+            },
+            depth: parts.len().saturating_sub(1),
+            path: norm,
+            note_count: 0,
+        })
+    }
+
+    pub fn rename_folder(&self, old_path: &str, new_path: &str) -> Result<String> {
+        let old_norm = normalize_folder(old_path);
+        let new_norm = normalize_folder(new_path);
+        if old_norm.is_empty() || new_norm.is_empty() {
+            return Err(anyhow!("Folder path cannot be empty"));
+        }
+        let src = self.safe_join(&old_norm)?;
+        let dst = self.safe_join(&new_norm)?;
+        if !self.exists(&src)? {
+            return Err(anyhow!("Folder not found: {}", old_norm));
+        }
+        if self.exists(&dst)? {
+            return Err(anyhow!("Target folder already exists: {}", new_norm));
+        }
+        if let Some(parent) = dst.parent() {
+            self.mkdir(parent)?;
+        }
+        anyhow::ensure!(!dst.starts_with(&src), "不能移入子目录");
+        self.move_or_drop(&src, Some(&dst))?;
+        Ok(new_norm)
+    }
+
+    pub fn delete_folder(&self, folder_path: &str) -> Result<()> {
+        let norm = normalize_folder(folder_path);
+        if norm.is_empty() {
+            return Err(anyhow!("Cannot delete vault root"));
+        }
+        let target = self.safe_join(&norm)?;
+        if !self.exists(&target)? {
+            return Err(anyhow!("Folder not found: {}", norm));
+        }
+        if self.secure() {
+            return self.move_or_drop(&target, None);
+        }
+        if trash::delete(&target).is_err() {
+            fs::remove_dir_all(&target)?;
+        }
+        Ok(())
+    }
+
+    pub fn list_tags(&self) -> Result<Vec<TagInfo>> {
+        let notes = self.scan_all_notes()?;
+        let mut map: BTreeMap<String, usize> = BTreeMap::new();
+        for n in notes {
+            for t in n.tags {
+                *map.entry(t).or_insert(0) += 1;
+            }
+        }
+        let mut list: Vec<TagInfo> = map
+            .into_iter()
+            .map(|(name, count)| TagInfo { name, count })
+            .collect();
+        list.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+        Ok(list)
+    }
+
+    pub fn rename_tag(&self, old_tag: &str, new_tag: &str) -> Result<usize> {
+        let old_clean = old_tag.trim().trim_start_matches('#');
+        let new_clean = new_tag.trim().trim_start_matches('#');
+        if old_clean.is_empty() || new_clean.is_empty() {
+            return Err(anyhow!("Tag name cannot be empty"));
+        }
+        let notes = self.scan_all_notes()?;
+        let mut count = 0usize;
+        for n in notes {
+            if n.tags.iter().any(|t| t.eq_ignore_ascii_case(old_clean)) {
+                let updated_tags: Vec<String> = n
+                    .tags
+                    .into_iter()
+                    .map(|t| {
+                        if t.eq_ignore_ascii_case(old_clean) {
+                            new_clean.to_string()
+                        } else {
+                            t
+                        }
+                    })
+                    .collect();
+                let _ = self.update_note(
+                    &n.id,
+                    UpdateNoteInput {
+                        tags: Some(updated_tags),
+                        ..Default::default()
+                    },
+                )?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn delete_tag(&self, tag: &str) -> Result<usize> {
+        let clean = tag.trim().trim_start_matches('#');
+        if clean.is_empty() {
+            return Ok(0);
+        }
+        let notes = self.scan_all_notes()?;
+        let mut count = 0usize;
+        for n in notes {
+            if n.tags.iter().any(|t| t.eq_ignore_ascii_case(clean)) {
+                let updated_tags: Vec<String> = n
+                    .tags
+                    .into_iter()
+                    .filter(|t| !t.eq_ignore_ascii_case(clean))
+                    .collect();
+                let _ = self.update_note(
+                    &n.id,
+                    UpdateNoteInput {
+                        tags: Some(updated_tags),
+                        ..Default::default()
+                    },
+                )?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn save_asset(&self, filename: &str, bytes: &[u8]) -> Result<String> {
+        let assets_dir = self.root.join("assets");
+        self.mkdir(&assets_dir)?;
+        let ext = Path::new(filename)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("png");
+        let name = format!(
+            "{}_{}.{}",
+            Utc::now().format("%Y%m%d_%H%M%S"),
+            &new_id()[..4],
+            ext
+        );
+        let dst = assets_dir.join(&name);
+        self.write_file(&dst, bytes)?;
+        Ok(format!("assets/{}", name))
+    }
+
+    fn scan_all_notes(&self) -> Result<Vec<Note>> {
+        if self.secure() {
+            return self.virtual_notes(false);
+        }
+        let mut out = Vec::new();
+        for entry in WalkDir::new(&self.root)
+            .min_depth(1)
+            .into_iter()
+            .filter_entry(|e| {
+                let name = e.file_name().to_string_lossy();
+                !name.starts_with('.') && !IGNORED_DIRS.contains(&name.as_ref())
+            })
+        {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if !entry
+                .path()
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("md"))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if let Ok(note) = self.read_note_file(entry.path()) {
+                out.push(note);
+            }
+        }
+        Ok(out)
+    }
+
+    fn virtual_notes(&self, trash: bool) -> Result<Vec<Note>> {
+        self.with_store(|store| {
+            let mut notes = vec![];
+            for (name, raw) in store.markdown(trash)? {
+                let mut n = self.decode_note(&self.root.join(&name), &raw, 0, 0)?;
+                if trash {
+                    n.rel_path = name[7..].to_string();
+                    n.folder = parent_folder(&n.rel_path);
+                }
+                notes.push(n);
+            }
+            Ok(notes)
+        })
+    }
+
+    fn write_markdown(&self, path: &Path, content: &str) -> Result<()> {
+        self.write_updated(path, path, content)
+    }
+    fn write_updated(&self, original: &Path, path: &Path, content: &str) -> Result<()> {
+        let mut merged = content.to_owned();
+        if let Ok(p) = self.vpath(original)
+            && let Ok(old) = self.bytes(&p)
+            && let Ok(raw) = String::from_utf8(old)
+        {
+            merged = crate::frontmatter::merge_fields(&raw, content);
+        }
+        self.write_file(path, merged.as_bytes())
+    }
+
+    fn unique_md_path(&self, dir: &Path, title: &str) -> Result<PathBuf> {
+        if !self.secure() {
+            return Ok(unique_md_path(dir, title));
+        }
+        let base = sanitize_filename(title);
+        for n in 1..10000 {
+            let p = dir.join(if n == 1 {
+                format!("{base}.md")
+            } else {
+                format!("{base} ({n}).md")
+            });
+            if !self.exists(&p)? {
+                return Ok(p);
+            }
+        }
+        Err(anyhow!("文件名冲突过多"))
+    }
+
+    fn read_note_file(&self, path: &Path) -> Result<Note> {
+        let raw = fs::read_to_string(path)?;
+        let meta = fs::metadata(path)?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or_else(|| Utc::now().timestamp_millis());
+        let ctime = meta
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(mtime);
+
+        self.decode_note(path, &raw, ctime, mtime)
+    }
+    fn decode_note(&self, path: &Path, raw: &str, ctime: i64, mtime: i64) -> Result<Note> {
+        let rel_path = make_rel_path(&self.root, path);
+        let folder = parent_folder(&rel_path);
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("无标题")
+            .to_string();
+
+        let (fm_opt, body) = parse_markdown(raw);
+        if let Some(fm) = fm_opt {
+            let encrypted = fm.encrypted || is_encrypted_payload(&body);
+            Ok(Note {
+                id: fm.id,
+                title: fm.title,
+                folder,
+                body,
+                pinned: fm.pinned,
+                encrypted,
+                source: fm.source,
+                tags: fm.tags,
+                created: iso_to_ms(&fm.created).unwrap_or(ctime),
+                updated: iso_to_ms(&fm.updated).unwrap_or(mtime),
+                file_path: path.to_string_lossy().to_string(),
+                rel_path,
+            })
+        } else {
+            // External plain .md without frontmatter — deterministic id from rel_path
+            let id = format!("ext_{:x}", fnv1a_hash(rel_path.as_bytes()));
+            let encrypted = is_encrypted_payload(&body);
+            Ok(Note {
+                id,
+                title: stem,
+                folder,
+                body,
+                pinned: false,
+                encrypted,
+                source: "user".to_string(),
+                tags: Vec::new(),
+                created: ctime,
+                updated: mtime,
+                file_path: path.to_string_lossy().to_string(),
+                rel_path,
+            })
+        }
+    }
+
+    fn safe_join(&self, rel: &str) -> Result<PathBuf> {
+        let mut p = self.root.clone();
+        for comp in Path::new(rel).components() {
+            match comp {
+                Component::Normal(seg) => {
+                    let s = seg.to_string_lossy();
+                    if s.starts_with('.') || IGNORED_DIRS.contains(&s.as_ref()) {
+                        return Err(anyhow!("Invalid folder segment: {}", s));
+                    }
+                    p.push(seg);
+                }
+                _ => return Err(anyhow!("Invalid path: {}", rel)),
+            }
+        }
+        Ok(p)
+    }
+}
+
+fn new_id() -> String {
+    const CHARS: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
+    let mut rng = rand::thread_rng();
+    let ts = Utc::now().timestamp_millis() as u64;
+    let mut out = format!("{:x}", ts);
+    for _ in 0..6 {
+        out.push(CHARS[rng.gen_range(0..CHARS.len())] as char);
+    }
+    out
+}
+
+fn fnv1a_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+pub fn normalize_folder(raw: &str) -> String {
+    raw.replace('\\', "/")
+        .split('/')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn clean_tags(tags: Vec<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for t in tags {
+        let c = t.trim().trim_start_matches('#').to_string();
+        if !c.is_empty() && seen.insert(c.to_lowercase()) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub fn sanitize_filename(title: &str) -> String {
+    let cleaned: String = title
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\n' | '\r' => '-',
+            _ => c,
+        })
+        .take(80)
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        "无标题".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn unique_md_path(dir: &Path, title: &str) -> PathBuf {
+    let base = sanitize_filename(title);
+    let first = dir.join(format!("{}.md", base));
+    if !first.exists() {
+        return first;
+    }
+    for i in 2..9999 {
+        let p = dir.join(format!("{} ({}).md", base, i));
+        if !p.exists() {
+            return p;
+        }
+    }
+    dir.join(format!("{}_{}.md", base, new_id()))
+}
+
+fn make_rel_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn parent_folder(rel: &str) -> String {
+    match rel.rfind('/') {
+        Some(idx) => rel[..idx].to_string(),
+        None => String::new(),
+    }
+}
+
+/// Summary of a completed vault directory migration.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MigrationReport {
+    pub same_path: bool,
+    pub moved_files: usize,
+    pub moved_dirs: usize,
+    pub renamed_conflicts: usize,
+    pub cleanup_incomplete: bool,
+}
+
+/// Holds verified migration state between Phase 1 (copy & verify) and Phase 3 (source cleanup).
+#[derive(Debug, Clone)]
+pub struct VaultMigrationState {
+    src_root: PathBuf,
+    migrated_files: Vec<PathBuf>,
+    migrated_dirs: Vec<PathBuf>,
+    pub report: MigrationReport,
+}
+
+impl VaultMigrationState {
+    /// Removes the migrated files and empty subdirectories from the old vault root.
+    /// Call only after the new vault has been opened and persisted in config.
+    pub fn cleanup_source(mut self) -> MigrationReport {
+        if self.report.same_path || !self.src_root.exists() {
+            return self.report;
+        }
+
+        for file in &self.migrated_files {
+            if file.exists() && fs::remove_file(file).is_err() {
+                self.report.cleanup_incomplete = true;
+            }
+        }
+
+        // Remove subdirectories bottom-up (deepest first).
+        let mut dirs = self.migrated_dirs;
+        dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+        for dir in &dirs {
+            if dir.exists() && fs::remove_dir(dir).is_err() {
+                self.report.cleanup_incomplete = true;
+            }
+        }
+
+        // Remove the old root itself if it is now completely empty (best-effort with short retries
+        // so Windows file watchers have time to release their directory handle).
+        if !self.report.cleanup_incomplete && self.src_root.exists() {
+            let is_empty = fs::read_dir(&self.src_root)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false);
+            if is_empty {
+                for attempt in 0..5 {
+                    if fs::remove_dir(&self.src_root).is_ok() {
+                        break;
+                    }
+                    if attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                    }
+                }
+            }
+        }
+
+        self.report
+    }
+}
+
+/// Resolves `path` to a canonical path even when leaf directories do not exist yet,
+/// so nested/overlapping path validation runs before creating any target directories.
+fn resolve_path_for_compare(path: &Path) -> Result<PathBuf> {
+    if path.exists() {
+        return fs::canonicalize(path).with_context(|| format!("无法访问目录：{}", path.display()));
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while !cur.exists() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    let mut base = if cur.exists() {
+        fs::canonicalize(cur).with_context(|| format!("无法访问目录：{}", cur.display()))?
+    } else {
+        cur.to_path_buf()
+    };
+    for seg in tail.into_iter().rev() {
+        base.push(seg);
+    }
+    Ok(base)
+}
+
+/// Phase 1 of vault migration: validates paths, copies all notes, folders, `.trash`, `assets`,
+/// and any other files from `src` to `dst` without overwriting conflicting files, and verifies
+/// copied byte lengths before anything in `src` is touched.
+pub fn copy_vault_contents(src: &Path, dst: &Path) -> Result<VaultMigrationState> {
+    if !src.exists() {
+        fs::create_dir_all(dst)
+            .with_context(|| format!("无法创建目标文件夹：{}", dst.display()))?;
+        return Ok(VaultMigrationState {
+            src_root: src.to_path_buf(),
+            migrated_files: Vec::new(),
+            migrated_dirs: Vec::new(),
+            report: MigrationReport::default(),
+        });
+    }
+
+    let src_canon = resolve_path_for_compare(src)?;
+    let dst_canon = resolve_path_for_compare(dst)?;
+
+    if src_canon == dst_canon {
+        return Ok(VaultMigrationState {
+            src_root: src.to_path_buf(),
+            migrated_files: Vec::new(),
+            migrated_dirs: Vec::new(),
+            report: MigrationReport {
+                same_path: true,
+                ..Default::default()
+            },
+        });
+    }
+    if dst_canon.starts_with(&src_canon) {
+        return Err(anyhow!("不能将存储位置迁移到当前笔记目录的子文件夹中"));
+    }
+    if src_canon.starts_with(&dst_canon) {
+        return Err(anyhow!(
+            "不能将存储位置迁移到当前笔记目录的上级目录中，请选择独立的文件夹"
+        ));
+    }
+
+    fs::create_dir_all(dst).with_context(|| format!("无法创建目标文件夹：{}", dst.display()))?;
+
+    // Verify target directory is writable before copying any user files.
+    let probe = dst.join(format!(".mynote_migrate_probe_{}.tmp", new_id()));
+    fs::write(&probe, b"ok").with_context(|| format!("目标文件夹不可写：{}", dst.display()))?;
+    let _ = fs::remove_file(&probe);
+
+    let mut migrated_dirs = Vec::new();
+    let mut migrated_files = Vec::new();
+    let mut report = MigrationReport::default();
+
+    for entry_res in WalkDir::new(src).min_depth(1).follow_links(false) {
+        let entry = entry_res.with_context(|| "遍历原笔记目录失败")?;
+        let src_path = entry.path();
+        let rel = src_path
+            .strip_prefix(src)
+            .with_context(|| "解析相对路径失败")?;
+        let target = dst.join(rel);
+
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(&target)
+                .with_context(|| format!("无法创建目录：{}", target.display()))?;
+            migrated_dirs.push(src_path.to_path_buf());
+            report.moved_dirs += 1;
+        } else if entry.file_type().is_file() {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("无法创建父目录：{}", parent.display()))?;
+            }
+            let src_len = fs::metadata(src_path)?.len();
+            if target.exists() {
+                if !files_identical(src_path, &target)? {
+                    let non_conflict = unique_migrated_path(&target);
+                    fs::copy(src_path, &non_conflict).with_context(|| {
+                        format!(
+                            "复制文件失败：{} -> {}",
+                            src_path.display(),
+                            non_conflict.display()
+                        )
+                    })?;
+                    let copied_len = fs::metadata(&non_conflict)?.len();
+                    if copied_len != src_len {
+                        return Err(anyhow!(
+                            "文件校验失败（大小不一致）：{}",
+                            non_conflict.display()
+                        ));
+                    }
+                    report.renamed_conflicts += 1;
+                }
+            } else {
+                fs::copy(src_path, &target).with_context(|| {
+                    format!(
+                        "复制文件失败：{} -> {}",
+                        src_path.display(),
+                        target.display()
+                    )
+                })?;
+                let copied_len = fs::metadata(&target)?.len();
+                if copied_len != src_len {
+                    return Err(anyhow!("文件校验失败（大小不一致）：{}", target.display()));
+                }
+            }
+            migrated_files.push(src_path.to_path_buf());
+            report.moved_files += 1;
+        }
+    }
+
+    Ok(VaultMigrationState {
+        src_root: src.to_path_buf(),
+        migrated_files,
+        migrated_dirs,
+        report,
+    })
+}
+
+/// Convenience one-shot migration (copy, verify, then clean up source).
+pub fn migrate_vault(src: &Path, dst: &Path) -> Result<MigrationReport> {
+    let state = copy_vault_contents(src, dst)?;
+    Ok(state.cleanup_source())
+}
+
+fn files_identical(a: &Path, b: &Path) -> Result<bool> {
+    use std::io::Read;
+    let ma = fs::metadata(a)?;
+    let mb = fs::metadata(b)?;
+    if ma.len() != mb.len() {
+        return Ok(false);
+    }
+    let mut fa = fs::File::open(a)?;
+    let mut fb = fs::File::open(b)?;
+    let mut buf_a = [0u8; 64 * 1024];
+    let mut buf_b = [0u8; 64 * 1024];
+    loop {
+        let na = fa.read(&mut buf_a)?;
+        if na == 0 {
+            return Ok(true);
+        }
+        let mut read_b = 0;
+        while read_b < na {
+            let nb = fb.read(&mut buf_b[read_b..na])?;
+            if nb == 0 {
+                return Ok(false);
+            }
+            read_b += nb;
+        }
+        if buf_a[..na] != buf_b[..na] {
+            return Ok(false);
+        }
+    }
+}
+
+fn unique_migrated_path(target: &Path) -> PathBuf {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let stem = target
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let ext = target.extension().and_then(|s| s.to_str());
+    let make = |suffix: &str| match ext {
+        Some(e) if !e.is_empty() => parent.join(format!("{} ({}).{}", stem, suffix, e)),
+        _ => parent.join(format!("{} ({})", stem, suffix)),
+    };
+    let first = make("迁移");
+    if !first.exists() {
+        return first;
+    }
+    for i in 2..9999 {
+        let p = make(&format!("迁移 {}", i));
+        if !p.exists() {
+            return p;
+        }
+    }
+    make(&format!("迁移 {}", new_id()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("mynote_vault_test_{}_{}", tag, new_id()));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn test_migrate_vault_complete_with_trash_assets_and_empty_dirs() {
+        let src = temp_test_dir("src");
+        let dst = temp_test_dir("dst");
+
+        let vault = Vault::open(src.clone()).unwrap();
+        vault.create_folder("工作/项目A").unwrap();
+        vault.create_folder("空文件夹").unwrap();
+        let n1 = vault
+            .create_note(CreateNoteInput {
+                title: Some("正常笔记".into()),
+                body: Some("hello world".into()),
+                folder: Some("工作/项目A".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let n2 = vault
+            .create_note(CreateNoteInput {
+                title: Some("回收站笔记".into()),
+                body: Some("in trash".into()),
+                folder: Some("收件箱".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        vault.delete_note(&n2.id).unwrap();
+        let asset_rel = vault.save_asset("pic.png", b"\x89PNGfake").unwrap();
+
+        let report = migrate_vault(&src, &dst).unwrap();
+        assert!(!report.same_path);
+        assert!(!report.cleanup_incomplete);
+        assert!(report.moved_files >= 4);
+        assert!(!src.exists(), "empty old vault root should be cleaned up");
+
+        let migrated = Vault::open(dst.clone()).unwrap();
+        let loaded_n1 = migrated.get_note(&n1.id).unwrap();
+        assert_eq!(loaded_n1.title, "正常笔记");
+        assert_eq!(loaded_n1.body, "hello world");
+        assert_eq!(loaded_n1.folder, "工作/项目A");
+        assert!(dst.join("空文件夹").is_dir());
+        assert_eq!(fs::read(dst.join(&asset_rel)).unwrap(), b"\x89PNGfake");
+        let trash = migrated.list_trash().unwrap();
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].id, n2.id);
+
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn test_migrate_vault_rejects_nested_and_preserves_conflicts() {
+        let src = temp_test_dir("conflict_src");
+        let dst = temp_test_dir("conflict_dst");
+
+        // Nested subdir or parent dir must be rejected
+        assert!(migrate_vault(&src, &src.join("sub")).is_err());
+        assert!(migrate_vault(&src.join("sub"), &src).is_ok()); // non-existent src is a safe no-op
+        fs::create_dir_all(src.join("sub")).unwrap();
+        assert!(migrate_vault(&src.join("sub"), &src).is_err());
+
+        // Same path is a no-op
+        let same = migrate_vault(&src, &src).unwrap();
+        assert!(same.same_path);
+
+        // Conflicting file in dst must be preserved, not overwritten
+        fs::write(src.join("note.md"), "from-old").unwrap();
+        fs::write(dst.join("note.md"), "already-in-new").unwrap();
+        fs::write(src.join("same.md"), "identical").unwrap();
+        fs::write(dst.join("same.md"), "identical").unwrap();
+
+        let report = migrate_vault(&src, &dst).unwrap();
+        assert_eq!(report.renamed_conflicts, 1);
+        assert_eq!(
+            fs::read_to_string(dst.join("note.md")).unwrap(),
+            "already-in-new"
+        );
+        assert_eq!(
+            fs::read_to_string(dst.join("note (迁移).md")).unwrap(),
+            "from-old"
+        );
+        assert_eq!(
+            fs::read_to_string(dst.join("same.md")).unwrap(),
+            "identical"
+        );
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+}

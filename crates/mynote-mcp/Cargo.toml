@@ -1,0 +1,17 @@
+[package]
+name = "mynote-mcp"
+version.workspace = true
+build = "../../scripts/desktop-build.rs"
+edition.workspace = true
+license.workspace = true
+description = "MyNote MCP server (stdio). Lets AI assistants read and write your notes."
+
+[dependencies]
+mynote-core = { path = "../mynote-core" }
+serde_json.workspace = true
+anyhow.workspace = true
+
+reqwest={version="0.12",default-features=false,features=["blocking","json"]}
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"

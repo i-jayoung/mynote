@@ -1,0 +1,145 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Frontmatter {
+    pub id: String,
+    pub title: String,
+    pub created: String,
+    pub updated: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default = "default_source")]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub encrypted: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn default_source() -> String {
+    "user".to_string()
+}
+
+pub fn parse_markdown(raw: &str) -> (Option<Frontmatter>, String) {
+    let normalized = raw.replace("\r\n", "\n");
+    if let Some(rest) = normalized.strip_prefix("---\n") {
+        if let Some(end_idx) = rest.find("\n---\n") {
+            let yaml_part = &rest[..end_idx];
+            let body = rest[end_idx + 5..].trim_start_matches('\n').to_string();
+            if let Ok(fm) = serde_yaml::from_str::<Frontmatter>(yaml_part) {
+                return (Some(fm), body);
+            }
+        } else if let Some(yaml_part) = rest.strip_suffix("\n---") {
+            if let Ok(fm) = serde_yaml::from_str::<Frontmatter>(yaml_part) {
+                return (Some(fm), String::new());
+            }
+        }
+    }
+    (None, normalized)
+}
+
+pub fn serialize_markdown(fm: &Frontmatter, body: &str) -> String {
+    let yaml = serde_yaml::to_string(fm).unwrap_or_default();
+    let yaml_clean = yaml.trim_start_matches("---\n").trim_end();
+    if body.is_empty() {
+        format!("---\n{}\n---\n", yaml_clean)
+    } else {
+        format!("---\n{}\n---\n\n{}", yaml_clean, body)
+    }
+}
+
+pub fn ms_to_iso(ms: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+pub fn iso_to_ms(s: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+        .or_else(|| {
+            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
+                .ok()
+                .map(|ndt| ndt.and_utc().timestamp_millis())
+        })
+}
+
+pub fn merge_fields(original: &str, new: &str) -> String {
+    let normalized = original.replace("\r\n", "\n");
+    if let Some((prev, _)) = normalized
+        .strip_prefix("---\n")
+        .and_then(|s| s.split_once("\n---\n"))
+        && let Some((next, body)) = new
+            .strip_prefix("---\n")
+            .and_then(|s| s.split_once("\n---\n"))
+        && let (Ok(mut old), Ok(fresh)) = (
+            serde_yaml::from_str::<serde_yaml::Mapping>(prev),
+            serde_yaml::from_str::<serde_yaml::Mapping>(next),
+        )
+    {
+        for k in ["tags", "encrypted"] {
+            old.remove(k);
+        }
+        old.extend(fresh);
+        if let Ok(yaml) = serde_yaml::to_string(&old) {
+            return format!("---\n{yaml}---\n{body}");
+        }
+    }
+    new.into()
+}
+pub fn normalized(raw: &str, path: &str, force: bool) -> Result<(String, String), anyhow::Error> {
+    let (fm, mut body) = parse_markdown(raw);
+    let now = ms_to_iso(Utc::now().timestamp_millis());
+    let mut fm = if let Some(f) = fm {
+        if !force && !f.id.trim().is_empty() {
+            return Ok((f.id, raw.to_owned()));
+        }
+        f
+    } else {
+        let mut fallback = Frontmatter {
+            id: String::new(),
+            title: std::path::Path::new(path)
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into(),
+            created: now.clone(),
+            updated: now,
+            source: "user".into(),
+            pinned: false,
+            tags: vec![],
+            encrypted: crate::is_encrypted_payload(&body),
+        };
+        if let Some((yaml, rest)) = body
+            .strip_prefix("---\n")
+            .and_then(|s| s.split_once("\n---\n"))
+        {
+            let map: serde_yaml::Mapping = serde_yaml::from_str(yaml)?;
+            if let Some(s) = map.get("title").and_then(|x| x.as_str()) {
+                fallback.title = s.into();
+            }
+            if let Some(s) = map.get("id").and_then(|x| x.as_str()) {
+                fallback.id = s.into();
+            }
+            if let Some(s) = map.get("tags") {
+                fallback.tags = serde_yaml::from_value(s.clone())?;
+            }
+            fallback.pinned = map.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+            body = rest.to_owned();
+        }
+        fallback
+    };
+    if force || fm.id.is_empty() {
+        fm.id = crate::key_manager::id();
+    }
+    Ok((
+        fm.id.clone(),
+        merge_fields(raw, &serialize_markdown(&fm, &body)),
+    ))
+}
