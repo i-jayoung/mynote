@@ -26,7 +26,7 @@ use zeroize::Zeroizing;
 pub(super) struct Guard {
     pub locked: bool,
     pub pending: bool,
-    pub next: Instant,
+    pub next: Option<Instant>,
     pub activity: Instant,
     pub status: String,
     pub tick: Instant,
@@ -91,7 +91,7 @@ impl Guard {
             carets,
             locked: c.secure,
             pending: false,
-            next: now,
+            next: Some(now),
             activity: now,
             tick: now,
             active: false,
@@ -133,10 +133,19 @@ impl Guard {
             (None, None) => {}
         }
     }
-    pub fn realtime_connected(&self) -> bool {
+    pub fn realtime_state(&self) -> RealtimeState {
         self.realtime
             .as_ref()
-            .is_some_and(|rt| rt.state() == RealtimeState::Connected)
+            .map_or(RealtimeState::Disconnected, RealtimeHandle::state)
+    }
+    pub fn realtime_connected(&self) -> bool {
+        self.realtime_state() == RealtimeState::Connected
+    }
+    pub fn schedule_sync(&mut self, when: Instant) {
+        self.next = Some(match self.next {
+            Some(existing) => existing.min(when),
+            None => when,
+        });
     }
     fn reset_secret_input(
         &mut self,
@@ -197,11 +206,11 @@ impl Guard {
             } else {
                 Duration::from_millis(600)
             };
-        self.next = if immediate {
-            self.next.min(target)
+        if immediate {
+            self.schedule_sync(target);
         } else {
-            target
-        };
+            self.next = Some(target);
+        }
         if self.failures == 0 && !self.status.contains("冲突副本") && self.status != "待同步" {
             self.status = "待同步".into();
         }
@@ -308,15 +317,14 @@ impl MyNoteApp {
         };
         if !matches!(cmd, Cmd::Sync(_) | Cmd::Devices | Cmd::Pause) {
             for (key, hint) in PRIVATE {
-                self.guard
-                    .inputs
-                    .insert(key, field(hint, "", true, window, cx));
+                self.guard.reset_secret_input(key, hint, window, cx);
             }
         }
         let (tx, rx) = mpsc::channel();
         self.guard.running = Some((cmd.clone(), rx));
         let backend = self.backend.clone();
         if matches!(cmd, Cmd::Sync(_)) {
+            self.guard.next = None;
             self.guard.dirty_during_sync = false;
             self.guard.status = "正在同步…".into();
         }
@@ -326,7 +334,12 @@ impl MyNoteApp {
         cx.notify()
     }
     pub fn start_exit_sync(&mut self, cx: &mut Context<Self>) {
-        if self.guard.running.is_none()
+        let has_pending = self.guard.dirty_during_sync
+            || self.guard.next.is_some()
+            || self.guard.status == "待同步"
+            || self.guard.status == "等待同步";
+        if has_pending
+            && self.guard.running.is_none()
             && !self.config.username.is_empty()
             && self.config.linked.contains_key(&self.config.vault_path)
             && !self.config.paused.contains(&self.config.vault_path)
@@ -386,8 +399,11 @@ impl MyNoteApp {
         // vault opened or unlocked later.
         let os_locked = session_locked();
         let active = window.is_window_active();
-        if active && !self.guard.active {
-            self.guard.next = now;
+        // Only trigger a catch-up sync on wake-from-sleep or when focusing in non-WS fallback mode;
+        // when WebSocket push is connected, do ZERO redundant HTTP syncs on window focus!
+        if gap.as_secs() > 15 || (active && !self.guard.active && !self.guard.realtime_connected())
+        {
+            self.guard.schedule_sync(now);
         }
         self.guard.active = active;
         self.guard.ensure_realtime(&self.config);
@@ -398,7 +414,7 @@ impl MyNoteApp {
             }
             if remote_changed {
                 self.guard.activity = now;
-                self.guard.next = now;
+                self.guard.schedule_sync(now);
             }
         }
         let mut replaced = false;
@@ -459,14 +475,14 @@ impl MyNoteApp {
                             self.guard.failures = 0;
                         } else {
                             self.guard.message = result.message;
-                            self.guard.next = now;
+                            self.guard.schedule_sync(now);
                             self.guard.activity = now;
                         }
                         if result.refresh {
                             self.guard.locked = self.backend.vault.read().unwrap().locked();
                             if !self.guard.locked {
                                 self.refresh_vault_data(cx);
-                                if !self.saving {
+                                if !self.saving && !self.save_inflight {
                                     let id = self.active_note.as_ref().map(|n| n.id.clone());
                                     let pool = if self.is_trash_view() {
                                         &self.trash_notes
@@ -474,9 +490,31 @@ impl MyNoteApp {
                                         &self.notes
                                     };
                                     let target = id
+                                        .clone()
                                         .filter(|i| pool.iter().any(|n| &n.id == i))
                                         .or_else(|| pool.first().map(|n| n.id.clone()));
-                                    self.select_note(target, window, cx);
+                                    // Only reload the editor if the active note itself changed or disappeared,
+                                    // so syncing another note never resets the user's cursor or selection!
+                                    let need_reload = match (&target, &self.active_note) {
+                                        (Some(tid), Some(cur)) if tid == &cur.id => {
+                                            let v = self.backend.vault.read().unwrap();
+                                            let fresh = if self.is_trash_view() {
+                                                v.get_trash_note(tid)
+                                            } else {
+                                                v.get_note(tid)
+                                            };
+                                            fresh.map_or(true, |n| {
+                                                n.updated != cur.updated
+                                                    || n.rel_path != cur.rel_path
+                                                    || n.encrypted != cur.encrypted
+                                            })
+                                        }
+                                        (None, None) => false,
+                                        _ => true,
+                                    };
+                                    if need_reload {
+                                        self.select_note(target, window, cx);
+                                    }
                                 }
                             }
                         }
@@ -542,21 +580,30 @@ impl MyNoteApp {
                         self.guard.status = "待同步".into();
                     }
                     // Immediately follow up any local change made while sync was in-flight.
-                    self.guard.next = self.guard.next.min(now + Duration::from_millis(200));
+                    self.guard.schedule_sync(now + Duration::from_millis(200));
                 } else if sync {
-                    let ws_connected = self.guard.realtime_connected();
-                    let secs = if self.guard.failures > 0 {
-                        3 << self.guard.failures
-                    } else if ws_connected {
-                        if active { 60 } else { 180 }
-                    } else if active && self.guard.activity.elapsed().as_secs() < 120 {
-                        3
-                    } else if active {
-                        5
+                    if self.guard.failures > 0 {
+                        // Exponential backoff ONLY after an error (5s -> 10s -> 20s -> 40s -> 60s).
+                        let secs = (5u64 << (self.guard.failures - 1)).min(60);
+                        self.guard.next = Some(now + Duration::from_secs(secs));
                     } else {
-                        20
-                    };
-                    self.guard.next = now + Duration::from_secs(secs);
+                        match self.guard.realtime_state() {
+                            // Pure event-driven mode: WebSocket pushes cloud changes instantly,
+                            // local edits push immediately — ZERO periodic HTTP polling!
+                            RealtimeState::Connected => {
+                                self.guard.next = None;
+                            }
+                            // Temporary reconnect window: one gentle safety check until WS connects.
+                            RealtimeState::Disconnected => {
+                                self.guard.next = Some(now + Duration::from_secs(15));
+                            }
+                            // Legacy server without WebSocket /events: gentle fallback only.
+                            RealtimeState::Unsupported => {
+                                let secs = if active { 20 } else { 90 };
+                                self.guard.next = Some(now + Duration::from_secs(secs));
+                            }
+                        }
+                    }
                 }
                 cx.notify();
             }
@@ -579,9 +626,10 @@ impl MyNoteApp {
             }
             return replaced;
         }
-        if now >= self.guard.next
+        if self.guard.next.is_some_and(|t| now >= t)
             && self.guard.running.is_none()
             && !self.saving
+            && !self.save_inflight
             && !(self.guard.locked && self.config.local_path.is_some())
             && !self.backup.busy()
             && !self.config.username.is_empty()
@@ -949,9 +997,9 @@ impl MyNoteApp {
                                     .text_size(px(11.5))
                                     .text_color(if ws { t::teal() } else { t::fg3() })
                                     .child(if ws {
-                                        "实时推送已连接"
+                                        "实时推送已连接 · 变更即时同步"
                                     } else {
-                                        "高速自动同步"
+                                        "按需自动同步"
                                     }),
                             )
                         }),

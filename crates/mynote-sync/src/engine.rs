@@ -116,6 +116,23 @@ impl Entry {
             data: Some(merged_md.into_bytes()),
         })
     }
+    fn try_merge_without_base(&self, remote: &Self) -> Option<Self> {
+        if !self.note()
+            || !remote.note()
+            || self.path.starts_with(".trash/")
+            || remote.path.starts_with(".trash/")
+            || self.path != remote.path
+        {
+            return None;
+        }
+        let local_str = std::str::from_utf8(self.data.as_ref()?).ok()?;
+        let remote_str = std::str::from_utf8(remote.data.as_ref()?).ok()?;
+        let merged_md = crate::merge::merge_markdown_without_base(local_str, remote_str)?;
+        Some(Self {
+            path: self.path.clone(),
+            data: Some(merged_md.into_bytes()),
+        })
+    }
     fn conflict(&mut self, k: &KeyManager) -> Result<String> {
         let pos = self
             .path
@@ -443,8 +460,8 @@ impl SyncEngine {
                         local.insert(o.object.clone(), e);
                     }
                 } else if current != tag && current != next {
-                    // Attempt clean 3-way merge for concurrent non-overlapping Markdown edits
-                    // before falling back to a conflict copy.
+                    // Attempt clean 3-way merge (with lossless 2-way semantic/continuation fallback
+                    // if no base snapshot existed yet) before falling back to a conflict copy.
                     let merged = if let (Some(local_e), Some(remote_e)) = (&present, &remote) {
                         tx.query_row("SELECT data FROM bases WHERE id=?", [&o.object], |r| {
                             r.get::<_, Vec<u8>>(0)
@@ -453,6 +470,7 @@ impl SyncEngine {
                         .and_then(|blob| k.open("sync-base", &o.object, &blob).ok())
                         .and_then(|raw_base| Entry::unpack(&raw_base).ok())
                         .and_then(|base_e| local_e.try_merge(&base_e, remote_e))
+                        .or_else(|| local_e.try_merge_without_base(remote_e))
                     } else {
                         None
                     };
@@ -560,6 +578,22 @@ impl SyncEngine {
                 if current == tag {
                     if pending.contains_key(oid) {
                         tx.execute("DELETE FROM outbox WHERE id=?", [oid])?;
+                    }
+                    // Backfill `bases` for already-synced notes (e.g. upgraded DBs) so future
+                    // concurrent edits always have a clean 3-way merge ancestor.
+                    if rev > 0
+                        && let Some(e) = entry
+                        && e.note()
+                        && tx
+                            .query_row("SELECT 1 FROM bases WHERE id=?", [oid], |_| Ok(()))
+                            .optional()?
+                            .is_none()
+                    {
+                        let base_blob = k.seal("sync-base", oid, &e.pack())?;
+                        tx.execute(
+                            "INSERT OR REPLACE INTO bases VALUES(?,?)",
+                            params![oid, base_blob],
+                        )?;
                     }
                     continue;
                 }

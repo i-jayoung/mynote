@@ -186,6 +186,8 @@ pub struct MyNoteApp {
     pub(super) search_focus_seq: usize,
     pub(super) save_done_seq: usize,
     save_gen: u64,
+    pub(super) save_inflight: bool,
+    save_pending_rerun: bool,
     dirty_title: bool,
     dirty_body: bool,
 
@@ -803,6 +805,8 @@ impl MyNoteApp {
             search_focus_seq: 0,
             save_done_seq: 0,
             save_gen: 0,
+            save_inflight: false,
+            save_pending_rerun: false,
             dirty_title: false,
             dirty_body: false,
             search_input,
@@ -1085,44 +1089,54 @@ impl MyNoteApp {
 
         // Debounced (850ms) ASYNC background autosave so macOS APFS F_FULLFSYNC and
         // SecureStore encryption / vault lock contention NEVER freeze the UI thread while typing.
+        // The debounce timer is cancellable, while the actual disk-write continuation is detached
+        // so typing mid-save can NEVER cancel `active_note.updated` advancement or cause false conflicts.
         self.save_task = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(850))
                 .await;
-            let payload = weak
-                .update(cx, |this, cx| {
-                    if !this.saving
-                        || this.save_gen != target_gen
-                        || this.is_trash_view()
-                        || this.is_active_note_locked()
-                    {
-                        return None;
-                    }
-                    this.pull_editor_draft_into_active(cx);
-                    let note = this.active_note.as_ref()?.clone();
-                    let pwd = this.unlocked_passwords.get(&note.id).cloned();
-                    if note.encrypted && pwd.is_none() {
-                        return None;
-                    }
-                    let linked = this.config.linked.contains_key(&this.config.vault_path);
-                    let base = this.active_note_base.clone();
-                    let backend = this.backend.clone();
-                    Some((backend, note, pwd, linked, base))
-                })
-                .ok()
-                .flatten();
+            let _ = weak.update(cx, |this, cx| {
+                if this.save_gen == target_gen {
+                    this.save_task = None;
+                    this.start_async_save(cx);
+                }
+            });
+        }));
+    }
 
-            let Some((backend, note, pwd, linked, base_opt)) = payload else {
-                return;
-            };
+    fn start_async_save(&mut self, cx: &mut Context<Self>) {
+        if !self.saving || self.is_trash_view() || self.is_active_note_locked() {
+            return;
+        }
+        if self.save_inflight {
+            self.save_pending_rerun = true;
+            return;
+        }
+        self.pull_editor_draft_into_active(cx);
+        let Some(note) = self.active_note.clone() else {
+            return;
+        };
+        let pwd = self.unlocked_passwords.get(&note.id).cloned();
+        if note.encrypted && pwd.is_none() {
+            return;
+        }
+        let linked = self.config.linked.contains_key(&self.config.vault_path);
+        let base_opt = self.active_note_base.clone();
+        let backend = self.backend.clone();
+        let target_gen = self.save_gen;
+        let old_rel_path = note.rel_path.clone();
+        let old_title = base_opt
+            .as_ref()
+            .map(|b| b.title.clone())
+            .unwrap_or_else(|| note.title.clone());
+        let note_id = note.id.clone();
 
-            let old_rel_path = note.rel_path.clone();
-            let old_title = base_opt
-                .as_ref()
-                .map(|b| b.title.clone())
-                .unwrap_or_else(|| note.title.clone());
-            let note_id = note.id.clone();
+        self.save_inflight = true;
+        self.save_pending_rerun = false;
 
+        // Detached so subsequent keystrokes NEVER drop this task before `active_note.updated`
+        // and `active_note_base` are updated on completion.
+        cx.spawn(async move |weak, cx| {
             let bg_res = cx
                 .background_executor()
                 .spawn(async move {
@@ -1133,6 +1147,16 @@ impl MyNoteApp {
                     };
                     let vault = backend.vault.write().unwrap();
                     let disk_note = vault.get_note(&note.id).ok();
+                    // If disk already has the exact same title & body (e.g. from an earlier save
+                    // or no-op sync normalization), skip writing and never fabricate a conflict.
+                    if !note.encrypted
+                        && let Some(ref disk) = disk_note
+                        && !disk.encrypted
+                        && disk.title == note.title
+                        && disk.body.replace("\r\n", "\n") == note.body.replace("\r\n", "\n")
+                    {
+                        return (Ok(disk.clone()), false, false, pwd);
+                    }
                     let diverged = linked
                         && disk_note.as_ref().map_or(true, |disk| {
                             disk.updated != note.updated
@@ -1202,12 +1226,13 @@ impl MyNoteApp {
                 .await;
 
             let _ = weak.update(cx, |this, cx| {
+                this.save_inflight = false;
                 let (res, merged_in_place, created_conflict, pwd) = bg_res;
                 let still_same_note = this
                     .active_note
                     .as_ref()
                     .is_some_and(|n| n.id == note_id);
-                let still_latest = this.save_gen == target_gen;
+                let still_latest = this.save_gen == target_gen && !this.save_pending_rerun;
 
                 match res {
                     Ok(updated) => {
@@ -1239,15 +1264,17 @@ impl MyNoteApp {
                                 this.save_done_seq = this.save_done_seq.wrapping_add(1);
                                 this.sync_preview_and_stats(false, cx);
                             } else if let Some(ref mut cur) = this.active_note {
-                                // User continued typing while background save ran: update disk metadata
-                                // without overwriting newer in-editor text, and keep `saving = true`.
+                                // User continued typing while background save ran: advance disk metadata
+                                // cleanly so the next save starts from this exact revision with zero conflict.
                                 cur.updated = updated.updated;
                                 cur.rel_path = updated.rel_path.clone();
                                 cur.file_path = updated.file_path.clone();
                             }
                         }
 
-                        this.guard.local_change(&this.config, true);
+                        if still_latest {
+                            this.guard.local_change(&this.config, true);
+                        }
                         if structure_changed {
                             this.refresh_vault_data(cx);
                         } else if let Some(entry) =
@@ -1282,6 +1309,11 @@ impl MyNoteApp {
                         } else {
                             this.refresh_vault_data(cx);
                         }
+
+                        if this.save_pending_rerun && still_same_note && this.saving {
+                            this.save_pending_rerun = false;
+                            this.start_async_save(cx);
+                        }
                         cx.notify();
                     }
                     Err(_) => {
@@ -1293,7 +1325,8 @@ impl MyNoteApp {
                     }
                 }
             });
-        }));
+        })
+        .detach();
     }
 
     pub(super) fn toggle_focus_mode(&mut self, show_hint: bool, cx: &mut Context<Self>) {
@@ -1586,8 +1619,16 @@ impl MyNoteApp {
                 return;
             }
             let disk_note = vault.get_note(&id).ok();
+            // Skip write if disk already holds identical content (avoids false divergence).
+            let same_content = !note.encrypted
+                && disk_note.as_ref().is_some_and(|disk| {
+                    !disk.encrypted
+                        && disk.title == note.title
+                        && disk.body.replace("\r\n", "\n") == note.body.replace("\r\n", "\n")
+                });
             // A remote edit or deletion during typing needs either clean 3-way merge or a conflict copy.
-            let diverged = self.config.linked.contains_key(&self.config.vault_path)
+            let diverged = !same_content
+                && self.config.linked.contains_key(&self.config.vault_path)
                 && disk_note.as_ref().map_or(true, |disk| {
                     disk.updated != note.updated
                         || disk.rel_path != note.rel_path
@@ -1596,7 +1637,9 @@ impl MyNoteApp {
             let mut merged_in_place = false;
             let mut created_conflict = false;
             self.backend.mark_internal_write();
-            let res = if diverged {
+            let res = if same_content {
+                Ok(disk_note.unwrap())
+            } else if diverged {
                 // Attempt lossless 3-way merge against the note's base snapshot when disk still exists.
                 let merged_input = if !note.encrypted
                     && let Some(ref disk) = disk_note
@@ -1669,7 +1712,9 @@ impl MyNoteApp {
                     || updated.title != old_title;
                 self.active_note_base = Some(updated.clone());
                 self.active_note = Some(updated.clone());
-                self.guard.local_change(&self.config, false);
+                if !same_content {
+                    self.guard.local_change(&self.config, true);
+                }
                 self.save_done_seq = self.save_done_seq.wrapping_add(1);
                 if structure_changed {
                     self.refresh_vault_data(cx);

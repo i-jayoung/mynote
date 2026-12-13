@@ -154,23 +154,21 @@ pub fn spawn_realtime_listener(server: String, vault_id: String) -> RealtimeHand
                     }
                     ever_connected = true;
 
-                    let mut last_ping = Instant::now();
-                    let session_deadline = Instant::now() + Duration::from_secs(12 * 60);
+                    // Zero-cost NAT keepalive (handled by Cloudflare Hibernation auto-response
+                    // without waking the Durable Object). No forced 12-minute disconnects or
+                    // frequent heartbeats: stays quietly connected until cloud pushes a change.
+                    let mut last_keepalive = Instant::now();
 
                     while !stop_bg.load(Ordering::Acquire) {
-                        if Instant::now() >= session_deadline {
-                            // Proactively reconnect before the 15-minute access token expires.
-                            let _ = socket.close(None);
-                            break;
-                        }
-                        if last_ping.elapsed() >= Duration::from_secs(45) {
+                        if last_keepalive.elapsed() >= Duration::from_secs(180) {
                             if socket.send(Message::Text("ping".into())).is_err() {
                                 break;
                             }
-                            last_ping = Instant::now();
+                            last_keepalive = Instant::now();
                         }
                         match socket.read() {
                             Ok(Message::Text(text)) => {
+                                last_keepalive = Instant::now();
                                 let s = text.as_str();
                                 if s == "pong" {
                                     continue;
@@ -183,6 +181,7 @@ pub fn spawn_realtime_listener(server: String, vault_id: String) -> RealtimeHand
                                 }
                             }
                             Ok(Message::Ping(payload)) => {
+                                last_keepalive = Instant::now();
                                 let _ = socket.send(Message::Pong(payload));
                             }
                             Ok(Message::Close(_)) => break,

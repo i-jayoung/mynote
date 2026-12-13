@@ -11,12 +11,173 @@ use mynote_core::is_encrypted_payload;
 use std::collections::HashSet;
 
 const MAX_DIFF_LINES: usize = 1500;
+const MAX_CHAR_DIFF: usize = 4000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Edit<'a> {
     start: usize,
     end: usize,
     lines: Vec<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CharEdit {
+    start: usize,
+    end: usize,
+    chars: Vec<char>,
+}
+
+fn diff_char_edits(base: &[char], target: &[char]) -> Option<Vec<CharEdit>> {
+    let mut prefix = 0;
+    let min_len = base.len().min(target.len());
+    while prefix < min_len && base[prefix] == target[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < (min_len - prefix)
+        && base[base.len() - 1 - suffix] == target[target.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let b = &base[prefix..base.len() - suffix];
+    let t = &target[prefix..target.len() - suffix];
+    if b.is_empty() && t.is_empty() {
+        return Some(Vec::new());
+    }
+    if b.len() > MAX_CHAR_DIFF || t.len() > MAX_CHAR_DIFF {
+        return None;
+    }
+
+    let n = b.len();
+    let m = t.len();
+    let stride = m + 1;
+    let mut dp = vec![0u32; (n + 1) * stride];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i * stride + j] = if b[i] == t[j] {
+                dp[(i + 1) * stride + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+            };
+        }
+    }
+
+    let mut edits = Vec::new();
+    let mut i = 0;
+    let mut j = 0;
+    while i < n || j < m {
+        if i < n && j < m && b[i] == t[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let start_i = i;
+        let start_j = j;
+        while i < n || j < m {
+            if i < n && j < m && b[i] == t[j] {
+                break;
+            }
+            if i < n && (j == m || dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]) {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        edits.push(CharEdit {
+            start: prefix + start_i,
+            end: prefix + i,
+            chars: t[start_j..j].to_vec(),
+        });
+    }
+    Some(edits)
+}
+
+fn char_edits_overlap(a: &CharEdit, b: &CharEdit) -> bool {
+    if a.start == a.end && b.start == b.end {
+        return a.start == b.start;
+    }
+    if a.start == a.end {
+        return a.start >= b.start && a.start <= b.end;
+    }
+    if b.start == b.end {
+        return b.start >= a.start && b.start <= a.end;
+    }
+    a.start < b.end && b.start < a.end
+}
+
+/// Character-level three-way merge for a single line (also resolves lossless prefix extensions).
+fn three_way_merge_line(base: &str, local: &str, remote: &str) -> Option<String> {
+    if local == remote {
+        return Some(local.to_string());
+    }
+    if local == base {
+        return Some(remote.to_string());
+    }
+    if remote == base {
+        return Some(local.to_string());
+    }
+    // Lossless prefix continuation (e.g. rapid sequential typing from the same base)
+    if remote.starts_with(base) && local.starts_with(remote) {
+        return Some(local.to_string());
+    }
+    if local.starts_with(base) && remote.starts_with(local) {
+        return Some(remote.to_string());
+    }
+
+    let base_c: Vec<char> = base.chars().collect();
+    let local_c: Vec<char> = local.chars().collect();
+    let remote_c: Vec<char> = remote.chars().collect();
+    let local_edits = diff_char_edits(&base_c, &local_c)?;
+    let remote_edits = diff_char_edits(&base_c, &remote_c)?;
+
+    let mut out: Vec<char> = Vec::with_capacity(local_c.len().max(remote_c.len()));
+    let mut cursor = 0usize;
+    let mut li = 0usize;
+    let mut ri = 0usize;
+
+    while li < local_edits.len() || ri < remote_edits.len() {
+        match (local_edits.get(li), remote_edits.get(ri)) {
+            (Some(le), Some(re)) => {
+                if char_edits_overlap(le, re) {
+                    if le == re {
+                        out.extend_from_slice(&base_c[cursor..le.start]);
+                        out.extend_from_slice(&le.chars);
+                        cursor = le.end;
+                        li += 1;
+                        ri += 1;
+                    } else {
+                        return None;
+                    }
+                } else if le.start < re.start || (le.start == re.start && le.end < re.end) {
+                    out.extend_from_slice(&base_c[cursor..le.start]);
+                    out.extend_from_slice(&le.chars);
+                    cursor = le.end;
+                    li += 1;
+                } else {
+                    out.extend_from_slice(&base_c[cursor..re.start]);
+                    out.extend_from_slice(&re.chars);
+                    cursor = re.end;
+                    ri += 1;
+                }
+            }
+            (Some(le), None) => {
+                out.extend_from_slice(&base_c[cursor..le.start]);
+                out.extend_from_slice(&le.chars);
+                cursor = le.end;
+                li += 1;
+            }
+            (None, Some(re)) => {
+                out.extend_from_slice(&base_c[cursor..re.start]);
+                out.extend_from_slice(&re.chars);
+                cursor = re.end;
+                ri += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    out.extend_from_slice(&base_c[cursor..]);
+    Some(out.into_iter().collect())
 }
 
 fn split_lines(s: &str) -> (Vec<&str>, bool) {
@@ -126,6 +287,13 @@ pub fn three_way_merge_text(base: &str, local: &str, remote: &str) -> Option<Str
     if remote_n == base_n {
         return Some(local_n);
     }
+    // Lossless prefix continuation (e.g. one side is strictly ahead along the same typing stream)
+    if remote_n.starts_with(&base_n) && local_n.starts_with(&remote_n) {
+        return Some(local_n);
+    }
+    if local_n.starts_with(&base_n) && remote_n.starts_with(&local_n) {
+        return Some(remote_n);
+    }
 
     let (base_lines, base_nl) = split_lines(&base_n);
     let (local_lines, local_nl) = split_lines(&local_n);
@@ -134,7 +302,7 @@ pub fn three_way_merge_text(base: &str, local: &str, remote: &str) -> Option<Str
     let local_edits = diff_edits(&base_lines, &local_lines)?;
     let remote_edits = diff_edits(&base_lines, &remote_lines)?;
 
-    let mut out: Vec<&str> = Vec::with_capacity(local_lines.len().max(remote_lines.len()));
+    let mut out: Vec<String> = Vec::with_capacity(local_lines.len().max(remote_lines.len()));
     let mut cursor = 0usize;
     let mut li = 0usize;
     let mut ri = 0usize;
@@ -144,8 +312,22 @@ pub fn three_way_merge_text(base: &str, local: &str, remote: &str) -> Option<Str
             (Some(le), Some(re)) => {
                 if edits_overlap(le, re) {
                     if le == re {
-                        out.extend_from_slice(&base_lines[cursor..le.start]);
-                        out.extend_from_slice(&le.lines);
+                        out.extend(base_lines[cursor..le.start].iter().map(|s| (*s).to_string()));
+                        out.extend(le.lines.iter().map(|s| (*s).to_string()));
+                        cursor = le.end;
+                        li += 1;
+                        ri += 1;
+                    } else if le.start == re.start
+                        && le.end == re.end
+                        && le.end - le.start == 1
+                        && le.lines.len() == 1
+                        && re.lines.len() == 1
+                    {
+                        // Single-line concurrent edit -> attempt character-level 3-way merge
+                        let merged_line =
+                            three_way_merge_line(base_lines[le.start], le.lines[0], re.lines[0])?;
+                        out.extend(base_lines[cursor..le.start].iter().map(|s| (*s).to_string()));
+                        out.push(merged_line);
                         cursor = le.end;
                         li += 1;
                         ri += 1;
@@ -153,33 +335,33 @@ pub fn three_way_merge_text(base: &str, local: &str, remote: &str) -> Option<Str
                         return None;
                     }
                 } else if le.start < re.start || (le.start == re.start && le.end < re.end) {
-                    out.extend_from_slice(&base_lines[cursor..le.start]);
-                    out.extend_from_slice(&le.lines);
+                    out.extend(base_lines[cursor..le.start].iter().map(|s| (*s).to_string()));
+                    out.extend(le.lines.iter().map(|s| (*s).to_string()));
                     cursor = le.end;
                     li += 1;
                 } else {
-                    out.extend_from_slice(&base_lines[cursor..re.start]);
-                    out.extend_from_slice(&re.lines);
+                    out.extend(base_lines[cursor..re.start].iter().map(|s| (*s).to_string()));
+                    out.extend(re.lines.iter().map(|s| (*s).to_string()));
                     cursor = re.end;
                     ri += 1;
                 }
             }
             (Some(le), None) => {
-                out.extend_from_slice(&base_lines[cursor..le.start]);
-                out.extend_from_slice(&le.lines);
+                out.extend(base_lines[cursor..le.start].iter().map(|s| (*s).to_string()));
+                out.extend(le.lines.iter().map(|s| (*s).to_string()));
                 cursor = le.end;
                 li += 1;
             }
             (None, Some(re)) => {
-                out.extend_from_slice(&base_lines[cursor..re.start]);
-                out.extend_from_slice(&re.lines);
+                out.extend(base_lines[cursor..re.start].iter().map(|s| (*s).to_string()));
+                out.extend(re.lines.iter().map(|s| (*s).to_string()));
                 cursor = re.end;
                 ri += 1;
             }
             (None, None) => break,
         }
     }
-    out.extend_from_slice(&base_lines[cursor..]);
+    out.extend(base_lines[cursor..].iter().map(|s| (*s).to_string()));
 
     let trailing_nl = if local_nl == remote_nl {
         local_nl
@@ -232,6 +414,110 @@ fn merge_tags(base: &[String], local: &[String], remote: &[String]) -> Vec<Strin
         }
     }
     out
+}
+
+/// Returns `true` if two Markdown notes have the exact same semantic content
+/// (title, tags, pinned, encrypted, and normalized body), ignoring `updated:` timestamp diffs.
+pub fn markdown_semantically_equal(a_raw: &str, b_raw: &str) -> bool {
+    let (Some(af), a_body) = parse_markdown(a_raw) else {
+        return a_raw.replace("\r\n", "\n") == b_raw.replace("\r\n", "\n");
+    };
+    let (Some(bf), b_body) = parse_markdown(b_raw) else {
+        return false;
+    };
+    if af.title != bf.title || af.pinned != bf.pinned || af.encrypted != bf.encrypted {
+        return false;
+    }
+    let a_tags: HashSet<String> = af.tags.iter().map(|t| t.to_ascii_lowercase()).collect();
+    let b_tags: HashSet<String> = bf.tags.iter().map(|t| t.to_ascii_lowercase()).collect();
+    if a_tags != b_tags {
+        return false;
+    }
+    a_body.replace("\r\n", "\n") == b_body.replace("\r\n", "\n")
+}
+
+/// Lossless fallback merge when no common `base` snapshot exists yet (e.g. upgraded sync DB).
+/// Only succeeds when notes are semantically identical or one is a strict continuation of the other.
+pub fn merge_markdown_without_base(local_raw: &str, remote_raw: &str) -> Option<String> {
+    let (Some(lf), local_body) = parse_markdown(local_raw) else {
+        return None;
+    };
+    let (Some(rf), remote_body) = parse_markdown(remote_raw) else {
+        return None;
+    };
+
+    let local_n = local_body.replace("\r\n", "\n");
+    let remote_n = remote_body.replace("\r\n", "\n");
+
+    if markdown_semantically_equal(local_raw, remote_raw) {
+        let pick_remote = match (iso_to_ms(&lf.updated), iso_to_ms(&rf.updated)) {
+            (Some(lm), Some(rm)) => rm >= lm,
+            _ => true,
+        };
+        return Some(if pick_remote {
+            remote_raw.to_string()
+        } else {
+            local_raw.to_string()
+        });
+    }
+
+    if lf.encrypted
+        || rf.encrypted
+        || is_encrypted_payload(&local_body)
+        || is_encrypted_payload(&remote_body)
+    {
+        return None;
+    }
+
+    let title = if lf.title == rf.title {
+        lf.title.clone()
+    } else if lf.title.trim().is_empty() {
+        rf.title.clone()
+    } else if rf.title.trim().is_empty() {
+        lf.title.clone()
+    } else {
+        return None;
+    };
+
+    let body = if local_n == remote_n {
+        local_n
+    } else if local_n.starts_with(&remote_n) {
+        local_n
+    } else if remote_n.starts_with(&local_n) {
+        remote_n
+    } else {
+        return None;
+    };
+
+    let tags = merge_tags(&[], &lf.tags, &rf.tags);
+    let updated = match (iso_to_ms(&lf.updated), iso_to_ms(&rf.updated)) {
+        (Some(lm), Some(rm)) => {
+            if rm >= lm {
+                rf.updated.clone()
+            } else {
+                lf.updated.clone()
+            }
+        }
+        (_, Some(_)) => rf.updated.clone(),
+        _ => lf.updated.clone(),
+    };
+
+    let merged_fm = Frontmatter {
+        id: lf.id.clone(),
+        title,
+        created: if lf.created.is_empty() {
+            rf.created.clone()
+        } else {
+            lf.created.clone()
+        },
+        updated,
+        pinned: lf.pinned || rf.pinned,
+        source: lf.source.clone(),
+        tags,
+        encrypted: false,
+    };
+    let merged = serialize_markdown(&merged_fm, &body);
+    Some(merge_fields(remote_raw, &merged))
 }
 
 /// Three-way merges a Markdown note (YAML frontmatter + body).
@@ -359,5 +645,57 @@ mod tests {
         assert!(fm.pinned);
         assert_eq!(fm.tags, vec!["work", "win", "mac"]);
         assert_eq!(body, "Line 1 local\nLine 2\nLine 3 remote\n");
+    }
+
+    #[test]
+    fn merges_single_line_prefix_continuation_without_conflict() {
+        let base = "三大时代阿克索德就啊啥的";
+        let remote = "三大时代阿克索德就啊啥的asked";
+        let local = "三大时代阿克索德就啊啥的asked askedasda";
+        assert_eq!(
+            three_way_merge_text(base, local, remote).as_deref(),
+            Some("三大时代阿克索德就啊啥的asked askedasda")
+        );
+        assert_eq!(
+            three_way_merge_text(base, remote, local).as_deref(),
+            Some("三大时代阿克索德就啊啥的asked askedasda")
+        );
+    }
+
+    #[test]
+    fn merges_same_line_disjoint_char_edits_without_conflict() {
+        let base = "hello world";
+        let local = "HELLO world";
+        let remote = "hello world!";
+        assert_eq!(
+            three_way_merge_text(base, local, remote).as_deref(),
+            Some("HELLO world!")
+        );
+    }
+
+    #[test]
+    fn preserves_true_overlapping_char_conflict() {
+        let base = "price: 10";
+        let local = "price: 20";
+        let remote = "price: 30";
+        assert!(three_way_merge_text(base, local, remote).is_none());
+    }
+
+    #[test]
+    fn merges_semantically_identical_notes_without_base() {
+        let local = "---\nid: abc\ntitle: ''\ncreated: 2026-01-01T00:00:00.000Z\nupdated: 2026-01-02T00:00:00.000Z\npinned: false\nsource: user\ntags: []\n---\n\n三大时代阿克索德就啊啥的\n";
+        let remote = "---\nid: abc\ntitle: ''\ncreated: 2026-01-01T00:00:00.000Z\nupdated: 2026-01-02T00:00:01.000Z\npinned: false\nsource: user\ntags: []\n---\n\n三大时代阿克索德就啊啥的\n";
+        assert!(markdown_semantically_equal(local, remote));
+        let merged = merge_markdown_without_base(local, remote).expect("identical content should merge");
+        assert_eq!(merged, remote);
+    }
+
+    #[test]
+    fn merges_continuation_without_base() {
+        let remote = "---\nid: abc\ntitle: ''\ncreated: 2026-01-01T00:00:00.000Z\nupdated: 2026-01-02T00:00:00.000Z\npinned: false\nsource: user\ntags: []\n---\n\n三大时代阿克索德就啊啥的asked";
+        let local = "---\nid: abc\ntitle: ''\ncreated: 2026-01-01T00:00:00.000Z\nupdated: 2026-01-02T00:00:02.000Z\npinned: false\nsource: user\ntags: []\n---\n\n三大时代阿克索德就啊啥的asked askedasda";
+        let merged = merge_markdown_without_base(local, remote).expect("continuation should merge");
+        let (_, body) = parse_markdown(&merged);
+        assert_eq!(body, "三大时代阿克索德就啊啥的asked askedasda");
     }
 }
