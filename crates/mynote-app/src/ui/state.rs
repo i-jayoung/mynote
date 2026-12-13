@@ -164,34 +164,52 @@ pub struct OutlineHeading {
     pub byte_end: usize,
 }
 
-/// Extracts ATX Markdown headings (`#`..`######`) while ignoring fenced code blocks (` ``` ` / `~~~`).
+/// Tracks top-level code and display math blocks for outline extraction and preview slicing.
+#[derive(Default)]
+pub(super) struct MarkdownFence(Option<(u8, usize)>);
+
+impl MarkdownFence {
+    pub(super) fn contains_line(&mut self, line: &str) -> bool {
+        let trimmed = line.trim_start_matches(' ');
+        if line.len() - trimmed.len() > 3 {
+            return self.0.is_some();
+        }
+        if let Some((marker, width)) = self.0 {
+            let count = trimmed.bytes().take_while(|&b| b == marker).count();
+            if count >= width && trimmed[count..].trim().is_empty() {
+                self.0 = None;
+            }
+            return true;
+        }
+        let Some(&marker @ (b'`' | b'~' | b'$')) = trimmed.as_bytes().first() else {
+            return false;
+        };
+        let count = trimmed.bytes().take_while(|&b| b == marker).count();
+        let suffix = &trimmed[count..];
+        if marker == b'$' {
+            if count < 2 || suffix.contains('$') {
+                return false;
+            }
+        } else if count < 3 || (marker == b'`' && suffix.contains('`')) {
+            return false;
+        }
+        self.0 = Some((marker, count));
+        true
+    }
+}
+
+/// Extracts ATX Markdown headings while ignoring fenced code and display math.
 pub fn parse_markdown_outline(src: &str) -> Vec<OutlineHeading> {
     let mut out = Vec::new();
     let mut offset = 0usize;
-    let mut fence_char: Option<char> = None;
-    let mut fence_len = 0usize;
+    let mut fence = MarkdownFence::default();
 
     for raw_line in src.split_inclusive('\n') {
         let line_len = raw_line.len();
         let line = raw_line.trim_end_matches(['\r', '\n']);
         let trimmed = line.trim_start_matches(' ');
 
-        // Track fenced code blocks so `# comment` inside code blocks is never treated as a heading.
-        if let Some(fc) = fence_char {
-            let count = trimmed.chars().take_while(|&c| c == fc).count();
-            if count >= fence_len && trimmed[count..].trim().is_empty() {
-                fence_char = None;
-                fence_len = 0;
-            }
-            offset += line_len;
-            continue;
-        } else if (line.len() - trimmed.len()) <= 3
-            && (trimmed.starts_with("```") || trimmed.starts_with("~~~"))
-        {
-            let fc = trimmed.chars().next().unwrap();
-            let count = trimmed.chars().take_while(|&c| c == fc).count();
-            fence_char = Some(fc);
-            fence_len = count;
+        if fence.contains_line(line) {
             offset += line_len;
             continue;
         }
@@ -203,10 +221,15 @@ pub fn parse_markdown_outline(src: &str) -> Vec<OutlineHeading> {
                 let rest = &trimmed[hashes..];
                 if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
                     // Strip optional closing `###` sequence and basic inline Markdown syntax for clean display.
-                    let mut text = rest.trim().trim_end_matches('#').trim().to_string();
-                    text = strip_inline_md(&text);
+                    let content = rest.trim_end();
+                    let without_hashes = content.trim_end_matches('#');
+                    let text = strip_inline_md(if without_hashes.ends_with([' ', '\t']) {
+                        without_hashes.trim()
+                    } else {
+                        content.trim()
+                    });
                     if !text.is_empty() {
-                        let content_offset = offset + leading_spaces + hashes;
+                        let content_offset = offset + leading_spaces + hashes + rest.len() - rest.trim_start().len();
                         let content_end = offset + line.len();
                         out.push(OutlineHeading {
                             level: hashes as u8,
@@ -258,6 +281,14 @@ fn strip_inline_md(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::parse_markdown_outline;
+
+    #[test]
+    fn outline_preserves_c_sharp_and_ignores_math() {
+        let src = "# C# ###\r\n$$\r\n# hidden\r\n$$\r\n$$x$$\n## 中文#\n";
+        let headings = parse_markdown_outline(src);
+        assert_eq!(headings.iter().map(|h| h.text.as_str()).collect::<Vec<_>>(), ["C#", "中文#"]);
+        assert_eq!(&src[headings[1].byte_start..headings[1].byte_end], "中文#");
+    }
 
     #[test]
     fn outline_extracts_headings_and_skips_code_fences() {

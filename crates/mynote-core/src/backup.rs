@@ -310,10 +310,11 @@ fn restore_with_rollback(bytes: &[u8], root: &Path, rollback: &Path) -> Result<R
     let mut remaining = m.total_bytes;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        if entry.name() == MANIFEST_NAME {
+        let name = entry.name().context("备份文件名编码无效")?;
+        if name == MANIFEST_NAME {
             continue;
         }
-        let rel = validate_archive_rel_path(entry.name())?;
+        let rel = validate_archive_rel_path(&name)?;
         anyhow::ensure!(
             !entry.is_symlink() && (m.include_trash || !rel.starts_with(".trash")),
             "备份路径与清单不符"
@@ -461,7 +462,7 @@ fn parse_backup_time_from_name(name: &str) -> Option<i64> {
 }
 
 #[cfg(windows)]
-fn is_unsafe_windows_reparse_point(path: &Path) -> bool {
+pub(crate) fn is_unsafe_windows_reparse_point(path: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{

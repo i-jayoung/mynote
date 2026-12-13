@@ -26,7 +26,7 @@ Use the configured MyNote tools. A secure vault is available only through the ru
      - `list_tags()`, `rename_tag(old_tag, new_tag)`, `delete_tag(tag)`, `get_vault_info()`
 
 2. **HTTP API (fallback when MyNote is running)**:
-   - Listens on `0.0.0.0:{{API_PORT}}` (local access: `http://127.0.0.1:{{API_PORT}}`, LAN access: `http://<host-ip>:{{API_PORT}}`)
+   - Disabled by default. When enabled, listens only on `http://127.0.0.1:{{API_PORT}}`.
    - Use the configured Bearer credential. Never read credentials from local files.
    - Endpoints:
      - `GET /v1/health` (no auth required; returns active port & status)
@@ -38,8 +38,8 @@ Use the configured MyNote tools. A secure vault is available only through the ru
      - `GET /v1/trash`, `POST /v1/trash/{id}/restore`
      - `GET /v1/folders`, `POST /v1/folders` (`{"path"}`), `PATCH /v1/folders` (`{"oldPath","newPath"}`), `DELETE /v1/folders?path=...`
      - `GET /v1/tags`, `PATCH /v1/tags` (`{"oldTag","newTag"}`), `DELETE /v1/tags?name=...`
-     - `GET /v1/events?token=<token>` (SSE real-time change stream)
-     - `POST /mcp` (Streamable HTTP JSON-RPC 2.0 MCP endpoint, supports single & batch requests)
+     - `GET /v1/events` (SSE real-time change stream, use the Authorization header)
+     - `POST /mcp` (Streamable HTTP JSON-RPC 2.0 MCP endpoint, single requests or batches of up to 100)
 
 ## Conventions & Safety Rules
 

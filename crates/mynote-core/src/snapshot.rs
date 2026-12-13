@@ -13,15 +13,15 @@ use std::{
 use zeroize::Zeroizing;
 const MAGIC: &[u8] = b"MyNoteBackup\x01";
 pub fn encode(keys: &KeyManager, tree: &Tree) -> Result<Vec<u8>> {
-    encode_scope(keys, tree, true)
+    let bytes = Zeroizing::new(serde_json::to_vec(&(true, tree))?);
+    encode_bytes(keys, &bytes)
 }
-fn encode_scope(keys: &KeyManager, tree: &Tree, include_trash: bool) -> Result<Vec<u8>> {
+fn encode_bytes(keys: &KeyManager, bytes: &[u8]) -> Result<Vec<u8>> {
     let header = serde_json::to_vec(&keys.header)?;
     let mut out = MAGIC.to_vec();
     out.extend((header.len() as u32).to_le_bytes());
     out.extend(header);
-    let bytes = Zeroizing::new(serde_json::to_vec(&(include_trash, tree))?);
-    out.extend(keys.seal("backup", "tree", &bytes)?);
+    out.extend(keys.seal("backup", "tree", bytes)?);
     Ok(out)
 }
 pub fn split(data: &[u8]) -> Result<(Header, &[u8])> {
@@ -133,9 +133,15 @@ pub fn prepare(mut tree: Tree, cfg: &BackupConfig, keys: &KeyManager) -> Result<
         })
         .count();
     let file_count = tree.values().filter(|v| v.is_some()).count();
-    let fingerprint = keys.fingerprint(&Zeroizing::new(serde_json::to_vec(&tree)?));
+    // Rewrapping the master key and changing the trash policy both require a
+    // fresh snapshot even when the note contents themselves are unchanged.
+    let bytes = Zeroizing::new(serde_json::to_vec(&(cfg.include_trash, &tree))?);
+    let fingerprint = keys.fingerprint(&serde_json::to_vec(&(
+        &keys.header.signature,
+        keys.fingerprint(&bytes),
+    ))?);
     Ok(Package {
-        data: encode_scope(keys, &tree, cfg.include_trash)?,
+        data: encode_bytes(keys, &bytes)?,
         fingerprint,
         note_count,
         file_count,
@@ -170,6 +176,21 @@ pub fn upload(
         fingerprint,
         timestamp_ms: now.timestamp_millis(),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn encrypted_fingerprint_tracks_recovery_key_and_trash_scope() -> Result<()> {
+    let (mut keys, _) = KeyManager::create(VaultMode::Secure, "example-vault-key")?;
+    let mut cfg = BackupConfig::default();
+    let initial = prepare(Tree::new(), &cfg, &keys)?.fingerprint;
+    assert_eq!(initial, prepare(Tree::new(), &cfg, &keys)?.fingerprint);
+    cfg.include_trash = !cfg.include_trash;
+    let next = prepare(Tree::new(), &cfg, &keys)?.fingerprint;
+    assert_ne!(initial, next);
+    keys.new_recovery()?;
+    assert_ne!(next, prepare(Tree::new(), &cfg, &keys)?.fingerprint);
+    Ok(())
 }
 
 #[cfg(test)]

@@ -243,9 +243,11 @@ impl SyncEngine {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
                 })?;
         let full = now() - last > 90 * 86400;
+        let mut can_skip = self.counts()?.incoming == 0;
         loop {
             let page = r.changes(cursor, full)?;
             let done = page.len() < 200;
+            let mut acknowledged = None;
             for o in page {
                 ensure!(
                     valid_id(&o.object)
@@ -263,6 +265,14 @@ impl SyncEngine {
                     })
                     .optional()?
                     .unwrap_or(0);
+                // Already applied revisions (usually our own commits) don't need
+                // to invalidate the secure index and decrypt every local file.
+                // Only advance past a contiguous prefix before any pending item.
+                if can_skip && o.base < rev {
+                    acknowledged = Some(o.seq);
+                    continue;
+                }
+                can_skip = false;
                 if self
                     .db
                     .query_row("SELECT 1 FROM inbox WHERE seq=?", [o.seq], |_| Ok(()))
@@ -283,6 +293,10 @@ impl SyncEngine {
                     params![o.seq, serde_json::to_string(&o)?, data],
                 )?;
             }
+            if let Some(seq) = acknowledged {
+                self.db
+                    .execute("UPDATE sync_state SET cursor=?,last=?", params![seq, now()])?;
+            }
             if done {
                 break;
             }
@@ -291,6 +305,10 @@ impl SyncEngine {
     }
     pub fn push(&mut self, r: &dyn Remote) -> Result<usize> {
         let mut sent = 0;
+        self.push_counted(r, &mut sent)?;
+        Ok(sent)
+    }
+    fn push_counted(&mut self, r: &dyn Remote, sent: &mut usize) -> Result<()> {
         while let Some((s, tag, data, base_data)) = self
             .db
             .query_row(
@@ -334,9 +352,9 @@ impl SyncEngine {
             tx.execute("DELETE FROM attempts WHERE id=?", [&o.object])?;
             tx.execute("DELETE FROM outbox WHERE id=?", [o.object])?;
             tx.commit()?;
-            sent += 1;
+            *sent += 1;
         }
-        Ok(sent)
+        Ok(())
     }
 
     pub fn stage(&mut self, v: &Vault, allow_delete: bool) -> Result<Report> {
@@ -463,14 +481,21 @@ impl SyncEngine {
                     // Attempt clean 3-way merge (with lossless 2-way semantic/continuation fallback
                     // if no base snapshot existed yet) before falling back to a conflict copy.
                     let merged = if let (Some(local_e), Some(remote_e)) = (&present, &remote) {
-                        tx.query_row("SELECT data FROM bases WHERE id=?", [&o.object], |r| {
-                            r.get::<_, Vec<u8>>(0)
-                        })
-                        .optional()?
-                        .and_then(|blob| k.open("sync-base", &o.object, &blob).ok())
-                        .and_then(|raw_base| Entry::unpack(&raw_base).ok())
-                        .and_then(|base_e| local_e.try_merge(&base_e, remote_e))
-                        .or_else(|| local_e.try_merge_without_base(remote_e))
+                        let ancestor = tx
+                            .query_row("SELECT data FROM bases WHERE id=?", [&o.object], |r| {
+                                r.get::<_, Vec<u8>>(0)
+                            })
+                            .optional()?;
+                        // Never reinterpret an overlapping edit as a continuation.
+                        // Only legacy databases without a base need two-way fallback.
+                        match ancestor {
+                            Some(blob) => k
+                                .open("sync-base", &o.object, &blob)
+                                .ok()
+                                .and_then(|bytes| Entry::unpack(&bytes).ok())
+                                .and_then(|base_e| local_e.try_merge(&base_e, remote_e)),
+                            None => local_e.try_merge_without_base(remote_e),
+                        }
                     } else {
                         None
                     };
@@ -549,9 +574,16 @@ impl SyncEngine {
                 "批量删除已暂停，请核对后确认"
             );
             let mut paths = HashSet::new();
+            let mut directories = HashSet::new();
             let mut tree = Tree::new();
             let mut updated = HashMap::new();
             for (oid, mut e) in local {
+                // Two offline devices can independently create the exact same
+                // directory. Its children have independent IDs. Keep the first
+                // (smallest ID) and let staging retire the redundant directory.
+                if e.data.is_none() && !directories.insert(e.path.clone()) {
+                    continue;
+                }
                 if !paths.insert(e.path.to_lowercase()) {
                     let pos = e
                         .path
@@ -568,6 +600,10 @@ impl SyncEngine {
                 .prepare("SELECT id,tag FROM outbox")?
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
                 .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+            let has_base = tx
+                .prepare("SELECT id FROM bases")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<HashSet<_>>>()?;
             for oid in pending.keys() {
                 candidates.insert(oid);
             }
@@ -584,10 +620,7 @@ impl SyncEngine {
                     if rev > 0
                         && let Some(e) = entry
                         && e.note()
-                        && tx
-                            .query_row("SELECT 1 FROM bases WHERE id=?", [oid], |_| Ok(()))
-                            .optional()?
-                            .is_none()
+                        && !has_base.contains(oid)
                     {
                         let base_blob = k.seal("sync-base", oid, &e.pack())?;
                         tx.execute(
@@ -717,14 +750,15 @@ impl SyncEngine {
             if self.counts()?.incoming > 0 {
                 changed |= stage(self)?;
                 if self.counts()?.incoming > 0 {
-                    return self.counts();
+                    return Ok(Report {
+                        changed,
+                        sent,
+                        ..self.counts()?
+                    });
                 }
             }
-            match self.push(r) {
-                Ok(n) => {
-                    sent += n;
-                    break;
-                }
+            match self.push_counted(r, &mut sent) {
+                Ok(()) => break,
                 Err(e) if crate::client::is_conflict_error(&e) && attempt < 2 => {
                     // Server accepted a concurrent commit from another device.
                     // Immediately re-pull, 3-way merge in `stage`, and retry push.

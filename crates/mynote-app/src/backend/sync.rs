@@ -101,6 +101,7 @@ pub struct Outcome {
     pub code: Option<String>,
     pub refresh: bool,
     pub switched: bool,
+    pub sync_complete: bool,
     pub devices: Option<(String, Vec<serde_json::Value>, Vec<Header>)>,
 }
 impl AppBackend {
@@ -140,6 +141,7 @@ impl AppBackend {
             }
         })?;
         old.lock();
+        self.clear_unlocked_passwords();
         *old = next;
         self.api_log.write().unwrap().clear();
         self.vault_signal("vault_changed");
@@ -166,8 +168,37 @@ impl AppBackend {
                 if c.local_path.is_some() {
                     ensure!(c.username == f.user, "请先退出当前账号");
                 }
+                if let Err(wait) = self.auth_limiter.check("cloud:login") {
+                    anyhow::bail!(
+                        "{}",
+                        super::AuthRateLimiter::format_lockout_zh("账号登录", wait)
+                    );
+                }
+                self.set_transition_stage("正在验证账号凭据…");
                 let (cl, k, secret, owner) =
-                    CloudClient::sign_in(&c.server, &f.user, &f.account, &f.name)?;
+                    match CloudClient::sign_in(&c.server, &f.user, &f.account, &f.name) {
+                        Ok(ok) => {
+                            self.auth_limiter.record_success("cloud:login");
+                            ok
+                        }
+                        Err(e) => {
+                            self.set_transition_stage("");
+                            if e.to_string() == "用户名或密码不正确"
+                                && let Some(lock_secs) =
+                                    self.auth_limiter.record_decrypt_failure("cloud:login")
+                            {
+                                anyhow::bail!(
+                                    "{}",
+                                    super::AuthRateLimiter::format_lockout_zh(
+                                        "账号登录",
+                                        lock_secs
+                                    )
+                                );
+                            }
+                            return Err(e);
+                        }
+                    };
+                self.set_transition_stage("正在初始化加密云端空间…");
                 let id = k.header.id.clone();
                 let cache = cache_root(&c.server, &f.user, &id)?;
                 let prepare = || -> Result<Vault> {
@@ -190,6 +221,7 @@ impl AppBackend {
                 let next = match prepare() {
                     Ok(v) => v,
                     Err(e) => {
+                        self.set_transition_stage("");
                         let _ = cl.end_session();
                         return Err(e);
                     }
@@ -211,14 +243,31 @@ impl AppBackend {
                     cfg.linked.insert(cache, id);
                 })?;
                 old.lock();
+                self.clear_unlocked_passwords();
                 *old = next;
-                self.api_log.write().unwrap().clear();
                 self.vault_signal("vault_changed");
+                drop(old);
+                self.api_log.write().unwrap().clear();
+                // Wait for full cloud sync to finish before returning & revealing the main workspace.
+                self.set_transition_stage("正在同步全部云端笔记与附件…");
+                let initial_sync = self.execute(Sync(false), Form::default());
+                self.set_transition_stage("");
                 out.switched = true;
-                message = "已登录".into();
+                out.sync_complete = initial_sync
+                    .as_ref()
+                    .is_ok_and(|result| result.sync_complete);
+                message = match initial_sync {
+                    Ok(_) if out.sync_complete => "已登录并同步完成".into(),
+                    Ok(status) => format!("已登录，{}", status.message),
+                    Err(_) if c.paused.contains(&self.config.read().unwrap().vault_path) => {
+                        "已登录，同步已暂停".into()
+                    }
+                    Err(_) => "已登录，云端同步稍后将自动重试".into(),
+                };
             }
             Logout => {
                 if let Some(local) = c.local_path.as_ref() {
+                    self.set_transition_stage("正在同步未保存的云端更改…");
                     let id = cache_id(&c)?;
                     ensure!(
                         local.is_dir()
@@ -229,6 +278,7 @@ impl AppBackend {
                     let next = Vault::open(local.clone())?;
                     let synced = !c.paused.contains(path)
                         && self.execute(Sync(false), Form::default()).is_ok();
+                    self.set_transition_stage("正在安全清理云端缓存并切回本地…");
                     let mut old = self.vault.write().unwrap();
                     ensure!(old.root() == path, "空间已更改");
                     let clean =
@@ -245,15 +295,17 @@ impl AppBackend {
                             .unwrap_or(false);
                     self.update_settings(return_local)?;
                     old.lock();
+                    self.clear_unlocked_passwords();
                     *old = next;
+                    self.vault_signal("vault_changed");
                     drop(old);
                     self.api_log.write().unwrap().clear();
-                    self.vault_signal("vault_changed");
                     out.switched = true;
                     let remote = client().and_then(|cl| cl.end_session());
                     let forgot = CloudClient::forget_url(&c.server).is_ok()
                         & credentials::store(&format!("cache-{id}"), b"revoked").is_ok();
                     let cleared = clean && remove_cache(&c).is_ok();
+                    self.set_transition_stage("");
                     message = if !forgot {
                         "已退出，请检查系统凭据存储"
                     } else if !cleared {
@@ -265,8 +317,10 @@ impl AppBackend {
                     }
                     .into();
                 } else {
+                    self.set_transition_stage("正在退出云端会话…");
                     client()?.logout()?;
                     self.update_settings(|cfg| cfg.username.clear())?;
+                    self.set_transition_stage("");
                     message = "已退出".into();
                 }
             }
@@ -377,20 +431,64 @@ impl AppBackend {
                 message = "已完成".into();
             }
             Unlock => {
-                self.vault.read().unwrap().unlock(pass)?;
-                out.refresh = true;
-                message = "已解锁".into();
+                if let Err(wait) = self.auth_limiter.check("vault:unlock") {
+                    anyhow::bail!(
+                        "{}",
+                        super::AuthRateLimiter::format_lockout_zh("安全库解锁", wait)
+                    );
+                }
+                match self.vault.read().unwrap().unlock(pass) {
+                    Ok(()) => {
+                        self.auth_limiter.record_success("vault:unlock");
+                        out.refresh = true;
+                        message = "已解锁".into();
+                    }
+                    Err(e) => {
+                        if let Some(lock_secs) =
+                            self.auth_limiter.record_decrypt_failure("vault:unlock")
+                        {
+                            anyhow::bail!(
+                                "{}",
+                                super::AuthRateLimiter::format_lockout_zh("安全库解锁", lock_secs)
+                            );
+                        }
+                        return Err(e);
+                    }
+                }
             }
             Recover => {
                 ensure!(c.secure && c.local_path.is_none(), "请先选择旧版加密库");
-                out.code = self
-                    .vault
-                    .write()
-                    .unwrap()
-                    .rewrap(pass, &f.new, true, true)?;
-                self.vault.read().unwrap().unlock(&f.new)?;
-                out.refresh = true;
-                message = "已恢复，请离线保存新的恢复密钥".into();
+                ensure!(f.new.chars().count() >= 10, "新主密码至少 10 个字符");
+                if let Err(wait) = self.auth_limiter.check("vault:recover") {
+                    anyhow::bail!(
+                        "{}",
+                        super::AuthRateLimiter::format_lockout_zh("恢复密钥验证", wait)
+                    );
+                }
+                // rewrap installs the unlocked store and rotates the recovery code atomically.
+                let recovered = self.vault.write().unwrap().rewrap(pass, &f.new, true, true);
+                match recovered {
+                    Ok(code) => {
+                        self.auth_limiter.record_success("vault:recover");
+                        out.code = code;
+                        out.refresh = true;
+                        message = "已恢复，请离线保存新的恢复密钥".into();
+                    }
+                    Err(e) => {
+                        if let Some(lock_secs) =
+                            self.auth_limiter.record_decrypt_failure("vault:recover")
+                        {
+                            anyhow::bail!(
+                                "{}",
+                                super::AuthRateLimiter::format_lockout_zh(
+                                    "恢复密钥验证",
+                                    lock_secs
+                                )
+                            );
+                        }
+                        return Err(e);
+                    }
+                }
             }
             Sync(_) | Acknowledge => {
                 let id = linked.context("尚未连接云端库")?;
@@ -460,7 +558,8 @@ impl AppBackend {
                         ensure!(h == local, "两台设备同时更改主密码，请保留恢复密钥并核对");
                     }
                 }
-                message = if r.incoming == 0 && r.pending == 0 && r.conflicts == 0 {
+                out.sync_complete = r.incoming == 0 && r.pending == 0 && r.conflicts == 0;
+                message = if out.sync_complete {
                     "已同步".into()
                 } else {
                     format!(
@@ -555,6 +654,44 @@ pub(super) fn verify_link(c: &AppConfig, path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn recovery_rotates_code_and_leaves_vault_unlocked() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("secure");
+    let (key, code) = KeyManager::create(VaultMode::Secure, "old-password")?;
+    let vault = Vault::create_secure(&path, key, &Default::default())?;
+    vault.lock();
+    let backend = AppBackend::new(
+        AppConfig {
+            vault_path: path.clone(),
+            secure: true,
+            ..Default::default()
+        },
+        vault,
+    );
+    let recover = |password: &str| {
+        backend.execute(
+            Command::Recover,
+            Form {
+                password: Zeroizing::new(code.clone()),
+                new: Zeroizing::new(password.into()),
+                ..Default::default()
+            },
+        )
+    };
+    assert!(recover("").is_err());
+    assert!(backend.vault.read().unwrap().locked());
+    let next = recover("new-password")?.code.unwrap();
+    assert_ne!(code, next);
+    assert!(!backend.vault.read().unwrap().locked());
+    let header = secure_vault::header(&path)?;
+    assert!(header.recover(&code).is_err());
+    header.recover(&next)?;
+    Vault::open(path)?.unlock("new-password")?;
+    Ok(())
+}
+
 #[cfg(all(test, windows))]
 #[test]
 #[ignore = "requires fresh local worker at port 8814"]
@@ -577,24 +714,7 @@ fn desktop_switch() -> Result<()> {
     };
     let vault = Vault::open(path.clone())?;
     let original = vault.create_note(note("local only"))?;
-    let backend = AppBackend {
-        config: cfg.into(),
-        vault: vault.into(),
-        events: tokio::sync::broadcast::channel(8).0,
-        api_log: Default::default(),
-        api_port_tx: Default::default(),
-        api_bind_error: Default::default(),
-        hotkey_rx: Default::default(),
-        hotkey_reload_tx: Default::default(),
-        tray_rx: Default::default(),
-        card_action_tx: std::sync::mpsc::channel().0,
-        card_action_rx: Default::default(),
-        unlocked_passwords: Default::default(),
-        unlocked_plaintexts: Default::default(),
-        open_card_note_ids: Default::default(),
-        active_note_dir: Default::default(),
-        last_internal_write_ms: Default::default(),
-    };
+    let backend = AppBackend::new(cfg, vault);
     CloudClient::login(
         url,
         user,

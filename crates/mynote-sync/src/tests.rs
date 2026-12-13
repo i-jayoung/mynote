@@ -171,7 +171,11 @@ fn exercise_worker(url: &str, init: &str, password: &str, master: &str) -> Resul
     let bytes = v.with_keys(|k| snapshot::encode(k, &tree))?;
     let name = "mynote-backup-20261213-180000.mnbak";
     ra.upload(name, &bytes)?;
+    let mut collision = bytes.clone();
+    collision.push(0);
+    assert!(rb.upload(name, &collision).is_err());
     assert_eq!(rb.list()?[0].name, name);
+    assert_eq!(rb.list()?[0].size_bytes, bytes.len() as u64);
     assert_eq!(rb.download(name)?, bytes);
     ra.delete(name)?;
     assert!(ra.list()?.is_empty());
@@ -270,6 +274,9 @@ fn pair(n: usize) -> Result<()> {
     assert!(x.push(&r).is_err());
     assert_eq!(r.items.borrow().len(), 1);
     assert_eq!(x.run(&a, &p, &r, false)?.sent, n - 1);
+    // Acknowledged echoes need no inbox rows or second secure tree scan.
+    x.pull(&r)?;
+    assert_eq!(x.counts()?.incoming, 0);
     assert_eq!(x.run(&a, &p, &r, false)?.sent, 0);
     let local = a.read().unwrap().export_tree()?;
     assert!(
@@ -588,6 +595,64 @@ fn concurrent_non_overlapping_edits_three_way_merge_without_conflict() -> Result
     assert!(note.tags.iter().any(|t| t == "mac"));
     assert!(note.body.contains("Windows updated line A"));
     assert!(note.body.contains("macOS updated line B"));
+    Ok(())
+}
+
+#[test]
+fn offline_folder_and_overlapping_shortened_note_converge() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let (key, _) = KeyManager::create(VaultMode::Secure, "unit-test-passphrase")?;
+    let id = key.header.id.clone();
+    let p = t.path().join("first");
+    let q = t.path().join("second");
+    let note = |body: &str| {
+        Tree::from([(
+            "folder/test.md".to_owned(),
+            Some(
+                format!(
+                    "---\nid: test-note\ntitle: Test\ncreated: date\nupdated: date\n---\n\n{body}"
+                )
+                .into_bytes(),
+            ),
+        )])
+    };
+    let a = RwLock::new(Vault::create_secure(
+        &p,
+        key.header.unlock("unit-test-passphrase")?,
+        &note("Price: 100"),
+    )?);
+    let b = RwLock::new(Vault::create_secure(
+        &q,
+        key,
+        &Tree::from([("folder".to_owned(), None)]),
+    )?);
+    let cloud = Cloud::default();
+    let mut x = SyncEngine::open(&t.path().join("x"), &id)?;
+    let mut y = SyncEngine::open(&t.path().join("y"), &id)?;
+    x.run(&a, &p, &cloud, false)?;
+    y.run(&b, &q, &cloud, false)?;
+    x.run(&a, &p, &cloud, false)?;
+    assert_eq!(a.read().unwrap().export_tree()?.len(), 2);
+    assert_eq!(
+        a.read().unwrap().export_tree()?,
+        b.read().unwrap().export_tree()?
+    );
+
+    // The shorter replacement is a prefix of the other, but neither is a continuation.
+    a.read().unwrap().replace_secure(&note("Price: 2"))?;
+    b.read().unwrap().replace_secure(&note("Price: 23"))?;
+    x.run(&a, &p, &cloud, false)?;
+    assert_eq!(y.run(&b, &q, &cloud, false)?.conflicts, 1);
+    x.run(&a, &p, &cloud, false)?;
+    let tree = a.read().unwrap().export_tree()?;
+    assert_eq!(tree, b.read().unwrap().export_tree()?);
+    let bodies = tree
+        .values()
+        .flatten()
+        .map(|v| std::str::from_utf8(v).unwrap())
+        .collect::<Vec<_>>();
+    assert!(bodies.iter().any(|s| s.ends_with("Price: 2")));
+    assert!(bodies.iter().any(|s| s.ends_with("Price: 23")));
     Ok(())
 }
 

@@ -7,6 +7,7 @@ use opaque_ke::{
 };
 use rand::{RngCore, rngs::OsRng};
 use serde_json::{Value as V, json};
+use std::cell::Cell;
 use worker::*;
 type Res<T> = anyhow::Result<T>;
 use anyhow::{Context as AnyContext, ensure};
@@ -37,25 +38,58 @@ fn text<'a>(body: &'a V, k: &str) -> Res<&'a str> {
 fn id(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+fn add_security_headers(mut r: Response) -> Res<Response> {
+    let h = r.headers_mut();
+    let _ = h.set("X-Content-Type-Options", "nosniff");
+    let _ = h.set("Cache-Control", "no-store");
+    let _ = h.set("X-Frame-Options", "DENY");
+    Ok(r)
+}
 fn ok(v: V) -> Res<Response> {
-    Ok(Response::from_json(&v)?)
+    add_security_headers(Response::from_json(&v)?)
 }
 fn reject(n: u16) -> Res<Response> {
-    Ok(Response::error("request denied", n)?)
+    add_security_headers(Response::error("request denied", n)?)
+}
+fn reject_rate_limited(retry_after: i64) -> Res<Response> {
+    let secs = retry_after.max(1);
+    let mut resp = Response::from_json(&json!({
+        "error": "rate_limited",
+        "retryAfter": secs
+    }))?
+    .with_status(429);
+    let _ = resp.headers_mut().set("Retry-After", &secs.to_string());
+    add_security_headers(resp)
 }
 #[durable_object]
 pub struct Coordinator {
     env: Env,
     state: State,
+    schema_ready: Cell<bool>,
 }
 impl DurableObject for Coordinator {
     fn new(state: State, env: Env) -> Self {
-        Self { env, state }
+        Self {
+            env,
+            state,
+            schema_ready: Cell::new(false),
+        }
     }
     async fn fetch(&self, req: Request) -> Result<Response> {
         match self.route(req).await {
             Ok(r) => Ok(r),
-            Err(_) => Response::error("invalid request", 400),
+            Err(_) => reject(400).map_err(|_| Error::RustError("invalid request".into())),
         }
     }
     async fn websocket_message(
@@ -138,6 +172,52 @@ impl Coordinator {
         self.put(&k, json!(count + 1), 120)?;
         Ok(true)
     }
+    fn ip_id(ip: &str) -> String {
+        if ip.is_empty() {
+            "unknown".to_string()
+        } else {
+            digest(ip.as_bytes())
+        }
+    }
+    fn check_lock(&self, lock_key: &str) -> Res<Option<i64>> {
+        let until = self.get(lock_key)?.as_i64().unwrap_or(0);
+        let rem = until - now();
+        if rem > 0 { Ok(Some(rem)) } else { Ok(None) }
+    }
+    /// Records an auth/token failure and applies progressive lockout persisted in SQLite `kv`.
+    /// IP thresholds: 5→5m, 10→15m, 15+→60m. Account thresholds: 10→15m, 15+→60m.
+    fn record_failure(&self, fail_key: &str, lock_key: &str, is_ip: bool) -> Res<Option<i64>> {
+        let count = self.get(fail_key)?.as_i64().unwrap_or(0) + 1;
+        let lock_secs = if is_ip {
+            if count >= 15 {
+                Some(3600)
+            } else if count >= 10 {
+                Some(900)
+            } else if count >= 5 {
+                Some(300)
+            } else {
+                None
+            }
+        } else if count >= 15 {
+            Some(3600)
+        } else if count >= 10 {
+            Some(900)
+        } else {
+            None
+        };
+        // Count failures for 15 minutes of unlocked time. Otherwise the
+        // 15-minute lock expires together with its own escalation counter.
+        self.put(fail_key, json!(count), 900 + lock_secs.unwrap_or(0))?;
+        if let Some(secs) = lock_secs {
+            self.put(lock_key, json!(now() + secs), secs)?;
+        }
+        Ok(lock_secs)
+    }
+    fn clear_failures(&self, fail_key: &str, lock_key: &str) -> Res<()> {
+        self.del(fail_key)?;
+        self.del(lock_key)?;
+        Ok(())
+    }
     fn grant(&self, mut d: V) -> Res<Response> {
         let a = token();
         let r = token();
@@ -171,21 +251,36 @@ impl Coordinator {
             let _ = ws.send_with_str(&payload);
         }
     }
-    fn authenticated(&self, device: &str, auth: &str) -> Res<bool> {
-        let d = self.get(&format!("device:{device}"))?;
-        Ok(d["access"] == digest(auth.as_bytes()) && d["expires"].as_i64().unwrap_or(0) > now())
+    fn authenticated(d: &V, auth: &str) -> bool {
+        let Some(expected) = d["access"].as_str() else {
+            return false;
+        };
+        ct_eq(expected, &digest(auth.as_bytes())) && d["expires"].as_i64().unwrap_or(0) > now()
     }
     fn account(&self, path: &str, b: &V, ip: &str, auth: &str, device: &str) -> Res<Response> {
         self.sql("DELETE FROM kv WHERE expires<=?", vec![now().into()])?;
-        if !self.rate(ip, 40)? || !self.rate("owner", 80)? {
-            return reject(429);
+        let ip_hash = Self::ip_id(ip);
+        let ip_fail = format!("fail:ip:{ip_hash}");
+        let ip_lock = format!("lock:ip:{ip_hash}");
+        if let Some(rem) = self.check_lock(&ip_lock)? {
+            return reject_rate_limited(rem);
+        }
+        if !self.rate(&format!("auth-ip:{ip_hash}"), 25)? || !self.rate("owner", 80)? {
+            return reject_rate_limited(60);
         }
         let owner = self.get("owner")?;
         if path == "/v1/auth/refresh" {
             let d = self.get(&format!("device:{device}"))?;
-            if d["refresh"] != digest(text(b, "refresh")?.as_bytes()) {
+            let valid = d["refresh"].as_str().is_some_and(|exp| {
+                ct_eq(exp, &digest(text(b, "refresh").unwrap_or("").as_bytes()))
+            });
+            if !valid {
+                if let Some(secs) = self.record_failure(&ip_fail, &ip_lock, true)? {
+                    return reject_rate_limited(secs);
+                }
                 return reject(401);
             }
+            self.clear_failures(&ip_fail, &ip_lock)?;
             return self.grant(d);
         }
         let user = text(b, "username")?;
@@ -213,20 +308,28 @@ impl Coordinator {
         {
             let resetting = path.ends_with("/reset");
             if member {
-                if !self.authenticated(device, auth)?
+                if !Self::authenticated(&session, auth)
                     || !sid.is_empty()
                     || scope.is_empty()
                     || !record.is_null()
                     || user.trim() != user
                 {
+                    if let Some(secs) = self.record_failure(&ip_fail, &ip_lock, true)? {
+                        return reject_rate_limited(secs);
+                    }
                     return reject(403);
                 }
             } else if path.ends_with("bootstrap") {
                 if !record.is_null()
                     || auth.len() < 32
-                    || digest(auth.as_bytes())
-                        != digest(self.env.secret("BOOTSTRAP")?.to_string().as_bytes())
+                    || !ct_eq(
+                        &digest(auth.as_bytes()),
+                        &digest(self.env.secret("BOOTSTRAP")?.to_string().as_bytes()),
+                    )
                 {
+                    if let Some(secs) = self.record_failure(&ip_fail, &ip_lock, true)? {
+                        return reject_rate_limited(secs);
+                    }
                     return reject(403);
                 }
             } else if resetting {
@@ -234,15 +337,24 @@ impl Coordinator {
                     || !home.is_null()
                     || record["user"] != user
                     || auth.len() < 32
-                    || digest(auth.as_bytes())
-                        != digest(self.env.secret("RESET")?.to_string().as_bytes())
+                    || !ct_eq(
+                        &digest(auth.as_bytes()),
+                        &digest(self.env.secret("RESET")?.to_string().as_bytes()),
+                    )
                     || !self
                         .get(&format!("reset:{}", digest(auth.as_bytes())))?
                         .is_null()
                 {
+                    if let Some(secs) = self.record_failure(&ip_fail, &ip_lock, true)? {
+                        return reject_rate_limited(secs);
+                    }
                     return reject(403);
                 }
-            } else if sid != scope || !self.authenticated(device, auth)? || record["user"] != user {
+            } else if sid != scope || !Self::authenticated(&session, auth) || record["user"] != user
+            {
+                if let Some(secs) = self.record_failure(&ip_fail, &ip_lock, true)? {
+                    return reject_rate_limited(secs);
+                }
                 return reject(403);
             }
             let pending = format!("register:{path}:{scope}:{}", digest(auth.as_bytes()));
@@ -316,12 +428,20 @@ impl Coordinator {
             self.close_sockets_with_tag(&format!("s:{scope}"), Some(device));
             return ok(json!({}));
         }
+        let acct_fail = format!("fail:acct:{scope}");
+        let acct_lock = format!("lock:acct:{scope}");
+        if let Some(rem) = self.check_lock(&acct_lock)? {
+            return reject_rate_limited(rem);
+        }
         if record["user"] != user {
+            if let Some(secs) = self.record_failure(&ip_fail, &ip_lock, true)? {
+                return reject_rate_limited(secs);
+            }
             return reject(401);
         }
-        if path.ends_with("/start") {
-            if !self.rate("login", 12)? {
-                return reject(429);
+        if path == "/v1/auth/login/start" {
+            if !self.rate(&format!("login-ip:{ip_hash}"), 10)? || !self.rate("login", 12)? {
+                return reject_rate_limited(60);
             }
             let setup = ServerSetup::<Suite>::deserialize(&B64.decode(text(&record, "setup")?)?)?;
             let file = ServerRegistration::deserialize(&B64.decode(text(&record, "file")?)?)?;
@@ -354,19 +474,35 @@ impl Coordinator {
             )
             .is_err()
         {
+            let ip_locked = self.record_failure(&ip_fail, &ip_lock, true)?;
+            let acct_locked = self.record_failure(&acct_fail, &acct_lock, false)?;
+            if let Some(secs) = ip_locked.or(acct_locked) {
+                return reject_rate_limited(secs);
+            }
             return reject(401);
         }
+        self.clear_failures(&ip_fail, &ip_lock)?;
+        self.clear_failures(&acct_fail, &acct_lock)?;
         let name = text(b, "name")?;
         ensure!(name.len() < 160, "name");
         self.grant(json!({"device":token(),"name":name,"created":now(),"scope":scope}))
     }
-    async fn route(&self, mut req: Request) -> Res<Response> {
+    fn ensure_schema(&self) -> Res<()> {
+        if self.schema_ready.get() {
+            return Ok(());
+        }
         self.sql("CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT NOT NULL,expires INTEGER NOT NULL)",vec![])?;
+        self.sql("CREATE INDEX IF NOT EXISTS expiry ON kv(expires)", vec![])?;
         self.sql("CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY AUTOINCREMENT,vault TEXT,obj TEXT,op TEXT,rev INTEGER,v TEXT,ts INTEGER, UNIQUE(vault,obj,rev), UNIQUE(vault,op))",vec![])?;
         self.sql(
             "CREATE INDEX IF NOT EXISTS changelog ON changes(vault,seq)",
             vec![],
         )?;
+        self.schema_ready.set(true);
+        Ok(())
+    }
+    async fn route(&self, mut req: Request) -> Res<Response> {
+        self.ensure_schema()?;
         let method = req.method();
         let path = req.path();
         let auth = req.headers().get("Authorization")?.unwrap_or_default();
@@ -395,14 +531,25 @@ impl Coordinator {
         if method == Method::Post && path.starts_with("/v1/auth/") && !path.ends_with("/logout") {
             return self.account(&path, &b, &ip, auth, &device);
         }
-        if !self.authenticated(&device, auth)? {
+        let dev = format!("device:{device}");
+        let mut last = self.get(&dev)?;
+        if !Self::authenticated(&last, auth) {
+            // A failed login behind a shared NAT should not block the sync
+            // traffic of other devices with valid, established sessions.
+            let ip_hash = Self::ip_id(&ip);
+            let ip_fail = format!("fail:ip:{ip_hash}");
+            let ip_lock = format!("lock:ip:{ip_hash}");
+            if let Some(rem) = self.check_lock(&ip_lock)? {
+                return reject_rate_limited(rem);
+            }
+            if let Some(secs) = self.record_failure(&ip_fail, &ip_lock, true)? {
+                return reject_rate_limited(secs);
+            }
             return reject(401);
         }
         if !self.rate(&format!("sync:{device}"), 2400)? {
-            return reject(429);
+            return reject_rate_limited(60);
         }
-        let dev = format!("device:{device}");
-        let mut last = self.get(&dev)?;
         if last["last"].as_i64().unwrap_or_default() + 60 < now() {
             last["last"] = now().into();
             self.sql(
@@ -618,7 +765,10 @@ impl Coordinator {
                                 },
                             "hash"
                         );
-                        bucket
+                        if backup && !self.get(&format!("backup:{v}:{item}"))?.is_null() {
+                            return reject(409);
+                        }
+                        let stored = bucket
                             .put(&key, data)
                             .only_if(Conditional {
                                 etag_does_not_match: Some("*".into()),
@@ -627,6 +777,11 @@ impl Coordinator {
                             .execute()
                             .await?;
                         if backup {
+                            // A failed conditional PUT may safely deduplicate a
+                            // content-addressed blob, but not a named snapshot.
+                            if stored.is_none() {
+                                return reject(409);
+                            }
                             self.put(
                                 &format!("backup:{v}:{item}"),
                                 json!({"name":item,"sizeBytes":len,"modifiedMs":now()*1000}),
@@ -639,9 +794,8 @@ impl Coordinator {
                         let Some(obj) = bucket.get(&key).execute().await? else {
                             return reject(404);
                         };
-                        Ok(Response::from_bytes(
-                            obj.body().context("body")?.bytes().await?,
-                        )?)
+                        let stream = obj.body().context("body")?.stream()?;
+                        add_security_headers(Response::from_stream(stream)?)
                     }
                     Method::Delete if backup => {
                         bucket.delete(&key).await?;
@@ -669,7 +823,9 @@ impl Coordinator {
                         .is_some(),
                     "missing blob"
                 );
-                if !self.authenticated(&device, auth)? || self.get(&access)? != info["public"] {
+                if !Self::authenticated(&self.get(&dev)?, auth)
+                    || self.get(&access)? != info["public"]
+                {
                     return reject(403);
                 }
                 op.device = device;

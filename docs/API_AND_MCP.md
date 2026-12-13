@@ -25,13 +25,17 @@ MyNote 提供三种自动化与 AI 接入方式，访问当前已授权的本地
 | `GET` | `/v1/notes/{id}` | 按 ID 或精确标题读取完整笔记（含正文与元数据） |
 | `POST` | `/v1/notes` | 新建笔记：`{"title","body","folder","tags","pinned"}` |
 | `PATCH` | `/v1/notes/{id}` | 更新笔记；支持 `{"append": "..."}` 在末尾追加内容 |
-| `DELETE` | `/v1/notes/{id}` | 将笔记移入系统回收站 |
+| `DELETE` | `/v1/notes/{id}` | 将笔记移入应用内回收站 |
+| `GET` | `/v1/trash` | 列出已删除笔记 |
+| `POST` | `/v1/trash/{id}/restore` | 恢复笔记 |
 | `GET` | `/v1/folders` | 列出所有文件夹（含嵌套路径与笔记数） |
 | `POST` | `/v1/folders` | 新建文件夹：`{"path": "工作/项目A"}` |
 | `PATCH` | `/v1/folders` | 重命名文件夹：`{"oldPath": "...", "newPath": "..."}` |
 | `DELETE` | `/v1/folders?path=...` | 删除文件夹（移入回收站） |
 | `GET` | `/v1/tags` | 列出所有标签及使用次数 |
-| `GET` | `/v1/events` | SSE 实时事件流（支持 `?token=<TOKEN>`） |
+| `PATCH` | `/v1/tags` | 重命名标签，传入 `oldTag` 和 `newTag` |
+| `DELETE` | `/v1/tags?name=...` | 删除标签，保留笔记 |
+| `GET` | `/v1/events` | SSE 实时事件流。推荐使用认证头，兼容 `?token=<TOKEN>`。锁库、换库或重置令牌后需重新连接 |
 | `POST` | `/mcp` | Streamable HTTP MCP JSON-RPC 2.0 端点 |
 
 ### 示例：创建与追加笔记
@@ -57,7 +61,9 @@ curl -X PATCH "http://127.0.0.1:7878/v1/notes/$NOTE_ID" \
 
 支持两种模式，均在桌面端 **设置 → AI 与 MCP** 中提供一键复制配置：
 
-### 方式一：Stdio MCP（无需打开桌面端）
+### 方式一：Stdio MCP
+
+以下示例适用于普通本地目录，可以独立运行。安全库请使用桌面端生成的配置，保留 `--secure` 参数。桌面端需要开启本地 API 并解锁对应库。即使缓存目录被清理，该参数也能防止误建普通库。
 ```json
 {
   "mcpServers": {
@@ -84,7 +90,7 @@ curl -X PATCH "http://127.0.0.1:7878/v1/notes/$NOTE_ID" \
 ```
 
 ### 已实现的 MCP 能力
-- **Tools (10)**：`list_notes`、`read_note`、`create_note`、`update_note`、`append_to_note`、`delete_note`、`list_folders`、`create_folder`、`list_tags`、`get_vault_info`
+- **16 个工具**包括 `list_notes`、`read_note`、`create_note`、`update_note`、`append_to_note`、`delete_note`、`list_trash`、`restore_note`、`list_folders`、`create_folder`、`rename_folder`、`delete_folder`、`list_tags`、`rename_tag`、`delete_tag` 和 `get_vault_info`。
 - **Resources**：`mynote://notes/{id}`（读取任意笔记 Markdown 内容）
 - **Prompts**：`daily_summary`（汇总近期笔记并提炼待办）、`organize_inbox`（整理收件箱文件夹与标签）
 
@@ -93,4 +99,4 @@ curl -X PATCH "http://127.0.0.1:7878/v1/notes/$NOTE_ID" \
 ## 4. AI Skill
 
 Skill 模板位于 [skills/mynote/SKILL.md](../skills/mynote/SKILL.md)。
-在桌面端 **设置 → AI 与 MCP** 点击 **一键安装 Skill**，会自动替换你的笔记库路径与端口，并写入 `~/.agents/skills/mynote/SKILL.md`，让 AI 助手自动发现并按规范调用 MyNote。
+在桌面端 **设置 → AI 与 MCP** 点击 **一键安装 Skill**，会按当前端口生成 `~/.agents/skills/mynote/SKILL.md`。模板不写入令牌和私有笔记库路径。更改端口或升级模板后可重新安装。

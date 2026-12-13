@@ -6,7 +6,7 @@
 use super::editor::{CaretBg, SmoothCaretOverlay};
 use super::helpers::ease_out_cubic;
 use crate::backend::card_window::{DesktopRect, NativeCardWindow, active_work_area, is_mouse_button_down};
-use crate::backend::{AppBackend, CardToMainAction};
+use crate::backend::{AppBackend, AuthRateLimiter, CardToMainAction};
 use crate::theme as t;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -103,6 +103,38 @@ pub struct DesktopCardManager {
     cards: HashMap<u64, ManagedCard>,
     opening_cards: HashMap<u64, Option<String>>,
     main_window: Option<(AnyWindowHandle, WeakEntity<super::MyNoteApp>)>,
+    // When a forced lock coincides with a failed write, keep only ciphertext
+    // until this vault is unlocked. Never write an older draft over a live note.
+    pending_drafts: Vec<LockedDraft>,
+}
+
+struct LockedDraft {
+    vault_id: String,
+    data: Vec<u8>,
+}
+
+impl LockedDraft {
+    fn seal(vault: &mynote_core::Vault, title: &str, body: &str, password: Option<&str>) -> anyhow::Result<Self> {
+        let protected = password.map(|p| mynote_core::encrypt_note_body(body, p)).transpose()?;
+        let data = zeroize::Zeroizing::new(serde_json::to_vec(&(title, protected.as_deref().unwrap_or(body)))?);
+        vault.with_keys(|k| Ok(Self {
+            vault_id: k.header.id.clone(),
+            data: k.seal("desktop-card-draft", &k.header.id, &data)?,
+        }))
+    }
+
+    fn restore(&self, vault: &mynote_core::Vault) -> anyhow::Result<Note> {
+        let data = vault.with_keys(|k| {
+            anyhow::ensure!(k.header.id == self.vault_id, "草稿属于另一个笔记库");
+            k.open("desktop-card-draft", &self.vault_id, &self.data)
+        })?;
+        let (title, body): (String, String) = serde_json::from_slice(&data)?;
+        vault.create_note(CreateNoteInput {
+            title: Some(format!("恢复的卡片草稿 · {title}")),
+            body: Some(body),
+            ..Default::default()
+        })
+    }
 }
 
 impl Global for DesktopCardManager {}
@@ -226,6 +258,10 @@ impl DesktopCardManager {
     /// Restores persisted desktop cards from `AppConfig` on startup (or after vault unlock).
     pub fn restore_persisted(backend: Arc<AppBackend>, cx: &mut App) {
         Self::init(cx);
+        if backend.vault.read().unwrap().locked() {
+            return;
+        }
+        Self::retry_drafts(&backend, cx);
         let saved = {
             let cfg = backend.config.read().unwrap();
             cfg.desktop_cards.clone()
@@ -252,6 +288,69 @@ impl DesktopCardManager {
             Self::open_or_focus_note(backend.clone(), Some(st.note_id.clone()), Some(st), false, cx);
         }
         Self::persist_all(&backend, cx);
+    }
+
+    fn retry_drafts(backend: &AppBackend, cx: &mut App) {
+        let mgr = cx.global_mut::<Self>();
+        if mgr.pending_drafts.is_empty() {
+            return;
+        }
+        let vault = backend.vault.write().unwrap();
+        mgr.pending_drafts.retain(|draft| {
+            let Ok(note) = draft.restore(&vault) else { return true };
+            let _ = backend.card_action_tx.send(CardToMainAction::VaultMutated {
+                note_id: note.id, immediate_sync: true,
+            });
+            false
+        });
+    }
+
+    pub(super) fn protect_unsaved(backend: &AppBackend, cx: &mut App) {
+        let Some(mgr) = cx.try_global::<Self>() else { return };
+        let cards: Vec<_> = mgr.cards.values().map(|c| c.view.clone()).collect();
+        for view in cards {
+            let draft = view.update(cx, |card, cx| {
+                if !card.dirty { return None; }
+                let password = if card.encrypted {
+                    Some(backend.unlocked_password(card.note_id.as_deref()?)?)
+                } else { None };
+                LockedDraft::seal(
+                    &backend.vault.read().unwrap(),
+                    &card.title_input.read(cx).value(),
+                    &card.body_input.read(cx).value(),
+                    password.as_deref(),
+                ).ok()
+            });
+            if let Ok(Some(draft)) = draft {
+                cx.global_mut::<Self>().pending_drafts.push(draft);
+            }
+        }
+    }
+
+    pub(super) fn drafts_pending(backend: &AppBackend, cx: &mut App) -> bool {
+        Self::retry_drafts(backend, cx);
+        !cx.global::<Self>().pending_drafts.is_empty()
+    }
+
+    /// Commit pending edits before a backup, lock, vault switch or shutdown. Updating
+    /// a card can mutate the registry, so never hold a registry borrow across it.
+    pub(super) fn flush_pending(cx: &mut App) -> Result<bool, ()> {
+        let Some(mgr) = cx.try_global::<Self>() else {
+            return Ok(false);
+        };
+        let cards: Vec<_> = mgr.cards.values().map(|c| c.view.clone()).collect();
+        let mut wrote = false;
+        for view in cards {
+            if let Ok((saved, dirty)) = view.update(cx, |card, cx| {
+                (card.flush_save(cx), card.dirty)
+            }) {
+                if dirty {
+                    return Err(());
+                }
+                wrote |= saved;
+            }
+        }
+        Ok(wrote)
     }
 
     /// Closes all floating desktop cards (e.g. when locking secure vault or switching vaults).
@@ -404,9 +503,7 @@ impl DesktopCardManager {
                 st.height.clamp(MIN_CARD_H, MAX_CARD_H),
             )
             .clamp_into(work, 12.0);
-            let dy = st
-                .dock_y
-                .clamp(work.y + 12.0, (work.bottom() - dock_h - 12.0).max(work.y + 12.0));
+            let dy = fit_dock_y(work, st.dock_y, dock_h, &occupied_slots);
             (rect, dy, st.pinned, st.docked)
         } else {
             let cascade = ((card_count % 5) as f32) * 26.0;
@@ -446,25 +543,33 @@ impl DesktopCardManager {
         let backend_for_open = backend.clone();
         let note_id_for_reg = note_id.clone();
         let open_task = cx.open_window(opts, move |window, cx| {
+            let cancelled = cx.global_mut::<DesktopCardManager>().opening_cards.remove(&card_id).is_none();
+            let occupied = DesktopCardManager::other_dock_slots(card_id, cx);
+            let dock_y = fit_dock_y(work, dock_y, dock_h, &occupied);
             let view = cx.new(|cx| {
                 DesktopCardView::new(
                     card_id,
                     backend_for_open.clone(),
-                    initial_note,
+                    if cancelled { None } else { initial_note },
                     expanded_rect,
                     dock_y,
                     pinned,
                     start_docked,
                     should_focus,
+                    cancelled,
                     window,
                     cx,
                 )
             });
+            // A vault switch can cancel an opening card before the OS creates its window.
+            if cancelled {
+                window.remove_window();
+                return view;
+            }
             let weak_view = view.downgrade();
             let win_handle = window.window_handle();
             {
                 let mgr = cx.global_mut::<DesktopCardManager>();
-                mgr.opening_cards.remove(&card_id);
                 mgr.cards.insert(
                     card_id,
                     ManagedCard {
@@ -600,6 +705,16 @@ impl DesktopCardManager {
     }
 }
 
+fn fit_dock_y(area: DesktopRect, preferred: f32, height: f32, occupied: &[(f32, f32)]) -> f32 {
+    let top = area.y + 10.0;
+    let y = preferred.clamp(top, (area.bottom() - height - 10.0).max(top));
+    if occupied.iter().any(|&(oy, oh)| y < oy + oh + DOCK_GAP && y + height + DOCK_GAP > oy) {
+        compute_non_overlapping_dock_y(area, height, occupied)
+    } else {
+        y
+    }
+}
+
 fn compute_non_overlapping_dock_y(area: DesktopRect, tab_h: f32, occupied: &[(f32, f32)]) -> f32 {
     let min_y = area.y + 72.0;
     let max_y = (area.bottom() - tab_h - 14.0).max(min_y);
@@ -705,6 +820,8 @@ pub struct DesktopCardView {
     dirty: bool,
     is_saving: bool,
     transition: CardTransition,
+    dock_hovered: bool,
+    hover_watch_gen: u64,
     status_text: String,
     suppress_input_events: bool,
 
@@ -732,11 +849,12 @@ impl DesktopCardView {
         pinned: bool,
         start_docked: bool,
         focus_immediately: bool,
+        cancelled: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         window.set_rem_size(cx.theme().font_size);
-        let native = NativeCardWindow::from_window(window);
+        let native = if cancelled { None } else { NativeCardWindow::from_window(window) };
         let init_target = if let Some(n) = native {
             if start_docked {
                 let work = n.work_area();
@@ -789,7 +907,9 @@ impl DesktopCardView {
         let body_input = cx.new(|cx| {
             let mut s = TextareaState::new(window, cx)
                 .placeholder("直接输入内容，自动保存至收件箱…");
+            let end = init_body.len();
             s.set_value(init_body, window, cx);
+            s.set_selected_range(end..end, cx);
             s
         });
         let body_caret =
@@ -911,7 +1031,14 @@ impl DesktopCardView {
 
         // Ensure unregistering cleanly if OS closes window directly
         let backend_close = backend.clone();
+        let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
+            if weak.update(cx, |card, cx| {
+                card.flush_save(cx);
+                card.dirty
+            }).unwrap_or(false) {
+                return false;
+            }
             DesktopCardManager::unregister_card(card_id, &backend_close, true, cx);
             true
         });
@@ -953,6 +1080,8 @@ impl DesktopCardView {
             dirty: false,
             is_saving: false,
             transition: CardTransition::Idle,
+            dock_hovered: false,
+            hover_watch_gen: 0,
             status_text: if encrypted {
                 if is_unlocked {
                     "已解锁 · 加密保存".into()
@@ -989,7 +1118,7 @@ impl DesktopCardView {
                         if card.is_locked() {
                             card.pwd_input.update(cx, |s, cx| s.focus(window, cx));
                         } else {
-                            card.body_input.update(cx, |s, cx| s.focus(window, cx));
+                            card.focus_body_at_end(window, cx);
                         }
                     }
                     cx.notify();
@@ -1013,7 +1142,7 @@ impl DesktopCardView {
                             if card.is_locked() {
                                 card.pwd_input.update(cx, |s, cx| s.focus(window, cx));
                             } else {
-                                card.body_input.update(cx, |s, cx| s.focus(window, cx));
+                                card.focus_body_at_end(window, cx);
                             }
                         });
                     }
@@ -1023,6 +1152,65 @@ impl DesktopCardView {
         }
 
         view
+    }
+
+    fn focus_body_at_end(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.body_input.update(cx, |s, cx| {
+            let end = s.text().len();
+            s.set_selected_range(end..end, cx);
+            s.focus(window, cx);
+        });
+    }
+
+    fn set_dock_hovered(&mut self, hovered: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dock_hovered == hovered {
+            return;
+        }
+        self.dock_hovered = hovered;
+        self.hover_watch_gen = self.hover_watch_gen.wrapping_add(1);
+        cx.notify();
+
+        if hovered && let Some(native) = self.native {
+            let seq = self.hover_watch_gen;
+            // Safety guard for macOS non-activating floating panels at the screen edge where
+            // AppKit occasionally omits `mouseExited:` when moving rapidly into another app.
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(110))
+                        .await;
+                    let still_watching = this
+                        .read_with(cx, |card, _| {
+                            card.hover_watch_gen == seq
+                                && card.dock_hovered
+                                && card.mode == CardMode::DockedRight
+                        })
+                        .unwrap_or(false);
+                    if !still_watching {
+                        break;
+                    }
+                    let inside = match (native.cursor_pos(), native.frame()) {
+                        (Some((cx_pos, cy_pos)), Some(f)) => {
+                            cx_pos >= f.x - 2.0
+                                && cx_pos <= f.right() + 2.0
+                                && cy_pos >= f.y - 2.0
+                                && cy_pos <= f.bottom() + 2.0
+                        }
+                        _ => false,
+                    };
+                    if !inside {
+                        let _ = this.update(cx, |card, cx| {
+                            if card.hover_watch_gen == seq && card.dock_hovered {
+                                card.dock_hovered = false;
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
     }
 
     fn is_unlocked(&self) -> bool {
@@ -1038,7 +1226,7 @@ impl DesktopCardView {
 
     fn display_title(&self, cx: &App) -> String {
         let title = self.title_input.read(cx).value().to_string();
-        let body = if self.is_locked() {
+        let body = if !title.trim().is_empty() || self.encrypted {
             String::new()
         } else {
             self.body_input.read(cx).value().to_string()
@@ -1271,6 +1459,8 @@ impl DesktopCardView {
                     }
                     card.mode = CardMode::Expanded;
                     card.transition = CardTransition::ExpandingIn;
+                    card.dock_hovered = false;
+                    card.hover_watch_gen = card.hover_watch_gen.wrapping_add(1);
                     card.mode_anim_seq = card.mode_anim_seq.wrapping_add(1);
                     card.sync_manager_meta(cx);
                     cx.notify();
@@ -1339,6 +1529,9 @@ impl DesktopCardView {
         }
         if !self.is_locked() {
             self.flush_save(cx);
+            if self.dirty {
+                return;
+            }
         }
         if self.crypto_panel != CardCryptoPanel::None {
             self.crypto_panel = CardCryptoPanel::None;
@@ -1356,17 +1549,8 @@ impl DesktopCardView {
         }
 
         let dock_h = self.current_dock_height(cx);
-        let min_y = work.y + 10.0;
-        let max_y = (work.bottom() - dock_h - 10.0).max(min_y);
         let occupied = DesktopCardManager::other_dock_slots(self.card_id, cx);
-        let mut target_y = self.dock_y.clamp(min_y, max_y);
-        // If our saved dock_y collides with another card on the right edge, gracefully resolve overlap
-        let overlaps = occupied.iter().any(|&(oy, oh)| {
-            target_y < oy + oh + DOCK_GAP && target_y + dock_h + DOCK_GAP > oy
-        });
-        if overlaps {
-            target_y = compute_non_overlapping_dock_y(work, dock_h, &occupied);
-        }
+        let target_y = fit_dock_y(work, self.dock_y, dock_h, &occupied);
         self.dock_y = target_y;
 
         let to_rect = DesktopRect::new(work.right() - DOCK_W, self.dock_y, DOCK_W, dock_h);
@@ -1418,8 +1602,9 @@ impl DesktopCardView {
     }
 
     fn close_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_locked() {
-            self.flush_save(cx);
+        self.flush_save(cx);
+        if self.dirty {
+            return;
         }
         DesktopCardManager::unregister_card(self.card_id, &self.backend, true, cx);
         window.remove_window();
@@ -1643,9 +1828,20 @@ impl DesktopCardView {
             return false;
         }
 
+        let creating = self.note_id.is_none();
         let Some(note_id) = self.ensure_note_created(cx) else {
+            self.save_failed(cx);
             return false;
         };
+        // Creation already wrote the full body and generated a title. A second write
+        // here used to replace that title with “无标题” and emit a duplicate event.
+        if creating {
+            self.dirty = false;
+            self.is_saving = false;
+            self.status_text = "已保存".into();
+            cx.notify();
+            return true;
+        }
 
         let title = if raw_title.is_empty() {
             "无标题".to_string()
@@ -1711,10 +1907,20 @@ impl DesktopCardView {
             cx.notify();
             return true;
         }
+        self.save_failed(cx);
         false
     }
 
+    fn save_failed(&mut self, cx: &mut Context<Self>) {
+        self.is_saving = false;
+        self.status_text = "保存失败，草稿已保留".into();
+        cx.notify();
+    }
+
     pub fn reload_from_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dirty {
+            return;
+        }
         let Some(ref nid) = self.note_id.clone() else {
             return;
         };
@@ -1796,9 +2002,8 @@ impl DesktopCardView {
         {
             let work = native.work_area();
             let dh = self.current_dock_height(cx);
-            let min_y = work.y + 8.0;
-            let max_y = (work.bottom() - dh - 8.0).max(min_y);
-            self.dock_y = self.dock_y.clamp(min_y, max_y);
+            let occupied = DesktopCardManager::other_dock_slots(self.card_id, cx);
+            self.dock_y = fit_dock_y(work, self.dock_y, dh, &occupied);
             let next_rect = DesktopRect::new(work.right() - DOCK_W, self.dock_y, DOCK_W, dh);
             self.sync_manager_meta(cx);
             cx.spawn_in(window, async move |this, cx| {
@@ -1866,6 +2071,10 @@ impl DesktopCardView {
 
         // Flush/create note first so current edits are included in ciphertext
         self.flush_save(cx);
+        if self.dirty {
+            self.crypto_error = Some("保存失败，未加密".into());
+            return;
+        }
         let Some(nid) = self.ensure_note_created(cx) else {
             self.crypto_error = Some("创建笔记失败".into());
             cx.notify();
@@ -1910,6 +2119,12 @@ impl DesktopCardView {
         let Some(nid) = self.note_id.clone() else {
             return;
         };
+        let rate_scope = format!("note:{nid}");
+        if let Err(secs) = self.backend.auth_limiter.check(&rate_scope) {
+            self.crypto_error = Some(AuthRateLimiter::format_lockout_zh("笔记解密", secs));
+            cx.notify();
+            return;
+        }
         let pwd = self.pwd_input.read(cx).value().to_string();
         if pwd.is_empty() {
             self.crypto_error = Some("请输入解锁密码".into());
@@ -1924,6 +2139,7 @@ impl DesktopCardView {
             .decrypt_note_content(&nid, &pwd, false);
         match res {
             Ok(decrypted) => {
+                self.backend.auth_limiter.record_success(&rate_scope);
                 self.backend.set_unlocked_password(&nid, pwd);
                 self.backend.cache_decrypted_body(
                     &nid,
@@ -1937,19 +2153,30 @@ impl DesktopCardView {
                 self.suppress_input_events = true;
                 self.title_input
                     .update(cx, |s, cx| s.set_value(decrypted.title.clone(), window, cx));
-                self.body_input
-                    .update(cx, |s, cx| s.set_value(decrypted.body.clone(), window, cx));
+                self.body_input.update(cx, |s, cx| {
+                    let end = decrypted.body.len();
+                    s.set_value(decrypted.body.clone(), window, cx);
+                    s.set_selected_range(end..end, cx);
+                });
                 self.suppress_input_events = false;
                 self.status_text = "已解锁 · 加密保存".into();
                 let _ = self.backend.card_action_tx.send(CardToMainAction::VaultMutated {
                     note_id: nid,
                     immediate_sync: false,
                 });
-                self.body_input.update(cx, |s, cx| s.focus(window, cx));
+                self.focus_body_at_end(window, cx);
                 cx.notify();
             }
             Err(_) => {
-                self.crypto_error = Some("密码错误，请重试".into());
+                let locked = self
+                    .backend
+                    .auth_limiter
+                    .record_decrypt_failure(&rate_scope);
+                self.crypto_error = Some(if let Some(secs) = locked {
+                    AuthRateLimiter::format_lockout_zh("笔记解密", secs)
+                } else {
+                    "密码错误，请重试".into()
+                });
                 self.pwd_input.update(cx, |s, cx| s.focus(window, cx));
                 cx.notify();
             }
@@ -1961,6 +2188,9 @@ impl DesktopCardView {
             return;
         };
         self.flush_save(cx);
+        if self.dirty {
+            return;
+        }
         self.backend.remove_unlocked_password(&nid);
         self.crypto_panel = CardCryptoPanel::None;
         self.clear_crypto_inputs(window, cx);
@@ -1980,6 +2210,12 @@ impl DesktopCardView {
         let Some(nid) = self.note_id.clone() else {
             return;
         };
+        let rate_scope = format!("note:{nid}");
+        if let Err(secs) = self.backend.auth_limiter.check(&rate_scope) {
+            self.crypto_error = Some(AuthRateLimiter::format_lockout_zh("笔记解密", secs));
+            cx.notify();
+            return;
+        }
         let typed = self.pwd_input.read(cx).value().to_string();
         let pwd = if typed.is_empty() {
             self.backend.unlocked_password(&nid).unwrap_or_default()
@@ -1994,6 +2230,10 @@ impl DesktopCardView {
         }
         if !self.is_locked() {
             self.flush_save(cx);
+            if self.dirty {
+                self.crypto_error = Some("保存失败，未取消加密".into());
+                return;
+            }
         }
         self.backend.mark_internal_write();
         let res = self
@@ -2004,6 +2244,7 @@ impl DesktopCardView {
             .remove_note_encryption(&nid, &pwd);
         match res {
             Ok(plain) => {
+                self.backend.auth_limiter.record_success(&rate_scope);
                 self.backend.remove_unlocked_password(&nid);
                 self.encrypted = false;
                 self.dirty = false;
@@ -2013,8 +2254,11 @@ impl DesktopCardView {
                 self.suppress_input_events = true;
                 self.title_input
                     .update(cx, |s, cx| s.set_value(plain.title.clone(), window, cx));
-                self.body_input
-                    .update(cx, |s, cx| s.set_value(plain.body.clone(), window, cx));
+                self.body_input.update(cx, |s, cx| {
+                    let end = plain.body.len();
+                    s.set_value(plain.body.clone(), window, cx);
+                    s.set_selected_range(end..end, cx);
+                });
                 self.suppress_input_events = false;
                 self.status_text = "已永久解密".into();
                 self.backend.emit_event(VaultEvent {
@@ -2027,11 +2271,19 @@ impl DesktopCardView {
                     note_id: nid,
                     immediate_sync: true,
                 });
-                self.body_input.update(cx, |s, cx| s.focus(window, cx));
+                self.focus_body_at_end(window, cx);
                 cx.notify();
             }
             Err(_) => {
-                self.crypto_error = Some("密码错误，无法取消加密".into());
+                let locked = self
+                    .backend
+                    .auth_limiter
+                    .record_decrypt_failure(&rate_scope);
+                self.crypto_error = Some(if let Some(secs) = locked {
+                    AuthRateLimiter::format_lockout_zh("笔记解密", secs)
+                } else {
+                    "密码错误，无法取消加密".into()
+                });
                 self.pwd_input.update(cx, |s, cx| s.focus(window, cx));
                 cx.notify();
             }
@@ -2078,13 +2330,19 @@ impl DesktopCardView {
             .rounded_tr(px(0.))
             .rounded_br(px(0.))
             .overflow_hidden()
-            .bg(if is_dragging { t::bg3() } else { t::bg2() })
+            .bg(if is_dragging || self.dock_hovered {
+                t::bg3()
+            } else {
+                t::bg2()
+            })
             .border_t_1()
             .border_b_1()
             .border_l_1()
-            .border_color(if is_dragging { accent } else { t::line2() })
-            .hover(|h| h.bg(t::bg3()).border_color(accent))
+            .border_color(t::line2())
             .cursor_pointer()
+            .on_hover(cx.listener(|this, &hovered, window, cx| {
+                this.set_dock_hovered(hovered, window, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
@@ -3117,6 +3375,30 @@ impl Render for DesktopCardView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_card_write_survives_lock_with_note_password() -> anyhow::Result<()> {
+        use mynote_core::{Vault, key_manager::{KeyManager,VaultMode}};
+        let temp = tempfile::tempdir()?;
+        let (key, _) = KeyManager::create(VaultMode::Secure, "master-pass")?;
+        let vault = Vault::create_secure(temp.path(), key, &Default::default())?;
+        let draft = LockedDraft::seal(&vault, "作业", "未落盘的正文", Some("note-password"))?;
+        vault.lock();
+        assert!(draft.restore(&vault).is_err());
+        vault.unlock("master-pass")?;
+        let note = draft.restore(&vault)?;
+        assert!(vault.get_note(&note.id)?.encrypted);
+        assert_eq!(vault.decrypt_note_content(&note.id, "note-password", false)?.body, "未落盘的正文");
+        Ok(())
+    }
+
+    #[test]
+    fn growing_dock_title_moves_only_if_needed() {
+        let work = DesktopRect::new(0.0, 0.0, 1920.0, 1040.0);
+        let occupied = [(200.0, 120.0)];
+        assert_eq!(fit_dock_y(work, 72.0, 90.0, &occupied), 72.0);
+        assert!(fit_dock_y(work, 72.0, 180.0, &occupied) >= 320.0 + DOCK_GAP);
+    }
 
     #[test]
     fn multi_card_dock_slots_do_not_overlap() {

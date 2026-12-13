@@ -176,6 +176,20 @@ impl SecureStore {
             .map(|(p, _)| Ok((p.clone(), String::from_utf8(self.read(p)?)?)))
             .collect()
     }
+    pub(crate) fn edit_markdown(&mut self, edit: impl Fn(&str) -> Option<String>) -> Result<usize> {
+        let mut next = self.entries.clone();
+        let mut count = 0;
+        for (path, raw) in self.markdown(false)? {
+            if let Some(new) = edit(&raw) {
+                self.put(&mut next, &path, Some(new.as_bytes()))?;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.persist(next)?;
+        }
+        Ok(count)
+    }
     fn export(&self) -> Result<Tree> {
         self.entries
             .iter()
@@ -279,6 +293,7 @@ impl Vault {
         recover: bool,
         rotate_code: bool,
     ) -> Result<Option<String>> {
+        ensure!(!recover || !new.is_empty(), "恢复时必须设置新主密码");
         let mut guard = self.secure.as_ref().context("不是安全库")?.lock().unwrap();
         let h = header(&self.root)?;
         let mut keys = if recover {
@@ -341,6 +356,7 @@ impl Vault {
         verified.root = root.into();
         Ok(Vault {
             root: root.into(),
+            last_markdown: Default::default(),
             secure: Some(Mutex::new(Some(verified))),
         })
     }
@@ -381,6 +397,37 @@ impl Vault {
         }
         self.with_store(|s| Ok(path == self.root || s.entries.contains_key(&self.vpath(path)?)))
     }
+    // Reject directory links, including Windows junctions, before following a
+    // vault-relative path. Ordinary cloud drive placeholders remain supported.
+    pub(crate) fn check_local_path(&self, path: &Path) -> Result<()> {
+        if self.secure() {
+            return Ok(());
+        }
+        let mut current = self.root.clone();
+        for segment in path.strip_prefix(&self.root)?.components() {
+            ensure!(
+                matches!(segment, std::path::Component::Normal(_)),
+                "笔记库路径无效"
+            );
+            current.push(segment);
+            let meta = match fs::symlink_metadata(&current) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error.into()),
+            };
+            ensure!(!meta.is_symlink(), "笔记库路径不能包含符号链接");
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                ensure!(
+                    meta.file_attributes() & 0x400 == 0
+                        || !crate::backup::is_unsafe_windows_reparse_point(&current),
+                    "笔记库路径不能包含目录联接"
+                );
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn write_file(&self, path: &Path, data: &[u8]) -> Result<()> {
         if !self.secure() {
             return atomic(path, data);
@@ -393,14 +440,58 @@ impl Vault {
     }
     pub(crate) fn mkdir(&self, path: &Path) -> Result<()> {
         if !self.secure() {
+            self.check_local_path(path)?;
             return Ok(fs::create_dir_all(path)?);
         }
-        if self.exists(path)? {
+        if path == self.root {
             return Ok(());
         }
+        let p = self.vpath(path)?;
         self.with_store(|s| {
+            if let Some(entry) = s.entries.get(&p) {
+                ensure!(entry.blob.is_none(), "父路径不是目录");
+                return Ok(());
+            }
             let mut next = s.entries.clone();
-            s.put(&mut next, &self.vpath(path)?, None)?;
+            s.put(&mut next, &p, None)?;
+            s.persist(next)
+        })
+    }
+    pub(crate) fn is_folder(&self, path: &Path) -> Result<bool> {
+        if !self.secure() {
+            self.check_local_path(path)?;
+            return Ok(path.is_dir());
+        }
+        let p = self.vpath(path)?;
+        self.with_store(|s| Ok(s.entries.get(&p).is_some_and(|e| e.blob.is_none())))
+    }
+    // Keep the encrypted blobs and move the whole subtree in one atomic index swap.
+    pub(crate) fn trash_secure_folder(&self, path: &Path) -> Result<()> {
+        let src = self.vpath(path)?;
+        let prefix = format!("{src}/");
+        self.with_store(|s| {
+            ensure!(
+                s.entries.get(&src).is_some_and(|e| e.blob.is_none()),
+                "文件夹不存在"
+            );
+            let mut next = s.entries.clone();
+            for (name, entry) in &s.entries {
+                if name != &src && !name.starts_with(&prefix) {
+                    continue;
+                }
+                next.remove(name);
+                let mut dst = format!(".trash/{name}");
+                if entry.blob.is_none() {
+                    s.put(&mut next, &dst, None)?;
+                    continue;
+                }
+                if next.contains_key(&dst) {
+                    let (dir, file) = dst.rsplit_once('/').context("回收站路径无效")?;
+                    dst = format!("{dir}/{}-{file}", id());
+                }
+                path_ok(&dst)?;
+                ensure!(next.insert(dst, entry.clone()).is_none(), "回收站路径冲突");
+            }
             s.persist(next)
         })
     }
@@ -417,12 +508,15 @@ impl Vault {
         }
         let src = self.vpath(path)?;
         let dst = to.map(|p| self.vpath(p)).transpose()?;
+        let prefix = format!("{src}/");
         self.with_store(|s| {
             let mut next = Index::new();
             for (name, e) in &s.entries {
-                let key = if name == &src || name.starts_with(&format!("{src}/")) {
+                let key = if name == &src || name.starts_with(&prefix) {
                     let Some(d) = &dst else { continue };
-                    format!("{d}{}", &name[src.len()..])
+                    let renamed = format!("{d}{}", &name[src.len()..]);
+                    path_ok(&renamed)?;
+                    renamed
                 } else {
                     name.clone()
                 };
@@ -444,7 +538,9 @@ impl Vault {
         if self.secure() {
             self.with_store(|s| s.read(p))
         } else {
-            Ok(fs::read(self.root.join(p))?)
+            let path = self.root.join(p);
+            self.check_local_path(&path)?;
+            Ok(fs::read(path)?)
         }
     }
 }
@@ -453,6 +549,41 @@ impl Vault {
 mod tests {
     use super::*;
     use crate::{CreateNoteInput, UpdateNoteInput, snapshot};
+    #[test]
+    fn deleted_secure_folder_notes_survive_collisions_and_reopen() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("library");
+        let (key, code) = KeyManager::create(VaultMode::Secure, "password-1")?;
+        let v = Vault::create_secure(&root, key, &Tree::new())?;
+        assert!(v.rewrap(&code, "", true, true).is_err());
+        let input = CreateNoteInput {
+            title: Some("同名".into()),
+            folder: Some("工作/子目录".into()),
+            body: Some("保留正文".into()),
+            tags: Some(vec!["A".into()]),
+            ..Default::default()
+        };
+        let first = v.create_note(input.clone())?;
+        v.delete_note(&first.id)?;
+        let second = v.create_with_password(input, Some("note password"))?;
+        assert!(v.delete_folder(&second.rel_path).is_err());
+        assert!(v.rename_folder(&second.rel_path, "other").is_err());
+        assert_eq!(v.rename_tag("A", "B")?, 1);
+        v.delete_folder("工作")?;
+        assert!(v.get_note(&second.id).is_err());
+        v.lock();
+        let v = Vault::open(root)?;
+        v.unlock("password-1")?;
+        assert_eq!(v.list_trash()?.len(), 2);
+        assert_eq!(v.get_trash_note(&first.id)?.tags, ["A"]);
+        assert_eq!(v.get_trash_note(&second.id)?.tags, ["B"]);
+        v.restore_note(&first.id)?;
+        v.restore_note(&second.id)?;
+        let restored = v.decrypt_note_content(&second.id, "note password", false)?;
+        assert_eq!(restored.folder, "工作/子目录");
+        assert_eq!(restored.body, "保留正文");
+        Ok(())
+    }
     #[test]
     fn roundtrip_lock_backup_and_recovery() -> Result<()> {
         let temp = tempfile::tempdir()?;

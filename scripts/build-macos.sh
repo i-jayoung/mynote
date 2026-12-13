@@ -23,7 +23,7 @@ bundle="$stage/root/Applications/MyNote.app"
 contents="$bundle/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources/docs" "$stage/resources" "$stage/packages"
 for file in mynote mynote-mcp; do
-  lipo -verify_arch "$arch" "target/release/$file"
+  lipo "target/release/$file" -verify_arch "$arch"
   install -m 755 "target/release/$file" "$contents/MacOS/$file"
 done
 cp docs/{SECURITY,SYNC_PROTOCOL,CLOUD_DEPLOYMENT,VALIDATION,API_AND_MCP}.md "$contents/Resources/docs/"

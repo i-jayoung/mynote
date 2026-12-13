@@ -1,9 +1,8 @@
 use crate::models::{CreateNoteInput, Note, SearchFilter, UpdateNoteInput, VaultEvent};
 use crate::vault::Vault;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-const ENCRYPTED_NOTICE: &str =
-    "[已加密笔记] 正文已在本地加密保护，无法通过 MCP 直接读取或修改正文；仍可查看和修改标题、文件夹、标签及置顶状态。";
+const ENCRYPTED_NOTICE: &str = "[已加密笔记] 正文已在本地加密保护，无法通过 MCP 直接读取或修改正文；仍可查看和修改标题、文件夹、标签及置顶状态。";
 
 fn sanitize_note_for_external(mut n: Note) -> Note {
     if n.encrypted {
@@ -16,12 +15,12 @@ fn sanitize_note_for_external(mut n: Note) -> Note {
 /// Returns `(Option<Value>, Vec<VaultEvent>)`.
 pub fn handle_mcp_payload(vault: &Vault, payload: &Value) -> (Option<Value>, Vec<VaultEvent>) {
     if let Some(arr) = payload.as_array() {
-        if arr.is_empty() {
+        if arr.is_empty() || arr.len() > 100 {
             return (
                 Some(json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
-                    "error": { "code": -32600, "message": "Invalid Request: empty batch" }
+                    "error": { "code": -32600, "message": "Invalid Request: batch size must be 1 to 100" }
                 })),
                 Vec::new(),
             );
@@ -53,7 +52,12 @@ pub fn handle_mcp_payload(vault: &Vault, payload: &Value) -> (Option<Value>, Vec
 /// Returns `Some(response)` for requests (with `id`), `None` for notifications.
 /// Also returns an optional `VaultEvent` if the tool mutated the vault.
 pub fn handle_mcp_request(vault: &Vault, req: &Value) -> (Option<Value>, Option<VaultEvent>) {
-    if !req.is_object() {
+    if req["jsonrpc"] != "2.0"
+        || !req["method"].is_string()
+        || req
+            .get("id")
+            .is_some_and(|id| !(id.is_string() || id.is_number() || id.is_null()))
+    {
         return (
             Some(json!({
                 "jsonrpc": "2.0",
@@ -65,13 +69,12 @@ pub fn handle_mcp_request(vault: &Vault, req: &Value) -> (Option<Value>, Option<
     }
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    let params = req.get("params").cloned().unwrap_or(json!({}));
+    let params = &req["params"];
 
     // Notifications (no id)
-    if id.is_none() {
+    let Some(id) = id else {
         return (None, None);
-    }
-    let id = id.unwrap();
+    };
 
     let (result, event): (Result<Value, (i64, String)>, Option<VaultEvent>) = match method {
         "initialize" => {
@@ -103,8 +106,9 @@ pub fn handle_mcp_request(vault: &Vault, req: &Value) -> (Option<Value>, Option<
         "tools/list" => (Ok(json!({ "tools": tool_definitions() })), None),
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            call_tool(vault, name, &args)
+            let empty = json!({});
+            let args = params.get("arguments").unwrap_or(&empty);
+            call_tool(vault, name, args)
         }
         "resources/list" => match vault.list_notes(&SearchFilter::default()) {
             Ok(notes) => {
@@ -333,7 +337,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "delete_folder",
-            "description": "Move a folder and its notes to the system Recycle Bin (cannot delete '收件箱').",
+            "description": "Move a local folder to the system Recycle Bin. In a secure vault, move its notes to the in-app Recycle Bin. Cannot delete '收件箱'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -398,14 +402,45 @@ fn call_tool(
     name: &str,
     args: &Value,
 ) -> (Result<Value, (i64, String)>, Option<VaultEvent>) {
+    if !args.is_object() {
+        return (Err((-32602, "Expected an arguments object".into())), None);
+    }
+    // Reject the entire edit before applying any fields. Dropping malformed tag
+    // elements silently used to replace a note's tag list with an empty one.
+    if matches!(name, "create_note" | "update_note") {
+        if let Some(tags) = args.get("tags")
+            && !tags
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_string))
+        {
+            return (
+                tool_err("Expected tags to be an array of strings".into()),
+                None,
+            );
+        }
+        if ["title", "body", "content", "folder"]
+            .iter()
+            .any(|key| args.get(*key).is_some_and(|v| !v.is_string()))
+            || args.get("pinned").is_some_and(|v| !v.is_boolean())
+            || (name == "create_note" && !args["title"].is_string())
+        {
+            return (tool_err("Invalid or missing note fields".into()), None);
+        }
+    }
     match name {
         "list_notes" => {
             let filter = SearchFilter {
                 query: args.get("query").and_then(|v| v.as_str()).map(String::from),
-                folder: args.get("folder").and_then(|v| v.as_str()).map(String::from),
+                folder: args
+                    .get("folder")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
                 tag: args.get("tag").and_then(|v| v.as_str()).map(String::from),
                 pinned: args.get("pinned").and_then(|v| v.as_bool()),
-                source: args.get("source").and_then(|v| v.as_str()).map(String::from),
+                source: args
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
                 limit: args
                     .get("limit")
                     .and_then(|v| v.as_u64())
@@ -435,7 +470,10 @@ fn call_tool(
                     .or_else(|| args.get("content"))
                     .and_then(|v| v.as_str())
                     .map(String::from),
-                folder: args.get("folder").and_then(|v| v.as_str()).map(String::from),
+                folder: args
+                    .get("folder")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
                 pinned: args.get("pinned").and_then(|v| v.as_bool()),
                 source: Some("mcp".to_string()),
                 tags: args.get("tags").and_then(|v| v.as_array()).map(|a| {
@@ -470,7 +508,10 @@ fn call_tool(
                     .and_then(|v| v.as_str())
                     .map(String::from),
                 append: None,
-                folder: args.get("folder").and_then(|v| v.as_str()).map(String::from),
+                folder: args
+                    .get("folder")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
                 pinned: args.get("pinned").and_then(|v| v.as_bool()),
                 tags: args.get("tags").and_then(|v| v.as_array()).map(|a| {
                     a.iter()
@@ -675,14 +716,18 @@ fn call_tool(
                 let encrypted_count = notes.iter().filter(|n| n.encrypted).count();
                 let trash = vault.list_trash()?;
                 let folders = vault.list_folders()?;
-                let tags = vault.list_tags()?;
+                let tag_count = notes
+                    .iter()
+                    .flat_map(|note| &note.tags)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len();
                 Ok(json!({
                     "vaultPath": vault.root().to_string_lossy(),
                     "noteCount": notes.len(),
                     "encryptedCount": encrypted_count,
                     "trashCount": trash.len(),
                     "folderCount": folders.len(),
-                    "tagCount": tags.len()
+                    "tagCount": tag_count
                 }))
             })();
             match info {
@@ -699,12 +744,50 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    #[test]
+    fn invalid_batches_and_tag_edits_never_partially_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path().to_owned()).unwrap();
+        let note = vault
+            .create_note(CreateNoteInput {
+                title: Some("保持不变".into()),
+                tags: Some(vec!["原标签".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"update_note","arguments":{"id":note.id, "title":"已改", "tags":[1]}}});
+        let (response, events) = handle_mcp_payload(&vault, &request);
+        assert_eq!(response.unwrap()["result"]["isError"], true);
+        assert!(events.is_empty());
+        request["params"]["arguments"]["tags"] = json!([]);
+        let oversized = Value::Array(vec![request.clone(); 101]);
+        for invalid in [oversized, {
+            request["jsonrpc"] = json!("1.0");
+            request
+        }] {
+            let (response, events) = handle_mcp_payload(&vault, &invalid);
+            assert_eq!(response.unwrap()["error"]["code"], -32600);
+            assert!(events.is_empty());
+        }
+        let fresh = vault.get_note(&note.id).unwrap();
+        assert_eq!(fresh.title, note.title);
+        assert_eq!(fresh.tags, note.tags);
+    }
+
+    #[test]
+    fn skill_lists_every_mcp_tool() {
+        let skill = include_str!("../../../skills/mynote/SKILL.md");
+        for definition in tool_definitions().as_array().unwrap() {
+            let name = definition["name"].as_str().unwrap();
+            assert!(skill.contains(&format!("{name}(")), "{name} is missing");
+        }
+        assert!(!skill.contains("0.0.0.0"));
+    }
+
     fn temp_vault(tag: &str) -> (Vault, PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "mynote_mcp_test_{}_{}",
-            tag,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("mynote_mcp_test_{}_{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let vault = Vault::open(dir.clone()).unwrap();
         (vault, dir)

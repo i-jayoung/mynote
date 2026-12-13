@@ -8,23 +8,33 @@ use gpui::http_client::{
     http::{HeaderValue, header},
 };
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-const MAX_CACHED_IMAGES: usize = 64;
+const MAX_CACHED_IMAGES: usize = 16;
 const MAX_CACHED_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+fn read_image(reader: impl Read, limit: u64) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= limit, "图片超过预览大小限制");
+    Ok(bytes)
+}
 
 pub struct MyNoteHttpClient {
     backend: Arc<AppBackend>,
     client: reqwest::blocking::Client,
     user_agent: HeaderValue,
     cache: Arc<RwLock<HashMap<String, Vec<u8>>>>,
+    downloads: Arc<tokio::sync::Semaphore>,
 }
 
 impl MyNoteHttpClient {
     pub fn new(backend: Arc<AppBackend>) -> Self {
-        let ua_str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) MyNote/0.3.5";
+        let ua_str = concat!("MyNote/", env!("CARGO_PKG_VERSION"));
         let client = reqwest::blocking::Client::builder()
             .user_agent(ua_str)
             .timeout(Duration::from_secs(12))
@@ -37,6 +47,7 @@ impl MyNoteHttpClient {
             client,
             user_agent: HeaderValue::from_static(ua_str),
             cache: Arc::new(RwLock::new(HashMap::new())),
+            downloads: Arc::new(tokio::sync::Semaphore::new(6)),
         }
     }
 
@@ -119,7 +130,7 @@ impl MyNoteHttpClient {
                 let path = resolved.ok_or_else(|| {
                     anyhow::anyhow!("本地图片文件不存在：{}", normalized)
                 })?;
-                let bytes = std::fs::read(&path)?;
+                let bytes = read_image(std::fs::File::open(&path)?, MAX_IMAGE_BYTES)?;
                 let mime = guess_mime(&path);
                 let resp = Response::builder()
                     .status(StatusCode::OK)
@@ -144,9 +155,13 @@ impl MyNoteHttpClient {
 
         let client = self.client.clone();
         let cache = self.cache.clone();
+        let downloads = self.downloads.clone();
         Box::pin(async move {
+            let permit = downloads.acquire_owned().await?;
             let (tx, rx) = tokio::sync::oneshot::channel();
-            std::thread::spawn(move || {
+            std::thread::Builder::new().spawn(move || {
+                // Cancelling a preview must not release this slot before the worker exits.
+                let _permit = permit;
                 let res = (|| -> anyhow::Result<(u16, Option<String>, Vec<u8>)> {
                     let resp = client
                         .get(&normalized)
@@ -161,7 +176,7 @@ impl MyNoteHttpClient {
                         .get(reqwest::header::CONTENT_TYPE)
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_string);
-                    let bytes = resp.bytes()?.to_vec();
+                    let bytes = read_image(resp, MAX_IMAGE_BYTES)?;
                     if (200..300).contains(&status)
                         && !bytes.is_empty()
                         && bytes.len() <= MAX_CACHED_BYTES
@@ -175,7 +190,7 @@ impl MyNoteHttpClient {
                     Ok((status, ct, bytes))
                 })();
                 let _ = tx.send(res);
-            });
+            })?;
 
             let (status, ct, bytes) = rx
                 .await
@@ -270,6 +285,14 @@ fn hex_val(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_at_most_one_byte_past_limit_even_without_content_length() {
+        let mut stream = &b"12345678"[..];
+        assert!(read_image(&mut stream, 4).is_err());
+        assert_eq!(stream, b"678");
+        assert_eq!(read_image(stream, 3).unwrap(), b"678");
+    }
 
     #[test]
     fn percent_decode_handles_spaces_and_cjk() {

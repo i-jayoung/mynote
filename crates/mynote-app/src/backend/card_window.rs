@@ -514,7 +514,7 @@ mod mac_impl {
     use objc2::rc::Retained;
     use objc2_app_kit::{
         NSColor, NSEvent, NSFloatingWindowLevel, NSPanel, NSScreen, NSView, NSWindow,
-        NSWindowCollectionBehavior,
+        NSWindowCollectionBehavior, NSWindowStyleMask,
     };
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
@@ -596,6 +596,14 @@ mod mac_impl {
         let Some(win) = ns_window_from_view(ns_view_raw) else {
             return;
         };
+        // Strip NSWindowStyleMask::Titled so macOS Sequoia/Tahoe does NOT apply its native
+        // ~18px titled-window corner clipping mask (which would chop off the 4 corners of our
+        // 12px pinned border and round the top/bottom of our 36px right-edge docked pill).
+        let desired_mask =
+            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+        if win.styleMask() != desired_mask {
+            win.setStyleMask(desired_mask);
+        }
         // Crucial on macOS: NSPanel defaults to hidesOnDeactivate = YES, which would
         // hide pinned & docked cards whenever the user clicks another application.
         win.setHidesOnDeactivate(false);

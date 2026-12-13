@@ -783,7 +783,9 @@ impl MyNoteApp {
             ),
             DeleteTarget::Folder(path) => (
                 format!("确认删除文件夹「{}」？", path),
-                if cfg!(target_os = "macos") {
+                if self.config.secure {
+                    "该文件夹将被删除，其中的笔记将移入左侧「回收站」。".to_string()
+                } else if cfg!(target_os = "macos") {
                     "该文件夹及其中的所有笔记都将移入废纸篓。".to_string()
                 } else {
                     "该文件夹及其中的所有笔记都将移入系统回收站。".to_string()

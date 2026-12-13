@@ -22,7 +22,7 @@ pub fn mynote_markdown_extensions() -> MarkdownExtensions {
     static EXT: OnceLock<MarkdownExtensions> = OnceLock::new();
     EXT.get_or_init(|| {
         MarkdownExtensions::default()
-            .parser_revision(1)
+            .parser_revision(2)
             .plugin(BlockMathPlugin)
             .plugin(InlineMathPlugin)
             .block_surface("note", |_, _| {
@@ -296,18 +296,29 @@ enum Tok {
 fn tokenize_latex(input: &str) -> Vec<Tok> {
     let mut out = Vec::new();
     let chars: Vec<char> = input.chars().collect();
+    let mut text_depth = 0usize;
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
         match ch {
             ' ' | '\t' | '\r' | '\n' => {
+                if text_depth > 0 && !matches!(out.last(), Some(Tok::Char(' '))) {
+                    out.push(Tok::Char(' '));
+                }
                 i += 1;
             }
             '{' => {
+                if text_depth > 0
+                    || matches!(out.last(), Some(Tok::Cmd(cmd))
+                        if matches!(cmd.as_str(), "text" | "textrm" | "mbox" | "hbox" | "operatorname"))
+                {
+                    text_depth += 1;
+                }
                 out.push(Tok::LBrace);
                 i += 1;
             }
             '}' => {
+                text_depth = text_depth.saturating_sub(1);
                 out.push(Tok::RBrace);
                 i += 1;
             }
@@ -365,6 +376,8 @@ fn tokenize_latex(input: &str) -> Vec<Tok> {
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    depth: usize,
+    exceeded_depth: bool,
 }
 
 impl Parser {
@@ -386,9 +399,6 @@ impl Parser {
             }
             if let Some(expr) = self.parse_scripted() {
                 items.push(expr);
-            } else {
-                // Consume unconsumed token to guarantee progress
-                self.next();
             }
         }
         if items.len() == 1 {
@@ -400,13 +410,11 @@ impl Parser {
 
     fn parse_arg(&mut self) -> MathExpr {
         match self.peek() {
-            Some(Tok::LBrace) => {
+            // An unbraced argument is exactly one token, even for adjacent digits (\frac12).
+            Some(Tok::Char(c)) if c.is_ascii_digit() => {
+                let n = c.to_string();
                 self.next();
-                let inner = self.parse_seq_until(|t| matches!(t, Tok::RBrace));
-                if matches!(self.peek(), Some(Tok::RBrace)) {
-                    self.next();
-                }
-                inner
+                MathExpr::Number(n)
             }
             Some(_) => self.parse_atom().unwrap_or_else(|| MathExpr::Seq(Vec::new())),
             None => MathExpr::Seq(Vec::new()),
@@ -506,7 +514,21 @@ impl Parser {
     }
 
     fn parse_atom(&mut self) -> Option<MathExpr> {
+        // All recursive paths (groups, environments, scripts and commands) enter here.
+        // Consume even unsupported tokens exactly once so the next symbol survives.
         let tok = self.next()?;
+        if self.depth >= 32 {
+            self.exceeded_depth = true;
+            self.pos = self.toks.len();
+            return None;
+        }
+        self.depth += 1;
+        let atom = self.parse_token(tok);
+        self.depth -= 1;
+        atom
+    }
+
+    fn parse_token(&mut self, tok: Tok) -> Option<MathExpr> {
         match tok {
             Tok::LBrace => {
                 let inner = self.parse_seq_until(|t| matches!(t, Tok::RBrace));
@@ -825,9 +847,18 @@ impl Parser {
 }
 
 fn parse_latex(input: &str) -> MathExpr {
+    // Very long formulas would create thousands of individual GPUI elements.
+    if input.len() > 16 * 1024 {
+        return MathExpr::Text(input.to_owned());
+    }
     let toks = tokenize_latex(input);
-    let mut parser = Parser { toks, pos: 0 };
-    parser.parse_seq_until(|_| false)
+    let mut parser = Parser { toks, pos: 0, depth: 0, exceeded_depth: false };
+    let expr = parser.parse_seq_until(|_| false);
+    if parser.exceeded_depth {
+        MathExpr::Text(input.to_owned())
+    } else {
+        expr
+    }
 }
 
 fn map_blackboard_bold(ch: char) -> char {
@@ -1386,6 +1417,19 @@ fn _keep_font_style_import(_: FontStyle) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_text_spaces_and_unbraced_arguments() {
+        assert_eq!(math_to_unicode(&parse_latex(r"\frac12\text{ if x is positive}")), "(1)/(2) if x is positive");
+        assert_eq!(math_to_unicode(&parse_latex("a}b")), "ab");
+    }
+
+    #[test]
+    fn falls_back_to_source_for_excessive_math_nesting() {
+        for input in ["{".repeat(1024), r"\sqrt".repeat(1024), "x".repeat(17 * 1024)] {
+            assert_eq!(parse_latex(&input), MathExpr::Text(input));
+        }
+    }
 
     #[test]
     fn parses_quadratic_and_normal_distribution_latex() {

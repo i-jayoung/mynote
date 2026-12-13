@@ -2,9 +2,11 @@
 
 一个 **100% 纯 Rust** 编写的暗色系桌面端 Markdown 笔记应用 —— 基于 Zed 的 **GPUI** 原生 GPU 渲染引擎（零 WebView、无 Node/Electron），支持本地 `.md` 自定义存储位置、多级文件夹与标签管理、全局快捷键、原生 GPU 交互动画，以及开箱即用的 **本地 HTTP API**、**MCP Server** 与 **AI Skill**。
 
-## V0.3.1 正式版
+## V0.3.7
 
-Windows x64 使用 `MyNote-0.3.1-windows-x64-Setup.exe` 安装。左下角的同步状态可直接打开「账号与同步」，齿轮打开设置。AI 与 MCP 的配置保留在设置内。
+Windows x64 使用 `MyNote-0.3.7-windows-x64-Setup.exe` 安装。左下角的同步状态可直接打开「账号与同步」，齿轮打开设置。AI 与 MCP 的配置保留在设置内。
+
+本版修复目录跳转、任务列表回写、文件夹删除与恢复、同步冲突处理和账号恢复问题，加强本地 API、桌面卡片和备份保护。详见[验证记录](docs/VALIDATION.md)与[审计报告](docs/AUDIT-0.3.7.md)。
 
 V0.3.1 重点升级：
 - **即时同步与智能防冲突**：引入基于 Cloudflare Durable Object WebSocket Hibernation 的实时变更推送通道（兼容旧版服务端自动降级高速轮询）、编辑/变更毫秒级即时推送、409 冲突自动拉取重试，以及 Markdown Frontmatter + 行级三方智能合并（非重叠编辑零冲突副本，重叠冲突保留副本不丢数据）。
@@ -31,7 +33,7 @@ V0.3.1 重点升级：
   - 笔记列表右键上下文菜单（打开、置顶、复制路径、在资源管理器中显示、快捷移动文件夹、删除）
   - 所有删除操作均带二次确认弹窗
 - **Markdown 编辑与预览**：**编辑 / 分栏 / 预览** 三模式切换、快捷格式工具栏、GFM 表格、任务清单、`syntect` 代码块语法高亮、引用与链接。
-- **AI 与自动化**：内置本地 HTTP REST API + SSE、Stdio & Streamable HTTP MCP Server（10 个工具 + Resources + Prompts），以及可一键安装的 AI Skill。
+- **AI 与自动化**支持本地 HTTP REST API、SSE、Stdio 和 HTTP MCP Server（16 个工具、Resources、Prompts），也可一键安装 AI Skill。
 
 ## 备份与恢复
 

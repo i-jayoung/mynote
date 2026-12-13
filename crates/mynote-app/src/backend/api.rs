@@ -2,7 +2,7 @@
 //! Listens on `127.0.0.1:<api_port>` with live port hot-reload and constant-time Bearer auth.
 
 use super::AppBackend;
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -82,11 +82,14 @@ pub fn spawn_api_server(state: Arc<AppBackend>) {
                             *err_slot = None;
                         }
                         let mut shutdown_rx = port_rx.clone();
-                        let _ = axum::serve(listener, app)
-                            .with_graceful_shutdown(async move {
-                                let _ = shutdown_rx.changed().await;
-                            })
-                            .await;
+                        let _ = axum::serve(
+                            listener,
+                            app.into_make_service_with_connect_info::<SocketAddr>(),
+                        )
+                        .with_graceful_shutdown(async move {
+                            let _ = shutdown_rx.changed().await;
+                        })
+                        .await;
                     }
                     Err(e) => {
                         if let Ok(mut err_slot) = state.api_bind_error.write() {
@@ -126,33 +129,150 @@ fn build_router(state: Arc<AppBackend>) -> Router {
         )
         .route("/v1/events", get(sse_events))
         .route("/mcp", post(mcp_endpoint).delete(mcp_delete))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit_and_security_middleware,
+        ))
         .layer(middleware::from_fn(cors_middleware))
         .with_state(state)
 }
 
-async fn cors_middleware(req: Request<axum::body::Body>, next: Next) -> Response {
-    if req.method() == Method::OPTIONS {
-        let mut resp = StatusCode::NO_CONTENT.into_response();
-        apply_cors_headers(resp.headers_mut());
+async fn rate_limit_and_security_middleware(
+    State(state): State<Arc<AppBackend>>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let client_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let ip_scope = format!("api-ip:{client_ip}");
+
+    if let Err(wait) = state.auth_limiter.check(&ip_scope) {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "IP_LOCKED",
+                "message": super::AuthRateLimiter::format_lockout_zh("API 访问", wait),
+                "retryAfter": wait,
+            })),
+        )
+            .into_response();
+        if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        apply_security_headers(resp.headers_mut());
         return resp;
     }
+
+    if let Err(wait) = state.auth_limiter.check_ip_rate(&client_ip, 300) {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "RATE_LIMITED",
+                "message": "请求过于频繁，请稍后重试",
+                "retryAfter": wait,
+            })),
+        )
+            .into_response();
+        if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        apply_security_headers(resp.headers_mut());
+        return resp;
+    }
+
+    let path = req.uri().path().to_string();
     let mut resp = next.run(req).await;
-    apply_cors_headers(resp.headers_mut());
+    if resp.status() == StatusCode::UNAUTHORIZED {
+        if let Some(lock_secs) = state.auth_limiter.record_api_ip_failure(&ip_scope) {
+            resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": "IP_LOCKED",
+                    "message": super::AuthRateLimiter::format_lockout_zh("API 认证", lock_secs),
+                    "retryAfter": lock_secs,
+                })),
+            )
+                .into_response();
+            if let Ok(v) = HeaderValue::from_str(&lock_secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+        }
+    } else if resp.status().is_success() && path != "/v1/health" {
+        state.auth_limiter.record_success(&ip_scope);
+    }
+    apply_security_headers(resp.headers_mut());
     resp
 }
 
-fn apply_cors_headers(headers: &mut HeaderMap) {
+fn apply_security_headers(headers: &mut HeaderMap) {
     headers.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
     );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+}
+
+async fn cors_middleware(req: Request<axum::body::Body>, next: Next) -> Response {
+    let mut origins = req.headers().get_all(header::ORIGIN).iter();
+    let origin = origins.next().cloned();
+    if origins.next().is_some()
+        || origin
+            .as_ref()
+            .is_some_and(|value| !value.to_str().is_ok_and(local_origin))
+    {
+        let mut resp = StatusCode::FORBIDDEN.into_response();
+        apply_security_headers(resp.headers_mut());
+        return resp;
+    }
+    let mut resp = if req.method() == Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        apply_security_headers(resp.headers_mut());
+        resp
+    } else {
+        next.run(req).await
+    };
+    resp.headers_mut()
+        .append(header::VARY, HeaderValue::from_static("Origin"));
+    if let Some(origin) = origin {
+        apply_cors_headers(resp.headers_mut(), origin);
+    }
+    resp
+}
+
+fn local_origin(value: &str) -> bool {
+    let Some(authority) = value
+        .strip_prefix("http://")
+        .or_else(|| value.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let host = match authority.split_once(':') {
+        Some((host, port))
+            if port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok() =>
+        {
+            host
+        }
+        Some(_) => return false,
+        None => authority,
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+
+fn apply_cors_headers(headers: &mut HeaderMap, origin: HeaderValue) {
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
         HeaderValue::from_static("GET, POST, PATCH, DELETE, OPTIONS"),
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Authorization, Content-Type, Accept, Mcp-Session-Id"),
+        HeaderValue::from_static(
+            "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version",
+        ),
     );
 }
 
@@ -161,9 +281,6 @@ fn check_auth(
     headers: &HeaderMap,
     query_token: Option<&str>,
 ) -> Result<(), (StatusCode, &'static str)> {
-    if state.vault.read().unwrap().locked() {
-        return Err((StatusCode::LOCKED, "VAULT_LOCKED"));
-    }
     let cfg = state
         .config
         .read()
@@ -181,7 +298,11 @@ fn check_auth(
         .map(str::trim)
         .or(query_token);
     if let Some(tok) = bearer {
-        if ct_eq(tok, &cfg.api_token) {
+        if !tok.is_empty() && ct_eq(tok, &cfg.api_token) {
+            drop(cfg);
+            if state.vault.read().unwrap().locked() {
+                return Err((StatusCode::LOCKED, "VAULT_LOCKED"));
+            }
             return Ok(());
         }
     }
@@ -230,12 +351,9 @@ async fn list_notes(
     headers: HeaderMap,
     Query(q): Query<ListQuery>,
 ) -> impl IntoResponse {
-    let log_path = match &q.q {
-        Some(qs) if !qs.is_empty() => format!("/v1/notes?q={}", qs),
-        _ => "/v1/notes".into(),
-    };
+    let log_path = "/v1/notes";
     if let Err(err) = check_auth(&state, &headers, None) {
-        return auth_err_resp(&state, "GET", &log_path, err);
+        return auth_err_resp(&state, "GET", log_path, err);
     }
     let filter = SearchFilter {
         query: q.q,
@@ -247,11 +365,11 @@ async fn list_notes(
     };
     match state.vault.read().unwrap().list_notes(&filter) {
         Ok(notes) => {
-            state.record_api_log("GET", &log_path, 200);
+            state.record_api_log("GET", log_path, 200);
             (StatusCode::OK, Json(json!({ "notes": notes }))).into_response()
         }
         Err(e) => {
-            state.record_api_log("GET", &log_path, 500);
+            state.record_api_log("GET", log_path, 500);
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": e.to_string() })),
@@ -266,17 +384,17 @@ async fn get_note(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let log_path = format!("/v1/notes/{}", id);
+    let log_path = "/v1/notes/{id}";
     if let Err(err) = check_auth(&state, &headers, None) {
-        return auth_err_resp(&state, "GET", &log_path, err);
+        return auth_err_resp(&state, "GET", log_path, err);
     }
     match state.vault.read().unwrap().get_note(&id) {
         Ok(note) => {
-            state.record_api_log("GET", &log_path, 200);
+            state.record_api_log("GET", log_path, 200);
             (StatusCode::OK, Json(json!(sanitize_note(note)))).into_response()
         }
         Err(e) => {
-            state.record_api_log("GET", &log_path, 404);
+            state.record_api_log("GET", log_path, 404);
             (
                 StatusCode::NOT_FOUND,
                 Json(json!({ "error": e.to_string() })),
@@ -312,7 +430,7 @@ async fn create_note(
         source: Some("api".into()),
         tags: p.tags,
     };
-    match state.vault.read().unwrap().create_note(input) {
+    match state.vault.write().unwrap().create_note(input) {
         Ok(note) => {
             state.record_api_log("POST", "/v1/notes", 201);
             state.emit_event(VaultEvent {
@@ -351,9 +469,9 @@ async fn update_note(
     Path(id): Path<String>,
     Json(p): Json<ApiUpdateNote>,
 ) -> impl IntoResponse {
-    let log_path = format!("/v1/notes/{}", id);
+    let log_path = "/v1/notes/{id}";
     if let Err(err) = check_auth(&state, &headers, None) {
-        return auth_err_resp(&state, "PATCH", &log_path, err);
+        return auth_err_resp(&state, "PATCH", log_path, err);
     }
     let input = UpdateNoteInput {
         title: p.title,
@@ -363,9 +481,9 @@ async fn update_note(
         pinned: p.pinned,
         tags: p.tags,
     };
-    match state.vault.read().unwrap().update_note(&id, input) {
+    match state.vault.write().unwrap().update_note(&id, input) {
         Ok(note) => {
-            state.record_api_log("PATCH", &log_path, 200);
+            state.record_api_log("PATCH", log_path, 200);
             state.emit_event(VaultEvent {
                 kind: "updated".into(),
                 note_id: Some(note.id.clone()),
@@ -383,7 +501,7 @@ async fn update_note(
             } else {
                 StatusCode::BAD_REQUEST
             };
-            state.record_api_log("PATCH", &log_path, code.as_u16());
+            state.record_api_log("PATCH", log_path, code.as_u16());
             (code, Json(json!({ "error": msg }))).into_response()
         }
     }
@@ -394,13 +512,13 @@ async fn delete_note(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let log_path = format!("/v1/notes/{}", id);
+    let log_path = "/v1/notes/{id}";
     if let Err(err) = check_auth(&state, &headers, None) {
-        return auth_err_resp(&state, "DELETE", &log_path, err);
+        return auth_err_resp(&state, "DELETE", log_path, err);
     }
-    match state.vault.read().unwrap().delete_note(&id) {
+    match state.vault.write().unwrap().delete_note(&id) {
         Ok(note) => {
-            state.record_api_log("DELETE", &log_path, 200);
+            state.record_api_log("DELETE", log_path, 200);
             state.emit_event(VaultEvent {
                 kind: "deleted".into(),
                 note_id: Some(note.id.clone()),
@@ -414,7 +532,7 @@ async fn delete_note(
                 .into_response()
         }
         Err(e) => {
-            state.record_api_log("DELETE", &log_path, 404);
+            state.record_api_log("DELETE", log_path, 404);
             (
                 StatusCode::NOT_FOUND,
                 Json(json!({ "error": e.to_string() })),
@@ -449,13 +567,13 @@ async fn restore_trash_note(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let log_path = format!("/v1/trash/{}/restore", id);
+    let log_path = "/v1/trash/{id}/restore";
     if let Err(err) = check_auth(&state, &headers, None) {
-        return auth_err_resp(&state, "POST", &log_path, err);
+        return auth_err_resp(&state, "POST", log_path, err);
     }
-    match state.vault.read().unwrap().restore_note(&id) {
+    match state.vault.write().unwrap().restore_note(&id) {
         Ok(note) => {
-            state.record_api_log("POST", &log_path, 200);
+            state.record_api_log("POST", log_path, 200);
             state.emit_event(VaultEvent {
                 kind: "created".into(),
                 note_id: Some(note.id.clone()),
@@ -465,7 +583,7 @@ async fn restore_trash_note(
             (StatusCode::OK, Json(json!(sanitize_note(note)))).into_response()
         }
         Err(e) => {
-            state.record_api_log("POST", &log_path, 404);
+            state.record_api_log("POST", log_path, 404);
             (
                 StatusCode::NOT_FOUND,
                 Json(json!({ "error": e.to_string() })),
@@ -511,7 +629,7 @@ async fn create_folder(
     if let Err(err) = check_auth(&state, &headers, None) {
         return auth_err_resp(&state, "POST", "/v1/folders", err);
     }
-    match state.vault.read().unwrap().create_folder(&p.path) {
+    match state.vault.write().unwrap().create_folder(&p.path) {
         Ok(f) => {
             state.record_api_log("POST", "/v1/folders", 201);
             state.emit_event(VaultEvent {
@@ -550,7 +668,7 @@ async fn rename_folder(
     }
     match state
         .vault
-        .read()
+        .write()
         .unwrap()
         .rename_folder(&p.old_path, &p.new_path)
     {
@@ -596,7 +714,7 @@ async fn delete_folder(
         )
             .into_response();
     }
-    match state.vault.read().unwrap().delete_folder(&q.path) {
+    match state.vault.write().unwrap().delete_folder(&q.path) {
         Ok(()) => {
             state.record_api_log("DELETE", "/v1/folders", 200);
             state.emit_event(VaultEvent {
@@ -655,7 +773,7 @@ async fn rename_tag(
     }
     match state
         .vault
-        .read()
+        .write()
         .unwrap()
         .rename_tag(&p.old_tag, &p.new_tag)
     {
@@ -693,7 +811,7 @@ async fn delete_tag(
     if let Err(err) = check_auth(&state, &headers, None) {
         return auth_err_resp(&state, "DELETE", "/v1/tags", err);
     }
-    match state.vault.read().unwrap().delete_tag(&q.name) {
+    match state.vault.write().unwrap().delete_tag(&q.name) {
         Ok(updated) => {
             state.record_api_log("DELETE", "/v1/tags", 200);
             state.emit_event(VaultEvent {
@@ -735,9 +853,12 @@ async fn sse_events(
     check_auth(&state, &headers, q.token.as_deref()).map_err(|(code, _)| code)?;
     let stream = BroadcastStream::new(rx)
         .take_while(|msg| match msg {
-            Ok(ev) => ev.kind != "vault_locked" && ev.kind != "vault_changed",
-            // Keep the SSE stream alive if a burst caused broadcast lag.
-            Err(_) => true,
+            Ok(ev) => !matches!(
+                ev.kind.as_str(),
+                "vault_locked" | "vault_changed" | "api_token_changed"
+            ),
+            // A missed event may have revoked access or switched the active vault.
+            Err(_) => false,
         })
         .filter_map(|msg| match msg {
             Ok(ev) => {
@@ -772,25 +893,30 @@ async fn mcp_endpoint(
     if let Err(err) = check_auth(&state, &headers, None) {
         return auth_err_resp(&state, "POST", "/mcp", err);
     }
-    let v = state.vault.read().unwrap();
-    if let Some(expected) = headers.get("X-MyNote-Vault") {
-        if mynote_core::secure_vault::header(v.root())
-            .map(|h| h.id)
-            .ok()
-            .as_deref()
-            != expected.to_str().ok()
-        {
-            return (StatusCode::LOCKED, Json(json!({"error":"VAULT_LOCKED"}))).into_response();
-        }
+    // A batch may contain read-modify-write operations such as append_to_note.
+    let v = state.vault.write().unwrap();
+    if v.locked()
+        || headers.get("X-MyNote-Vault").is_some_and(|expected| {
+            !mynote_core::secure_vault::header(v.root())
+                .is_ok_and(|h| Some(h.id.as_str()) == expected.to_str().ok())
+        })
+    {
+        return (StatusCode::LOCKED, Json(json!({"error":"VAULT_LOCKED"}))).into_response();
     }
     let method = if req.is_array() {
         "batch"
     } else {
-        req.get("method").and_then(|v| v.as_str()).unwrap_or("mcp")
+        req.get("method")
+            .and_then(|v| v.as_str())
+            .filter(|s| s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphabetic() || c == '/'))
+            .unwrap_or("mcp")
     };
     let (resp_opt, events) = handle_mcp_payload(&v, &req);
-    drop(v);
-    state.record_api_log("POST", &format!("/mcp ({})", method), 200);
+    state.record_api_log(
+        "POST",
+        &format!("/mcp ({})", method),
+        if resp_opt.is_some() { 200 } else { 202 },
+    );
     for ev in events {
         state.emit_event(ev);
     }
@@ -808,6 +934,128 @@ mod lock_tests {
         key_manager::{KeyManager, VaultMode},
     };
     #[test]
+    fn only_loopback_origins_are_accepted() {
+        for local in [
+            "http://127.0.0.1:8080",
+            "https://localhost",
+            "http://localhost:1234",
+        ] {
+            assert!(local_origin(local));
+        }
+        for other in [
+            "null",
+            "https://example.org",
+            "http://localhost.invalid",
+            "https://localhost:1234/path",
+            "http://127.0.0.1:99999",
+            "file://localhost",
+        ] {
+            assert!(!local_origin(other));
+        }
+    }
+
+    #[test]
+    fn http_note_lifecycle_and_mcp_share_one_vault() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
+            .local_addr()?
+            .port();
+        let cfg = AppConfig {
+            api_enabled: true,
+            api_opt_in: true,
+            api_port: port,
+            vault_path: tmp.path().to_owned(),
+            ..Default::default()
+        };
+        let token = cfg.api_token.clone();
+        let vault = Vault::open(cfg.vault_path.clone())?;
+        let state = Arc::new(AppBackend::new(cfg, vault));
+        spawn_api_server(state.clone());
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()?;
+        let url = format!("http://127.0.0.1:{port}");
+        let request = |method, path: &str| {
+            client
+                .request(method, format!("{url}{path}"))
+                .bearer_auth(&token)
+        };
+        for _ in 0..100 {
+            if client.get(format!("{url}/v1/health")).send().is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let denied = request(Method::OPTIONS, "/mcp")
+            .header("Origin", "https://example.org")
+            .send()?;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert!(
+            !denied
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+        let allowed = request(Method::OPTIONS, "/mcp")
+            .header("Origin", "http://localhost:5173")
+            .send()?;
+        assert_eq!(
+            allowed.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "http://localhost:5173"
+        );
+        let created: Value = request(Method::POST, "/v1/notes")
+            .json(&json!({"title":"临时样例","body":"first","tags":["audit"],"folder":"演示/项目"}))
+            .send()?
+            .error_for_status()?
+            .json()?;
+        let id = created["id"].as_str().unwrap();
+        let path = format!("/v1/notes/{id}");
+        request(Method::PATCH, &path)
+            .json(&json!({"append":"second","pinned":true}))
+            .send()?
+            .error_for_status()?;
+        request(Method::PATCH, "/v1/tags")
+            .json(&json!({"oldTag":"audit","newTag":"checked"}))
+            .send()?
+            .error_for_status()?;
+        let response: Value = request(Method::POST, "/mcp")
+            .json(&json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"read_note","arguments":{"id":id}}
+            }))
+            .send()?
+            .error_for_status()?
+            .json()?;
+        let note: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())?;
+        assert_eq!(note["tags"], json!(["checked"]));
+        assert_eq!(note["pinned"], true);
+        assert_eq!(note["body"].as_str().unwrap().trim(), "first\n\nsecond");
+        request(Method::DELETE, &path).send()?.error_for_status()?;
+        assert_eq!(
+            request(Method::GET, &path).send()?.status(),
+            StatusCode::NOT_FOUND
+        );
+        let restored: Value = request(Method::POST, &format!("/v1/trash/{id}/restore"))
+            .send()?
+            .error_for_status()?
+            .json()?;
+        assert_eq!(restored["folder"], "演示/项目");
+        let mut sse = request(Method::GET, "/v1/events")
+            .send()?
+            .error_for_status()?;
+        state.config.write().unwrap().api_token = mynote_core::generate_token();
+        state.vault_signal("api_token_changed");
+        assert!(std::io::read_to_string(&mut sse)?.is_empty());
+        assert_eq!(
+            request(Method::GET, &path).send()?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        state.api_port_tx.lock().unwrap().take().unwrap().send(0)?;
+        Ok(())
+    }
+
+    #[test]
     fn disabled_listener_releases_port_and_disconnects_events() -> anyhow::Result<()> {
         use std::{
             io::{Read, Write},
@@ -822,24 +1070,8 @@ mod lock_tests {
             ..Default::default()
         };
         let token = cfg.api_token.clone();
-        let state = Arc::new(AppBackend {
-            vault: Vault::open(cfg.vault_path.clone())?.into(),
-            config: cfg.into(),
-            events: tokio::sync::broadcast::channel(8).0,
-            api_log: Default::default(),
-            api_port_tx: Default::default(),
-            api_bind_error: Default::default(),
-            hotkey_rx: Default::default(),
-            hotkey_reload_tx: Default::default(),
-            tray_rx: Default::default(),
-            card_action_tx: std::sync::mpsc::channel().0,
-            card_action_rx: Default::default(),
-            unlocked_passwords: Default::default(),
-            unlocked_plaintexts: Default::default(),
-            open_card_note_ids: Default::default(),
-            active_note_dir: Default::default(),
-            last_internal_write_ms: Default::default(),
-        });
+        let vault = Vault::open(cfg.vault_path.clone())?;
+        let state = Arc::new(AppBackend::new(cfg, vault));
         spawn_api_server(state.clone());
         let tx = state.api_port_tx.lock().unwrap().as_ref().unwrap().clone();
         assert_eq!(*tx.borrow(), 0);
@@ -902,24 +1134,7 @@ mod lock_tests {
             header::AUTHORIZATION,
             format!("Bearer {}", cfg.api_token).parse()?,
         );
-        let state = Arc::new(AppBackend {
-            config: cfg.into(),
-            vault: vault.into(),
-            events: tokio::sync::broadcast::channel(8).0,
-            api_log: Default::default(),
-            api_port_tx: Default::default(),
-            api_bind_error: Default::default(),
-            hotkey_rx: Default::default(),
-            hotkey_reload_tx: Default::default(),
-            tray_rx: Default::default(),
-            card_action_tx: std::sync::mpsc::channel().0,
-            card_action_rx: Default::default(),
-            unlocked_passwords: Default::default(),
-            unlocked_plaintexts: Default::default(),
-            open_card_note_ids: Default::default(),
-            active_note_dir: Default::default(),
-            last_internal_write_ms: Default::default(),
-        });
+        let state = Arc::new(AppBackend::new(cfg, vault));
         let rt = tokio::runtime::Runtime::new()?;
         let mcp = || {
             rt.block_on(mcp_endpoint(
@@ -948,6 +1163,66 @@ mod lock_tests {
         state.vault.read().unwrap().unlock("test-password")?;
         assert!(mcp().is_success());
         assert!(check_auth(&state, &HeaderMap::new(), None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn api_locks_ip_after_repeated_bad_tokens() -> anyhow::Result<()> {
+        use std::{
+            io::{Read, Write},
+            net::{TcpListener, TcpStream},
+            time::Duration,
+        };
+        let temp = tempfile::tempdir()?;
+        let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+        let cfg = AppConfig {
+            api_port: port,
+            vault_path: temp.path().to_owned(),
+            ..Default::default()
+        };
+        let vault = Vault::open(cfg.vault_path.clone())?;
+        let state = Arc::new(AppBackend::new(cfg, vault));
+        spawn_api_server(state.clone());
+        let tx = state.api_port_tx.lock().unwrap().as_ref().unwrap().clone();
+        state.config.write().unwrap().api_enabled = true;
+        tx.send(port).unwrap();
+
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        let send_bad = || -> anyhow::Result<String> {
+            for _ in 0..80 {
+                if let Ok(mut s) = TcpStream::connect_timeout(&address, Duration::from_millis(40)) {
+                    s.set_read_timeout(Some(Duration::from_secs(2)))?;
+                    write!(
+                        s,
+                        "GET /v1/notes HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong-token\r\nConnection: close\r\n\r\n"
+                    )?;
+                    let mut buf = String::new();
+                    let _ = s.read_to_string(&mut buf);
+                    return Ok(buf);
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            anyhow::bail!("could not connect to local API")
+        };
+
+        for _ in 0..4 {
+            let resp = send_bad()?;
+            assert!(resp.contains("401 Unauthorized"), "unexpected: {resp}");
+            assert!(resp.contains("x-content-type-options: nosniff"));
+        }
+        // 5th bad attempt triggers IP lockout and 6th stays locked with 429 + Retry-After
+        for _ in 0..2 {
+            let locked_resp = send_bad()?;
+            assert!(
+                locked_resp.contains("429 Too Many Requests"),
+                "expected 429 lockout, got: {locked_resp}"
+            );
+            assert!(locked_resp.to_ascii_lowercase().contains("retry-after:"));
+            assert!(locked_resp.contains("x-content-type-options: nosniff"));
+        }
+
+        let _ = tx.send(0);
+        state.api_port_tx.lock().unwrap().take();
         Ok(())
     }
 }

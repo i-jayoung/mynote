@@ -41,7 +41,17 @@ jobs:
       - name: Install Inno Setup
         shell: pwsh
         run: |
-          choco install innosetup --no-progress -y
+          $setup = Join-Path $env:RUNNER_TEMP 'inno.exe'
+          $dir = Join-Path $env:RUNNER_TEMP 'inno'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $setup
+          if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0') {
+            throw 'Inno Setup checksum mismatch'
+          }
+          $installer = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=`"$dir`"" -PassThru -Wait -WindowStyle Hidden
+          if ($installer.ExitCode -or !(Test-Path "$dir/Languages/ChineseSimplified.isl")) {
+            throw 'Inno Setup with Simplified Chinese is required'
+          }
+          "ISCC_PATH=$dir/ISCC.exe" >> $env:GITHUB_ENV
       - name: Build Windows Setup.exe
         shell: pwsh
         run: ./scripts/Build-Windows.ps1

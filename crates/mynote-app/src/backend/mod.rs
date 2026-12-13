@@ -18,12 +18,130 @@ use mynote_core::{
     ShortcutConfig, Vault, VaultEvent, copy_vault_contents, generate_token,
 };
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use zeroize::Zeroizing;
+
+#[derive(Default)]
+struct ScopeThrottle {
+    failures: u32,
+    last_failure: Option<Instant>,
+    locked_until: Option<Instant>,
+}
+
+/// Thread-safe progressive rate limiter & brute-force lockout guard shared across
+/// per-note decryption, secure vault unlock, cloud sign-in, and local HTTP API IP auth.
+#[derive(Default)]
+pub struct AuthRateLimiter {
+    scopes: Mutex<HashMap<String, ScopeThrottle>>,
+    ip_windows: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+impl AuthRateLimiter {
+    /// Returns `Err(remaining_seconds)` if `scope` is currently locked out.
+    pub fn check(&self, scope: &str) -> Result<(), u64> {
+        let mut map = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(entry) = map.get_mut(scope) {
+            if let Some(until) = entry.locked_until {
+                if until > now {
+                    return Err(until.duration_since(now).as_secs().max(1));
+                }
+                entry.locked_until = None;
+            }
+            // Reset stale failure streak after 15 minutes of inactivity
+            if entry
+                .last_failure
+                .is_some_and(|t| now.duration_since(t) > Duration::from_secs(900))
+            {
+                entry.failures = 0;
+                entry.last_failure = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records a failed authentication/decryption attempt and returns `Some(lock_secs)`
+    /// when a progressive cooldown threshold is triggered.
+    pub fn record_failure(&self, scope: &str, thresholds: &[(u32, u64)]) -> Option<u64> {
+        let mut map = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let entry = map.entry(scope.to_string()).or_default();
+        if entry
+            .last_failure
+            .is_some_and(|t| now.duration_since(t) > Duration::from_secs(900))
+        {
+            entry.failures = 0;
+        }
+        entry.failures = entry.failures.saturating_add(1);
+        entry.last_failure = Some(now);
+
+        let lock_secs = thresholds
+            .iter()
+            .rev()
+            .find(|(min_fails, _)| entry.failures >= *min_fails)
+            .map(|(_, secs)| *secs);
+        if let Some(secs) = lock_secs {
+            entry.locked_until = Some(now + Duration::from_secs(secs));
+        }
+        lock_secs
+    }
+
+    /// Standard progressive lockout for local note decryption & vault unlock (5→30s, 8→120s, 12+→600s).
+    pub fn record_decrypt_failure(&self, scope: &str) -> Option<u64> {
+        self.record_failure(scope, &[(5, 30), (8, 120), (12, 600)])
+    }
+
+    /// Progressive IP lockout for HTTP API / MCP Bearer auth failures (5→60s, 10→300s, 15+→900s).
+    pub fn record_api_ip_failure(&self, ip_scope: &str) -> Option<u64> {
+        self.record_failure(ip_scope, &[(5, 60), (10, 300), (15, 900)])
+    }
+
+    /// Clears failure history & active lockout immediately upon valid authentication.
+    pub fn record_success(&self, scope: &str) {
+        let mut map = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(scope);
+    }
+
+    /// Sliding-window per-IP request rate check (`max_per_min` requests in 60 seconds).
+    pub fn check_ip_rate(&self, ip: &str, max_per_min: usize) -> Result<(), u64> {
+        let mut windows = self.ip_windows.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
+        let q = windows.entry(ip.to_string()).or_default();
+        while q.front().is_some_and(|&t| t < cutoff) {
+            q.pop_front();
+        }
+        if q.len() >= max_per_min {
+            let oldest = q.front().copied().unwrap_or(now);
+            let wait = Duration::from_secs(60)
+                .saturating_sub(now.duration_since(oldest))
+                .as_secs()
+                .max(1);
+            return Err(wait);
+        }
+        q.push_back(now);
+        Ok(())
+    }
+
+    pub fn format_lockout_zh(action: &str, secs: u64) -> String {
+        if secs >= 60 {
+            let mins = secs / 60;
+            let rem = secs % 60;
+            if rem == 0 {
+                format!("尝试次数过多，{action}已临时锁定，请 {mins} 分钟后再试")
+            } else {
+                format!("尝试次数过多，{action}已临时锁定，请 {mins} 分 {rem} 秒后再试")
+            }
+        } else {
+            format!("尝试次数过多，{action}已临时锁定，请 {secs} 秒后再试")
+        }
+    }
+}
 
 pub use hotkeys::HotkeySignal;
 pub use tray::{
@@ -69,6 +187,8 @@ pub struct AppBackend {
     pub open_card_note_ids: RwLock<HashSet<String>>,
     pub active_note_dir: RwLock<Option<PathBuf>>,
     pub last_internal_write_ms: AtomicI64,
+    pub auth_limiter: AuthRateLimiter,
+    pub sync_transition_stage: RwLock<String>,
 }
 
 impl AppBackend {
@@ -95,9 +215,21 @@ impl AppBackend {
                 let _ = vault.unlock(&secret);
             }
         }
+        let backend = Arc::new(Self::new(config, vault));
+        api::spawn_api_server(backend.clone());
+        watcher::spawn_vault_watcher(backend.clone());
+        #[cfg(not(target_os = "macos"))]
+        hotkeys::spawn_global_hotkeys(backend.clone());
+        #[cfg(not(target_os = "macos"))]
+        tray::spawn_tray_icon(backend.clone());
+
+        Ok(backend)
+    }
+
+    fn new(config: AppConfig, vault: Vault) -> Self {
         let (tx, _) = broadcast::channel(128);
         let (card_tx, card_rx) = mpsc::channel::<CardToMainAction>();
-        let backend = Arc::new(Self {
+        Self {
             config: RwLock::new(config),
             vault: RwLock::new(vault),
             events: tx,
@@ -114,16 +246,9 @@ impl AppBackend {
             open_card_note_ids: RwLock::new(HashSet::new()),
             active_note_dir: RwLock::new(None),
             last_internal_write_ms: AtomicI64::new(0),
-        });
-
-        api::spawn_api_server(backend.clone());
-        watcher::spawn_vault_watcher(backend.clone());
-        #[cfg(not(target_os = "macos"))]
-        hotkeys::spawn_global_hotkeys(backend.clone());
-        #[cfg(not(target_os = "macos"))]
-        tray::spawn_tray_icon(backend.clone());
-
-        Ok(backend)
+            auth_limiter: AuthRateLimiter::default(),
+            sync_transition_stage: RwLock::new(String::new()),
+        }
     }
 
     pub fn emit_event(&self, ev: VaultEvent) {
@@ -194,12 +319,25 @@ impl AppBackend {
         }
     }
 
-    pub fn save_desktop_cards_config(&self, cards: Vec<DesktopCardState>) {
+    pub fn set_transition_stage(&self, msg: impl Into<String>) {
+        if let Ok(mut g) = self.sync_transition_stage.write() {
+            *g = msg.into();
+        }
+    }
+
+    pub fn transition_stage(&self) -> String {
+        self.sync_transition_stage
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn save_desktop_cards_config(self: &Arc<Self>, cards: Vec<DesktopCardState>) {
         use std::sync::atomic::AtomicU64;
         static SAVE_GEN: AtomicU64 = AtomicU64::new(0);
         static SAVE_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
 
-        let snapshot = {
+        {
             let Ok(mut cfg) = self.config.write() else {
                 return;
             };
@@ -207,15 +345,19 @@ impl AppBackend {
                 return;
             }
             cfg.desktop_cards = cards;
-            cfg.clone()
-        };
+        }
+        let backend = self.clone();
         let seq = SAVE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         // Persist config.json off the UI thread so pin/dock/drag interactions never stall rendering.
         std::thread::spawn(move || {
             let lock = SAVE_LOCK.get_or_init(|| Mutex::new(()));
             let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if SAVE_GEN.load(Ordering::Acquire) == seq {
-                let _ = snapshot.save();
+            // Serialize with settings changes and read the latest config, otherwise
+            // a delayed drag event can revert a token rotation or an account switch.
+            if SAVE_GEN.load(Ordering::Acquire) == seq
+                && let Ok(cfg) = backend.config.read()
+            {
+                let _ = cfg.save();
             }
         });
     }
@@ -345,9 +487,12 @@ impl AppBackend {
 
     pub fn regenerate_token(&self) -> anyhow::Result<AppConfig> {
         let mut cfg = self.config.write().unwrap();
-        cfg.api_token = generate_token();
-        cfg.save()?;
-        Ok(cfg.clone())
+        let mut next = cfg.clone();
+        next.api_token = generate_token();
+        next.save()?;
+        *cfg = next.clone();
+        self.vault_signal("api_token_changed");
+        Ok(next)
     }
 
     pub fn set_folder_order(&self, order: Vec<String>) -> anyhow::Result<AppConfig> {
@@ -380,11 +525,19 @@ impl AppBackend {
         let cfg = self.config.read().unwrap().clone();
         let stdio_bin = resolve_mcp_binary();
         let http_url = format!("http://127.0.0.1:{}/mcp", cfg.api_port);
+        let mut args = vec![
+            "--vault".to_owned(),
+            cfg.vault_path.to_string_lossy().into_owned(),
+        ];
+        if cfg.secure {
+            // The cache can disappear on logout. Never recreate it as a plaintext vault.
+            args.push("--secure".to_owned());
+        }
         let stdio_config = json!({
             "mcpServers": {
                 "mynote": {
                     "command": stdio_bin,
-                    "args": ["--vault", cfg.vault_path.to_string_lossy()]
+                    "args": args
                 }
             }
         });
@@ -509,4 +662,56 @@ fn default_skill_path() -> PathBuf {
         .join("skills")
         .join("mynote")
         .join("SKILL.md")
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::AuthRateLimiter;
+
+    #[test]
+    fn progressive_decrypt_lockout_and_success_reset() {
+        let limiter = AuthRateLimiter::default();
+        let scope = "note:secret-1";
+
+        for _ in 0..4 {
+            assert!(limiter.check(scope).is_ok());
+            assert!(limiter.record_decrypt_failure(scope).is_none());
+        }
+        // 5th failure triggers 30s lockout
+        assert_eq!(limiter.record_decrypt_failure(scope), Some(30));
+        assert!(limiter.check(scope).is_err());
+
+        // Reaching 8th failure escalates to 120s
+        assert_eq!(limiter.record_decrypt_failure(scope), Some(30));
+        assert_eq!(limiter.record_decrypt_failure(scope), Some(30));
+        assert_eq!(limiter.record_decrypt_failure(scope), Some(120));
+
+        // Successful auth clears lockout immediately
+        limiter.record_success(scope);
+        assert!(limiter.check(scope).is_ok());
+    }
+
+    #[test]
+    fn ip_rate_limit_blocks_after_quota() {
+        let limiter = AuthRateLimiter::default();
+        assert!(limiter.check_ip_rate("127.0.0.1", 3).is_ok());
+        assert!(limiter.check_ip_rate("127.0.0.1", 3).is_ok());
+        assert!(limiter.check_ip_rate("127.0.0.1", 3).is_ok());
+        assert!(limiter.check_ip_rate("127.0.0.1", 3).is_err());
+        // Different IP remains unaffected
+        assert!(limiter.check_ip_rate("10.0.0.2", 3).is_ok());
+    }
+
+    #[test]
+    fn api_ip_auth_lockout_and_formatting() {
+        let limiter = AuthRateLimiter::default();
+        let ip_scope = "api-ip:192.168.1.50";
+        for _ in 0..4 {
+            assert!(limiter.record_api_ip_failure(ip_scope).is_none());
+        }
+        assert_eq!(limiter.record_api_ip_failure(ip_scope), Some(60));
+        assert!(limiter.check(ip_scope).is_err());
+        assert!(AuthRateLimiter::format_lockout_zh("笔记解密", 30).contains("30 秒"));
+        assert!(AuthRateLimiter::format_lockout_zh("登录", 120).contains("2 分钟"));
+    }
 }

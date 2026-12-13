@@ -25,22 +25,30 @@ fn default_source() -> String {
     "user".to_string()
 }
 
-pub fn parse_markdown(raw: &str) -> (Option<Frontmatter>, String) {
-    let normalized = raw.strip_prefix('\u{feff}').unwrap_or(raw).replace("\r\n", "\n");
-    if let Some(rest) = normalized.strip_prefix("---\n") {
-        if let Some(end_idx) = rest.find("\n---\n") {
-            let yaml_part = &rest[..end_idx];
-            let body = rest[end_idx + 5..].trim_start_matches('\n').to_string();
-            if let Ok(fm) = serde_yaml::from_str::<Frontmatter>(yaml_part) {
-                return (Some(fm), body);
-            }
-        } else if let Some(yaml_part) = rest.strip_suffix("\n---") {
-            if let Ok(fm) = serde_yaml::from_str::<Frontmatter>(yaml_part) {
-                return (Some(fm), String::new());
-            }
-        }
+fn normalize_lines(raw: &str) -> std::borrow::Cow<'_, str> {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    if raw.contains("\r\n") {
+        raw.replace("\r\n", "\n").into()
+    } else {
+        raw.into()
     }
-    (None, normalized)
+}
+
+fn parts(raw: &str) -> Option<(&str, &str)> {
+    let rest = raw.strip_prefix("---\n")?;
+    rest.split_once("\n---\n")
+        .or_else(|| rest.strip_suffix("\n---").map(|yaml| (yaml, "")))
+}
+
+pub fn parse_markdown(raw: &str) -> (Option<Frontmatter>, String) {
+    let normalized = normalize_lines(raw);
+    if let Some((yaml, body)) = parts(&normalized)
+        && let Ok(fm) = serde_yaml::from_str::<Frontmatter>(yaml)
+    {
+        // serialize_markdown adds exactly one separator before a nonempty body.
+        return (Some(fm), body.strip_prefix('\n').unwrap_or(body).to_owned());
+    }
+    (None, normalized.into_owned())
 }
 
 pub fn serialize_markdown(fm: &Frontmatter, body: &str) -> String {
@@ -71,13 +79,9 @@ pub fn iso_to_ms(s: &str) -> Option<i64> {
 }
 
 pub fn merge_fields(original: &str, new: &str) -> String {
-    let normalized = original.replace("\r\n", "\n");
-    if let Some((prev, _)) = normalized
-        .strip_prefix("---\n")
-        .and_then(|s| s.split_once("\n---\n"))
-        && let Some((next, body)) = new
-            .strip_prefix("---\n")
-            .and_then(|s| s.split_once("\n---\n"))
+    let normalized = normalize_lines(original);
+    if let Some((prev, _)) = parts(&normalized)
+        && let Some((next, body)) = parts(new)
         && let (Ok(mut old), Ok(fresh)) = (
             serde_yaml::from_str::<serde_yaml::Mapping>(prev),
             serde_yaml::from_str::<serde_yaml::Mapping>(next),
@@ -116,9 +120,7 @@ pub fn normalized(raw: &str, path: &str, force: bool) -> Result<(String, String)
             tags: vec![],
             encrypted: crate::is_encrypted_payload(&body),
         };
-        if let Some((yaml, rest)) = body
-            .strip_prefix("---\n")
-            .and_then(|s| s.split_once("\n---\n"))
+        if let Some((yaml, rest)) = parts(&body)
             && let Ok(map) = serde_yaml::from_str::<serde_yaml::Mapping>(yaml)
         {
             if let Some(s) = map.get("title").and_then(|x| x.as_str()) {
@@ -138,7 +140,11 @@ pub fn normalized(raw: &str, path: &str, force: bool) -> Result<(String, String)
                 }
             }
             fallback.pinned = map.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
-            body = rest.trim_start_matches('\n').to_owned();
+            fallback.encrypted |= map
+                .get("encrypted")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            body = rest.strip_prefix('\n').unwrap_or(rest).to_owned();
         }
         fallback
     };

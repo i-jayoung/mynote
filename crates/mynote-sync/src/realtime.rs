@@ -74,7 +74,9 @@ fn set_stream_timeout(ws: &WebSocket<MaybeTlsStream<TcpStream>>, timeout: Durati
         }
         MaybeTlsStream::Rustls(tls) => {
             let _ = tls.get_ref().set_read_timeout(Some(timeout));
-            let _ = tls.get_ref().set_write_timeout(Some(Duration::from_secs(10)));
+            let _ = tls
+                .get_ref()
+                .set_write_timeout(Some(Duration::from_secs(10)));
         }
         _ => {}
     }
@@ -104,7 +106,8 @@ fn sleep_interruptible(stop: &AtomicBool, total: Duration) -> bool {
 pub fn spawn_realtime_listener(server: String, vault_id: String) -> RealtimeHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let state = Arc::new(AtomicU8::new(RealtimeState::Disconnected as u8));
-    let (tx, rx) = mpsc::channel();
+    // One event requests a pull of all outstanding changes, even during bursts.
+    let (tx, rx) = mpsc::sync_channel(1);
 
     let stop_bg = stop.clone();
     let state_bg = state.clone();
@@ -113,7 +116,6 @@ pub fn spawn_realtime_listener(server: String, vault_id: String) -> RealtimeHand
 
     std::thread::spawn(move || {
         let mut backoff_secs: u64 = 1;
-        let mut ever_connected = false;
 
         while !stop_bg.load(Ordering::Acquire) {
             let client = match CloudClient::resume(&server_bg) {
@@ -143,32 +145,36 @@ pub fn spawn_realtime_listener(server: String, vault_id: String) -> RealtimeHand
                 request.headers_mut().insert("X-Device", dev);
             }
 
-            match tungstenite::connect(request) {
+            // As with the HTTP client, never forward a bearer token via redirects.
+            match tungstenite::client::connect_with_config(request, None, 0) {
                 Ok((mut socket, _resp)) => {
                     set_stream_timeout(&socket, Duration::from_millis(500));
                     state_bg.store(RealtimeState::Connected as u8, Ordering::Release);
                     backoff_secs = 1;
-                    // On reconnect after a drop, trigger one pull in case edits happened offline.
-                    if ever_connected {
-                        let _ = tx.send(RealtimeSignal::RemoteChanged);
-                    }
-                    ever_connected = true;
+                    // Cover edits between the initial HTTP pull and first handshake, too.
+                    let _ = tx.try_send(RealtimeSignal::RemoteChanged);
 
                     // Zero-cost NAT keepalive (handled by Cloudflare Hibernation auto-response
                     // without waking the Durable Object). No forced 12-minute disconnects or
                     // frequent heartbeats: stays quietly connected until cloud pushes a change.
                     let mut last_keepalive = Instant::now();
+                    let mut awaiting_pong = false;
 
                     while !stop_bg.load(Ordering::Acquire) {
-                        if last_keepalive.elapsed() >= Duration::from_secs(180) {
+                        if awaiting_pong && last_keepalive.elapsed() >= Duration::from_secs(20) {
+                            break;
+                        }
+                        if !awaiting_pong && last_keepalive.elapsed() >= Duration::from_secs(180) {
                             if socket.send(Message::Text("ping".into())).is_err() {
                                 break;
                             }
                             last_keepalive = Instant::now();
+                            awaiting_pong = true;
                         }
                         match socket.read() {
                             Ok(Message::Text(text)) => {
                                 last_keepalive = Instant::now();
+                                awaiting_pong = false;
                                 let s = text.as_str();
                                 if s == "pong" {
                                     continue;
@@ -176,12 +182,13 @@ pub fn spawn_realtime_listener(server: String, vault_id: String) -> RealtimeHand
                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
                                     let is_self = v["device"].as_str() == Some(device.as_str());
                                     if v["type"].as_str() == Some("changed") && !is_self {
-                                        let _ = tx.send(RealtimeSignal::RemoteChanged);
+                                        let _ = tx.try_send(RealtimeSignal::RemoteChanged);
                                     }
                                 }
                             }
                             Ok(Message::Ping(payload)) => {
                                 last_keepalive = Instant::now();
+                                awaiting_pong = false;
                                 let _ = socket.send(Message::Pong(payload));
                             }
                             Ok(Message::Close(_)) => break,
@@ -214,7 +221,10 @@ pub fn spawn_realtime_listener(server: String, vault_id: String) -> RealtimeHand
                     }
                 }
                 Err(WsError::Http(resp))
-                    if matches!(resp.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) =>
+                    if matches!(
+                        resp.status(),
+                        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                    ) =>
                 {
                     state_bg.store(RealtimeState::Disconnected as u8, Ordering::Release);
                     if sleep_interruptible(&stop_bg, Duration::from_secs(15)) {

@@ -42,6 +42,7 @@ pub(super) struct Guard {
     message: String,
     menu: &'static str,
     pub quitting: Option<Instant>,
+    pub last_transition_stage: String,
 }
 fn field(
     hint: &'static str,
@@ -112,6 +113,7 @@ impl Guard {
             dirty_during_sync: false,
             realtime: None,
             quitting: None,
+            last_transition_stage: String::new(),
         }
     }
     fn ensure_realtime(&mut self, config: &AppConfig) {
@@ -271,6 +273,11 @@ impl MyNoteApp {
             if self.saving {
                 return;
             }
+            if matches!(cmd, Cmd::Switch | Cmd::RestoreCopy(_) | Cmd::Login | Cmd::Logout)
+                && !self.flush_desktop_cards(cx)
+            {
+                return;
+            }
         } else if self.saving && !matches!(cmd, Cmd::Unlock | Cmd::Recover) {
             return;
         }
@@ -321,6 +328,15 @@ impl MyNoteApp {
             }
         }
         let (tx, rx) = mpsc::channel();
+        match &cmd {
+            Cmd::Login => self.backend.set_transition_stage("正在验证账号凭据…"),
+            Cmd::Logout => self.backend.set_transition_stage("正在同步未保存的云端更改…"),
+            Cmd::Switch => self.backend.set_transition_stage("正在切换笔记目录…"),
+            Cmd::RestoreCopy(_) => self.backend.set_transition_stage("正在恢复独立副本…"),
+            Cmd::Unlock | Cmd::Recover => self.backend.set_transition_stage("正在验证主密钥并加载笔记库…"),
+            _ => {}
+        }
+        self.guard.last_transition_stage = self.backend.transition_stage();
         self.guard.running = Some((cmd.clone(), rx));
         let backend = self.backend.clone();
         if matches!(cmd, Cmd::Sync(_)) {
@@ -365,12 +381,16 @@ impl MyNoteApp {
         self.clear_view(window, cx)
     }
     fn clear_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Encrypted note writes still need the cached password at this point.
+        self.flush_save_sync(cx);
+        if !self.flush_desktop_cards(cx) {
+            super::desktop_card::DesktopCardManager::protect_unsaved(&self.backend, cx);
+        }
         super::desktop_card::DesktopCardManager::close_all(&self.backend, false, cx);
         self.backend.clear_unlocked_passwords();
         if !self.config.secure || self.guard.locked {
             return;
         }
-        self.flush_save_sync(cx);
         self.backend.vault.read().unwrap().lock();
         self.backend.vault_signal("vault_locked");
         self.backend.api_log.write().unwrap().clear();
@@ -415,7 +435,11 @@ impl MyNoteApp {
                 remote_changed = true;
             }
             if remote_changed {
-                self.guard.activity = now;
+                // The completed request may already have read its final remote cursor.
+                // Preserve this signal when the success path clears the polling timer.
+                if matches!(self.guard.running, Some((Cmd::Sync(_) | Cmd::Acknowledge, _))) {
+                    self.guard.dirty_during_sync = true;
+                }
                 self.guard.schedule_sync(now);
             }
         }
@@ -430,9 +454,13 @@ impl MyNoteApp {
                 let sync = matches!(cmd, Cmd::Sync(_) | Cmd::Acknowledge);
                 let account_switch = matches!(cmd, Cmd::Login | Cmd::Logout);
                 let close_menu = matches!(cmd, Cmd::AddMember | Cmd::AccountPassword);
+                let logged_in = matches!(cmd, Cmd::Login);
                 let logged_out = matches!(cmd, Cmd::Logout);
+                let unlocked = matches!(cmd, Cmd::Unlock | Cmd::Recover);
                 let restore = matches!(cmd, Cmd::RestoreCopy(_));
                 self.guard.running = None;
+                self.backend.set_transition_stage("");
+                self.guard.last_transition_stage.clear();
                 self.config = self.backend.config.read().unwrap().clone();
                 match res {
                     Ok(mut result) => {
@@ -440,12 +468,18 @@ impl MyNoteApp {
                             self.guard.menu = "";
                         }
                         if result.switched {
+                            super::desktop_card::DesktopCardManager::close_all(
+                                &self.backend,
+                                false,
+                                cx,
+                            );
                             let quitting = self.guard.quitting.take();
                             *self = Self::new(self.backend.clone(), window, cx);
                             self.guard.quitting = quitting;
                             self.guard.locked = self.backend.vault.read().unwrap().locked();
+                            self.workspace_reveal_seq = 1;
                             replaced = true;
-                            if logged_out && !self.guard.locked {
+                            if (logged_out || logged_in) && !self.guard.locked {
                                 self.show_toast(result.message.clone(), false, cx);
                             } else if !account_switch && !self.guard.locked {
                                 self.open_settings(
@@ -457,12 +491,21 @@ impl MyNoteApp {
                                     cx,
                                 );
                             }
+                        } else if logged_out || unlocked {
+                            self.workspace_reveal_seq =
+                                self.workspace_reveal_seq.wrapping_add(1).max(1);
+                            if logged_out && !self.guard.locked {
+                                self.show_toast(result.message.clone(), false, cx);
+                            }
                         }
                         if !sync && !self.guard.locked {
                             if self.config.paused.contains(&self.config.vault_path) {
                                 self.guard.status = "同步已暂停".into();
                             } else if self.config.username.is_empty() {
                                 self.guard.status = "本地笔记".into();
+                            } else if result.sync_complete {
+                                self.guard.status = "已同步".into();
+                                self.guard.next = Some(now + Duration::from_secs(15));
                             }
                         }
                         if let Some(code) = result.code.take() {
@@ -477,7 +520,9 @@ impl MyNoteApp {
                             self.guard.failures = 0;
                         } else {
                             self.guard.message = result.message;
-                            self.guard.schedule_sync(now);
+                            if !result.sync_complete {
+                                self.guard.schedule_sync(now);
+                            }
                             self.guard.activity = now;
                         }
                         if result.refresh {
@@ -488,7 +533,7 @@ impl MyNoteApp {
                                     cx,
                                 );
                                 self.refresh_vault_data(cx);
-                                if !self.saving && !self.save_inflight {
+                                if !self.saving && self.save_inflight.is_none() {
                                     let id = self.active_note.as_ref().map(|n| n.id.clone());
                                     let pool = if self.is_trash_view() {
                                         &self.trash_notes
@@ -585,7 +630,7 @@ impl MyNoteApp {
                     if self.guard.status == "已同步" {
                         self.guard.status = "待同步".into();
                     }
-                    // Immediately follow up any local change made while sync was in-flight.
+                    // Follow up local edits and remote pushes received during this request.
                     self.guard.schedule_sync(now + Duration::from_millis(200));
                 } else if sync {
                     if self.guard.failures > 0 {
@@ -612,6 +657,12 @@ impl MyNoteApp {
                     }
                 }
                 cx.notify();
+            } else if self.guard.exclusive() {
+                let stage = self.backend.transition_stage();
+                if stage != self.guard.last_transition_stage {
+                    self.guard.last_transition_stage = stage;
+                    cx.notify();
+                }
             }
         }
         if self.config.local_path.is_none() && self.config.secure && !self.guard.locked {
@@ -635,7 +686,7 @@ impl MyNoteApp {
         if self.guard.next.is_some_and(|t| now >= t)
             && self.guard.running.is_none()
             && !self.saving
-            && !self.save_inflight
+            && self.save_inflight.is_none()
             && !(self.guard.locked && self.config.local_path.is_some())
             && !self.backup.busy()
             && !self.config.username.is_empty()

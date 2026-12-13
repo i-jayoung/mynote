@@ -17,10 +17,12 @@ use reqwest::{
 use serde_json::{Value as V, json};
 use std::{
     fmt,
+    io::Read,
     sync::{LazyLock, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
+const MAX_BLOB_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Returned when the sync server rejects a commit with HTTP 409 Conflict.
 #[derive(Debug, Clone, Copy)]
@@ -65,7 +67,26 @@ fn response(r: Response) -> Result<Response> {
         401 => anyhow::bail!("需要重新登录"),
         403 => anyhow::bail!("设备未授权或主密码已更改"),
         409 => Err(ConflictError.into()),
-        429 => anyhow::bail!("请求过于频繁，请稍后重试"),
+        429 => {
+            let header_wait = r
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let wait = header_wait.or_else(|| {
+                serde_json::from_reader::<_, V>(r.take(4096))
+                    .ok()
+                    .and_then(|v| v["retryAfter"].as_u64())
+            });
+            if let Some(secs) = wait {
+                if secs >= 60 {
+                    let mins = secs.div_ceil(60);
+                    anyhow::bail!("请求过于频繁，请约 {mins} 分钟后再试");
+                }
+                anyhow::bail!("请求过于频繁，请 {secs} 秒后再试");
+            }
+            anyhow::bail!("请求过于频繁，请稍后重试")
+        }
         s => anyhow::bail!("同步服务器返回 {s}"),
     }
 }
@@ -411,7 +432,7 @@ impl CloudVault {
         format!("/vaults/{}/{s}", self.id)
     }
     fn put(&self, s: &str, data: &[u8]) -> Result<()> {
-        ensure!(data.len() <= 32 * 1024 * 1024, "单个密文超过 32 MiB");
+        ensure!(data.len() as u64 <= MAX_BLOB_BYTES, "单个密文超过 32 MiB");
         response(
             self.client
                 .send(Method::PUT, &self.route(s))
@@ -421,11 +442,11 @@ impl CloudVault {
         Ok(())
     }
     fn bytes(&self, s: &str) -> Result<Vec<u8>> {
-        Ok(
-            response(self.client.send(Method::GET, &self.route(s)).send()?)?
-                .bytes()?
-                .to_vec(),
-        )
+        let response = response(self.client.send(Method::GET, &self.route(s)).send()?)?;
+        let mut bytes = Vec::new();
+        response.take(MAX_BLOB_BYTES + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 <= MAX_BLOB_BYTES, "单个密文超过 32 MiB");
+        Ok(bytes)
     }
 }
 impl crate::Remote for CloudVault {
@@ -460,7 +481,13 @@ impl BackupProvider for CloudVault {
         )?)
     }
     fn upload(&self, n: &str, d: &[u8]) -> Result<()> {
-        self.put(&format!("backups/{n}"), d)
+        self.put(&format!("backups/{n}"), d).map_err(|e| {
+            if is_conflict_error(&e) {
+                anyhow::anyhow!("同名云备份已存在，请重新创建快照")
+            } else {
+                e
+            }
+        })
     }
     fn download(&self, n: &str) -> Result<Vec<u8>> {
         self.bytes(&format!("backups/{n}"))

@@ -16,6 +16,7 @@ const IGNORED_DIRS: &[&str] = &[".mynote", ".git", ".obsidian", "assets", "node_
 pub struct Vault {
     pub(crate) root: PathBuf,
     pub(crate) secure: Option<std::sync::Mutex<Option<crate::secure_vault::SecureStore>>>,
+    pub(crate) last_markdown: std::sync::Mutex<Option<(PathBuf, u64, u64)>>,
 }
 
 impl Vault {
@@ -25,10 +26,11 @@ impl Vault {
         if crate::secure_vault::is_secure(&root) {
             return Ok(Self {
                 root,
+                last_markdown: Default::default(),
                 secure: Some(std::sync::Mutex::new(None)),
             });
         }
-        let vault = Self { root, secure: None };
+        let vault = Self { root, secure: None, last_markdown: Default::default() };
         if !vault.root.join(".mynote/sync.json").exists() {
             vault.ensure_seeded()?;
         }
@@ -37,6 +39,15 @@ impl Vault {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn matches_last_write(&self, path: &Path) -> bool {
+        let Some((saved, len, fingerprint)) = self.last_markdown.lock().unwrap().clone() else {
+            return false;
+        };
+        saved == path && self.check_local_path(path).is_ok()
+            && fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == len)
+            && fs::read(path).is_ok_and(|bytes| content_hash(&bytes) == fingerprint)
     }
 
     fn ensure_seeded(&self) -> Result<()> {
@@ -72,11 +83,11 @@ impl Vault {
 - `{}` 加密 / 锁定当前笔记
 - `{}` / `{}` 切换上一条 / 下一条笔记
 
-## 完整 Markdown 支持
+## Markdown 预览
 - [x] GFM 表格、任务列表、删除线、脚注[^1]
 - [x] 代码块语法高亮与一键复制
-- [x] 数学公式（KaTeX），例如行内 $E = mc^2$
-- [x] Mermaid 流程图与时序图
+- [x] 常用 LaTeX 数学公式，例如行内 $E = mc^2$
+- [x] 以代码块展示 Mermaid 源码
 - [ ] 在「设置 > AI 与 MCP」里一键接入 Claude / Cursor / Antigravity
 
 | 功能 | 说明 | 状态 |
@@ -140,7 +151,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
 ```
 
 ## 3. Streamable HTTP MCP 端点
-启用本地 API 后，MyNote 同时在 `http://127.0.0.1:7878/mcp` 提供 JSON-RPC MCP 接口，脚本和远程 Agent 也能直接调用。
+启用本地 API 后，MyNote 默认在 `http://127.0.0.1:7878/mcp` 提供 JSON-RPC MCP 接口，仅供本机已授权的客户端调用。
 "###
                 .to_string(),
             ),
@@ -339,13 +350,10 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         let title_or_folder_changed = note.title != old_title || note.folder != old_folder;
         let case_only_rename = title_or_folder_changed
             && !self.secure()
-            && {
-                let candidate = target_dir.join(format!("{}.md", sanitize_filename(&note.title)));
-                candidate != old_path
-                    && candidate
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&old_path.to_string_lossy())
-            };
+            && same_case_alias(
+                &old_path,
+                &target_dir.join(format!("{}.md", sanitize_filename(&note.title))),
+            )?;
         let new_path = if case_only_rename {
             target_dir.join(format!("{}.md", sanitize_filename(&note.title)))
         } else if title_or_folder_changed {
@@ -486,13 +494,10 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         let title_or_folder_changed = note.title != old_title || note.folder != old_folder;
         let case_only_rename = title_or_folder_changed
             && !self.secure()
-            && {
-                let candidate = target_dir.join(format!("{}.md", sanitize_filename(&note.title)));
-                candidate != old_path
-                    && candidate
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&old_path.to_string_lossy())
-            };
+            && same_case_alias(
+                &old_path,
+                &target_dir.join(format!("{}.md", sanitize_filename(&note.title))),
+            )?;
         let new_path = if case_only_rename {
             target_dir.join(format!("{}.md", sanitize_filename(&note.title)))
         } else if title_or_folder_changed {
@@ -673,6 +678,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         if self.secure() {
             return self.virtual_notes(true);
         }
+        self.check_local_path(&trash_root)?;
         if !trash_root.exists() {
             return Ok(Vec::new());
         }
@@ -747,6 +753,19 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
                 }
             }
         }
+        // Add each folder's direct count to its ancestors once. Scanning every
+        // other folder per row made sidebar refresh quadratic in the folder count.
+        let mut totals = BTreeMap::<&str, usize>::new();
+        for (folder, count) in &counts {
+            let mut current = folder.as_str();
+            loop {
+                *totals.entry(current).or_default() += count;
+                let Some((parent, _)) = current.rsplit_once('/') else {
+                    break;
+                };
+                current = parent;
+            }
+        }
         let mut list: Vec<FolderInfo> = dirs
             .into_iter()
             .map(|path| {
@@ -758,17 +777,13 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
                 } else {
                     None
                 };
-                let direct_or_child_count: usize = counts
-                    .iter()
-                    .filter(|(k, _)| *k == &path || k.starts_with(&format!("{}/", path)))
-                    .map(|(_, v)| *v)
-                    .sum();
+                let note_count = totals.get(path.as_str()).copied().unwrap_or_default();
                 FolderInfo {
                     path,
                     name,
                     parent,
                     depth,
-                    note_count: direct_or_child_count,
+                    note_count,
                 }
             })
             .collect();
@@ -812,16 +827,13 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         if old_norm.is_empty() || new_norm.is_empty() {
             return Err(anyhow!("Folder path cannot be empty"));
         }
-        if old_norm == new_norm {
-            return Ok(new_norm);
-        }
         let src = self.safe_join(&old_norm)?;
         let dst = self.safe_join(&new_norm)?;
-        if !self.exists(&src)? {
+        if !self.is_folder(&src)? {
             return Err(anyhow!("Folder not found: {}", old_norm));
         }
-        if !self.secure() && !src.is_dir() {
-            return Err(anyhow!("Not a folder: {}", old_norm));
+        if old_norm == new_norm {
+            return Ok(new_norm);
         }
         let old_lower = old_norm.to_ascii_lowercase();
         let new_lower = new_norm.to_ascii_lowercase();
@@ -830,9 +842,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
                 && new_lower.starts_with(&format!("{old_lower}/")));
         anyhow::ensure!(!is_sub, "不能移入子目录");
 
-        let case_only = !self.secure()
-            && (cfg!(windows) || cfg!(target_os = "macos"))
-            && old_lower == new_lower;
+        let case_only = !self.secure() && same_case_alias(&src, &dst)?;
         if !case_only && self.exists(&dst)? {
             return Err(anyhow!("Target folder already exists: {}", new_norm));
         }
@@ -858,33 +868,34 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         if norm.is_empty() {
             return Err(anyhow!("Cannot delete vault root"));
         }
+        anyhow::ensure!(norm != "收件箱", "无法删除默认文件夹「收件箱」");
         let target = self.safe_join(&norm)?;
-        if !self.exists(&target)? {
+        if !self.is_folder(&target)? {
             return Err(anyhow!("Folder not found: {}", norm));
         }
         if self.secure() {
-            return self.move_or_drop(&target, None);
+            return self.trash_secure_folder(&target);
         }
-        if trash::delete(&target).is_err() {
-            fs::remove_dir_all(&target)?;
-        }
+        trash::delete(&target).context("无法移入系统回收站，已取消删除")?;
         Ok(())
     }
 
     pub fn list_tags(&self) -> Result<Vec<TagInfo>> {
         let notes = self.scan_all_notes()?;
+        Ok(Self::count_tags(notes.into_iter().flat_map(|note| note.tags)))
+    }
+
+    pub fn count_tags(tags: impl Iterator<Item = String>) -> Vec<TagInfo> {
         let mut map: BTreeMap<String, usize> = BTreeMap::new();
-        for n in notes {
-            for t in n.tags {
-                *map.entry(t).or_insert(0) += 1;
-            }
+        for t in tags {
+            *map.entry(t).or_default() += 1;
         }
         let mut list: Vec<TagInfo> = map
             .into_iter()
             .map(|(name, count)| TagInfo { name, count })
             .collect();
         list.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
-        Ok(list)
+        list
     }
 
     pub fn rename_tag(&self, old_tag: &str, new_tag: &str) -> Result<usize> {
@@ -893,32 +904,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         if old_clean.is_empty() || new_clean.is_empty() {
             return Err(anyhow!("Tag name cannot be empty"));
         }
-        let notes = self.scan_all_notes()?;
-        let mut count = 0usize;
-        for n in notes {
-            if n.tags.iter().any(|t| t.eq_ignore_ascii_case(old_clean)) {
-                let updated_tags: Vec<String> = n
-                    .tags
-                    .into_iter()
-                    .map(|t| {
-                        if t.eq_ignore_ascii_case(old_clean) {
-                            new_clean.to_string()
-                        } else {
-                            t
-                        }
-                    })
-                    .collect();
-                let _ = self.update_note(
-                    &n.id,
-                    UpdateNoteInput {
-                        tags: Some(updated_tags),
-                        ..Default::default()
-                    },
-                )?;
-                count += 1;
-            }
-        }
-        Ok(count)
+        self.rewrite_tag(old_clean, Some(new_clean))
     }
 
     pub fn delete_tag(&self, tag: &str) -> Result<usize> {
@@ -926,22 +912,45 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         if clean.is_empty() {
             return Ok(0);
         }
-        let notes = self.scan_all_notes()?;
-        let mut count = 0usize;
-        for n in notes {
-            if n.tags.iter().any(|t| t.eq_ignore_ascii_case(clean)) {
-                let updated_tags: Vec<String> = n
-                    .tags
+        self.rewrite_tag(clean, None)
+    }
+
+    fn rewrite_tag(&self, old: &str, replacement: Option<&str>) -> Result<usize> {
+        let old = old.to_lowercase();
+        let updated = ms_to_iso(Utc::now().timestamp_millis());
+        let edit = |raw: &str| -> Option<String> {
+            let (fm, body) = parse_markdown(raw);
+            let mut fm = fm?;
+            if !fm.tags.iter().any(|tag| tag.to_lowercase() == old) {
+                return None;
+            }
+            fm.tags = clean_tags(
+                fm.tags
                     .into_iter()
-                    .filter(|t| !t.eq_ignore_ascii_case(clean))
-                    .collect();
-                let _ = self.update_note(
-                    &n.id,
-                    UpdateNoteInput {
-                        tags: Some(updated_tags),
-                        ..Default::default()
-                    },
-                )?;
+                    .filter_map(|tag| {
+                        if tag.to_lowercase() == old {
+                            replacement.map(str::to_owned)
+                        } else {
+                            Some(tag)
+                        }
+                    })
+                    .collect(),
+            );
+            fm.updated = updated.clone();
+            Some(crate::frontmatter::merge_fields(
+                raw,
+                &serialize_markdown(&fm, &body),
+            ))
+        };
+        if self.secure() {
+            return self.with_store(|s| s.edit_markdown(edit));
+        }
+        // Walk once and edit by path. An ID lookup per note would rescan the entire
+        // vault, and duplicate IDs in externally copied files could target the wrong file.
+        let mut count = 0;
+        for path in self.markdown_paths() {
+            if let Some(new) = edit(&fs::read_to_string(&path)?) {
+                self.write_file(&path, new.as_bytes())?;
                 count += 1;
             }
         }
@@ -981,36 +990,29 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         if self.secure() {
             return self.virtual_notes(false);
         }
-        let mut out = Vec::new();
-        for entry in WalkDir::new(&self.root)
+        Ok(self
+            .markdown_paths()
+            .filter_map(|path| self.read_note_file(&path).ok())
+            .collect())
+    }
+
+    fn markdown_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        WalkDir::new(&self.root)
             .min_depth(1)
             .into_iter()
             .filter_entry(|e| {
                 let name = e.file_name().to_string_lossy();
                 !name.starts_with('.') && !IGNORED_DIRS.contains(&name.as_ref())
             })
-        {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            if !entry
-                .path()
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|s| s.eq_ignore_ascii_case("md"))
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            if let Ok(note) = self.read_note_file(entry.path()) {
-                out.push(note);
-            }
-        }
-        Ok(out)
+            .flatten()
+            .filter(|entry| {
+                entry.file_type().is_file()
+                    && entry
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            })
+            .map(|entry| entry.into_path())
     }
 
     fn virtual_notes(&self, trash: bool) -> Result<Vec<Note>> {
@@ -1039,7 +1041,11 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         {
             merged = crate::frontmatter::merge_fields(&raw, content);
         }
-        self.write_file(path, merged.as_bytes())
+        self.write_file(path, merged.as_bytes())?;
+        if !self.secure() {
+            *self.last_markdown.lock().unwrap() = Some((path.to_owned(), merged.len() as u64, content_hash(merged.as_bytes())));
+        }
+        Ok(())
     }
 
     fn unique_md_path(&self, dir: &Path, title: &str) -> Result<PathBuf> {
@@ -1150,6 +1156,24 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
     }
 }
 
+// Two case variants can be distinct files, even on Windows and macOS volumes.
+fn same_case_alias(old: &Path, new: &Path) -> Result<bool> {
+    Ok(old != new
+        && old
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&new.to_string_lossy())
+        && new.try_exists()?
+        && !new.is_symlink()
+        && old.canonicalize()? == new.canonicalize()?)
+}
+
+fn content_hash(bytes: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut digest = DefaultHasher::new();
+    digest.write(bytes);
+    digest.finish()
+}
+
 fn new_id() -> String {
     const CHARS: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
     let mut rng = rand::thread_rng();
@@ -1174,7 +1198,8 @@ pub fn normalize_folder(raw: &str) -> String {
     raw.replace('\\', "/")
         .split('/')
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        // Preserve '..' so safe_join rejects it instead of silently retargeting an operation.
+        .filter(|s| !s.is_empty() && *s != ".")
         .collect::<Vec<_>>()
         .join("/")
 }
@@ -1543,6 +1568,96 @@ fn unique_migrated_path(target: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renaming_case_never_overwrites_an_independent_note() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let v = Vault::open(temp.path().to_owned())?;
+        let note = v.create_note(CreateNoteInput {
+            title: Some("Test".into()),
+            folder: Some("Case".into()),
+            body: Some("one".into()),
+            ..Default::default()
+        })?;
+        let lower = temp.path().join("Case/test.md");
+        let distinct = !lower.exists();
+        if distinct {
+            fs::write(&lower, "two")?;
+        }
+        let changed = v.update_note(
+            &note.id,
+            UpdateNoteInput {
+                title: Some("test".into()),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(v.get_note(&note.id)?.body, "one");
+        if distinct {
+            assert_eq!(fs::read_to_string(lower)?, "two");
+        } else {
+            assert_eq!(changed.rel_path, "Case/test.md");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn simultaneous_external_edits_are_not_self_writes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let vault = Vault::open(temp.path().to_owned())?;
+        let note = vault.create_note(CreateNoteInput {
+            title: Some("监听测试".into()), body: Some("one".into()), ..Default::default()
+        })?;
+        let path = Path::new(&note.file_path);
+        assert!(vault.matches_last_write(path));
+        let raw = fs::read_to_string(path)?;
+        fs::write(path, raw.replace("one", "two"))?;
+        assert!(!vault.matches_last_write(path));
+        Ok(())
+    }
+
+    #[test]
+    fn folders_and_tags_preserve_external_copies_and_metadata() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let v = Vault::open(temp.path().to_owned())?;
+        let body = "\n\n# 标题\n\n正文";
+        let n = v.create_note(CreateNoteInput {
+            title: Some("原件".into()),
+            folder: Some("工程/甲".into()),
+            tags: Some(vec!["Ä".into(), "分类".into()]),
+            body: Some(body.into()),
+            ..Default::default()
+        })?;
+        let original = fs::read_to_string(&n.file_path)?;
+        let copy = temp.path().join("工程/甲/副本.md");
+        let external = original.replacen("---\n", "---\ncustom: keep\n", 1);
+        fs::write(&copy, format!("\u{feff}{}", external.replace('\n', "\r\n")))?;
+        v.create_folder("工程/乙")?;
+        v.create_folder("工程二")?;
+        let folders = v.list_folders()?;
+        for (folder, count) in [("工程", 2), ("工程/甲", 2), ("工程/乙", 0), ("工程二", 0)]
+        {
+            assert_eq!(
+                folders
+                    .iter()
+                    .find(|f| f.path == folder)
+                    .unwrap()
+                    .note_count,
+                count
+            );
+        }
+        assert_eq!(v.rename_tag("#ä", "分类")?, 2);
+        assert_eq!(v.delete_tag("分类")?, 2);
+        let raw = fs::read_to_string(&copy)?;
+        assert!(raw.contains("custom: keep"));
+        let (fm, actual) = parse_markdown(&raw);
+        assert_eq!(actual, body);
+        assert!(fm.unwrap().tags.is_empty());
+        assert!(v.delete_folder("收件箱/").is_err());
+        assert!(v.rename_folder("../工程", "错位").is_err());
+        assert!(v.delete_folder(&n.rel_path).is_err());
+        assert!(Path::new(&n.file_path).is_file());
+        Ok(())
+    }
 
     fn temp_test_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("mynote_vault_test_{}_{}", tag, new_id()));

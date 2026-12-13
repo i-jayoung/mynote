@@ -3,26 +3,33 @@ use serde_json::Value;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
-fn resolve_vault_path() -> PathBuf {
+fn resolve_vault_path() -> anyhow::Result<(PathBuf, bool)> {
     let args: Vec<String> = std::env::args().collect();
+    let require_secure = args.iter().any(|arg| arg == "--secure");
     for i in 0..args.len() {
-        if (args[i] == "--vault" || args[i] == "-v") && i + 1 < args.len() {
-            return PathBuf::from(&args[i + 1]);
+        if args[i] == "--vault" || args[i] == "-v" {
+            let path = args
+                .get(i + 1)
+                .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
+                .ok_or_else(|| anyhow::anyhow!("Missing vault directory"))?;
+            return Ok((PathBuf::from(path), require_secure));
         }
     }
     if let Ok(env_path) = std::env::var("MYNOTE_VAULT") {
         if !env_path.trim().is_empty() {
-            return PathBuf::from(env_path);
+            return Ok((PathBuf::from(env_path), require_secure));
         }
     }
-    AppConfig::load()
-        .map(|c| c.vault_path)
-        .unwrap_or_else(|_| AppConfig::default().vault_path)
+    let cfg = AppConfig::load()?;
+    Ok((cfg.vault_path, require_secure || cfg.secure))
 }
 
 fn main() {
-    let vault_path = resolve_vault_path();
-    let secure = mynote_core::secure_vault::is_secure(&vault_path);
+    let (vault_path, require_secure) = resolve_vault_path().unwrap_or_else(|e| {
+        eprintln!("mynote-mcp: {e}");
+        std::process::exit(1)
+    });
+    let secure = require_secure || mynote_core::secure_vault::is_secure(&vault_path);
     if secure {
         let client = reqwest::blocking::Client::builder()
             .no_proxy()

@@ -239,7 +239,7 @@ impl MyNoteApp {
         }
         if job.restoring() || matches!(job, Job::Backup { .. }) {
             self.flush_save_sync(cx);
-            if self.saving {
+            if self.saving || !self.flush_desktop_cards(cx) {
                 self.backup.quitting = false;
                 self.backup.closing = false;
                 self.backup_error("编辑内容尚未保存，已取消操作".into(), cx);

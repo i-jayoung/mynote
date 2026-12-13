@@ -164,7 +164,7 @@ fn encrypted_body_is_copied_verbatim() {
     let mut found = false;
     for i in 0..zip.len() {
         let mut file = zip.by_index(i).unwrap();
-        if !file.name().ends_with(".md") {
+        if !file.name().unwrap().ends_with(".md") {
             continue;
         }
         let mut data = String::new();
@@ -172,7 +172,7 @@ fn encrypted_body_is_copied_verbatim() {
         assert!(!data.contains("test confidential body"));
         assert_eq!(
             data,
-            fs::read_to_string(temp.path().join(file.name())).unwrap()
+            fs::read_to_string(temp.path().join(file.name().unwrap().as_ref())).unwrap()
         );
         if data.contains(&note.id) {
             found = true;
@@ -330,4 +330,15 @@ fn git_apis_private_check_and_content_lifecycle() {
             assert!(req.iter().all(|s| s.contains("access_token")));
         }
     }
+}
+
+#[test]
+fn restore_v036_zip_and_assets() -> anyhow::Result<()> {
+    let root = tempdir()?;
+    let rollback = tempdir()?;
+    let data = include_bytes!("../../tests/legacy-036.zip");
+    restore_with_rollback(data, root.path(), rollback.path())?;
+    assert_eq!(fs::read_to_string(root.path().join("旧版.md"))?, "# 旧笔记\n\n正文");
+    assert_eq!(fs::read(root.path().join("assets/test.dat"))?, [7, 0, 3]);
+    Ok(())
 }
