@@ -479,9 +479,7 @@ pub fn merge_markdown_without_base(local_raw: &str, remote_raw: &str) -> Option<
         return None;
     };
 
-    let body = if local_n == remote_n {
-        local_n
-    } else if local_n.starts_with(&remote_n) {
+    let body = if local_n.starts_with(&remote_n) {
         local_n
     } else if remote_n.starts_with(&local_n) {
         remote_n

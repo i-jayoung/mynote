@@ -13,7 +13,7 @@ fn sanitize_note_for_external(mut n: Note) -> Note {
 
 /// Handles either a single MCP JSON-RPC 2.0 request object or a JSON-RPC batch array.
 /// Returns `(Option<Value>, Vec<VaultEvent>)`.
-pub fn handle_mcp_payload(vault: &Vault, payload: &Value) -> (Option<Value>, Vec<VaultEvent>) {
+pub fn handle_mcp_payload(vault: &mut Vault, payload: &Value) -> (Option<Value>, Vec<VaultEvent>) {
     if let Some(arr) = payload.as_array() {
         if arr.is_empty() || arr.len() > 100 {
             return (
@@ -747,7 +747,7 @@ mod tests {
     #[test]
     fn invalid_batches_and_tag_edits_never_partially_apply() {
         let dir = tempfile::tempdir().unwrap();
-        let vault = Vault::open(dir.path().to_owned()).unwrap();
+        let mut vault = Vault::open(dir.path().to_owned()).unwrap();
         let note = vault
             .create_note(CreateNoteInput {
                 title: Some("保持不变".into()),
@@ -757,7 +757,7 @@ mod tests {
             .unwrap();
         let mut request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
             "params":{"name":"update_note","arguments":{"id":note.id, "title":"已改", "tags":[1]}}});
-        let (response, events) = handle_mcp_payload(&vault, &request);
+        let (response, events) = handle_mcp_payload(&mut vault, &request);
         assert_eq!(response.unwrap()["result"]["isError"], true);
         assert!(events.is_empty());
         request["params"]["arguments"]["tags"] = json!([]);
@@ -766,7 +766,7 @@ mod tests {
             request["jsonrpc"] = json!("1.0");
             request
         }] {
-            let (response, events) = handle_mcp_payload(&vault, &invalid);
+            let (response, events) = handle_mcp_payload(&mut vault, &invalid);
             assert_eq!(response.unwrap()["error"]["code"], -32600);
             assert!(events.is_empty());
         }
@@ -795,7 +795,7 @@ mod tests {
 
     #[test]
     fn test_mcp_encrypted_note_protection_and_batch() {
-        let (vault, dir) = temp_vault("enc");
+        let (mut vault, dir) = temp_vault("enc");
         let created = vault
             .create_note(CreateNoteInput {
                 title: Some("私密测试".into()),
@@ -838,7 +838,7 @@ mod tests {
             { "jsonrpc": "2.0", "method": "notifications/initialized" },
             { "jsonrpc": "2.0", "id": 11, "method": "tools/list" }
         ]);
-        let (batch_resp, _) = handle_mcp_payload(&vault, &batch);
+        let (batch_resp, _) = handle_mcp_payload(&mut vault, &batch);
         let arr = batch_resp.unwrap();
         assert_eq!(arr.as_array().unwrap().len(), 2);
 

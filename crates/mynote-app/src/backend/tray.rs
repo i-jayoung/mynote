@@ -257,7 +257,7 @@ pub fn show_current_process_window() {
 pub fn toggle_current_process_window() -> bool {
     #[cfg(windows)]
     {
-        return win_vis::toggle();
+        win_vis::toggle()
     }
     #[cfg(target_os = "macos")]
     return super::mac::visible(None);

@@ -30,5 +30,10 @@ pub fn challenge(vault: &str, device: &str, nonce: &str) -> String {
 }
 pub fn digest(d: &[u8]) -> String {
     use sha2::Digest;
-    format!("{:x}", sha2::Sha256::digest(d))
+    use std::fmt::Write;
+    let mut result = String::with_capacity(64);
+    for byte in sha2::Sha256::digest(d) {
+        write!(result, "{byte:02x}").expect("writing to a string");
+    }
+    result
 }

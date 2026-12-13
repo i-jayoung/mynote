@@ -40,6 +40,15 @@ const EXPAND_OUT_MS: f32 = 75.0;
 const EXPAND_IN_MS: f32 = 190.0;
 const ANIM_FRAME_MS: u64 = 8;
 
+/// A single missing sample or a transient boundary crossing during a
+/// redraw must not clear the highlight under a stationary pointer.
+fn confirmed_dock_exit(previous_outside: &mut bool, inside: Option<bool>) -> bool {
+    let outside = inside == Some(false);
+    let confirmed = *previous_outside && outside;
+    *previous_outside = outside;
+    confirmed
+}
+
 fn ease_in_cubic(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * t
@@ -114,16 +123,28 @@ struct LockedDraft {
 }
 
 impl LockedDraft {
-    fn seal(vault: &mynote_core::Vault, title: &str, body: &str, password: Option<&str>) -> anyhow::Result<Self> {
-        let protected = password.map(|p| mynote_core::encrypt_note_body(body, p)).transpose()?;
-        let data = zeroize::Zeroizing::new(serde_json::to_vec(&(title, protected.as_deref().unwrap_or(body)))?);
-        vault.with_keys(|k| Ok(Self {
-            vault_id: k.header.id.clone(),
-            data: k.seal("desktop-card-draft", &k.header.id, &data)?,
-        }))
+    fn seal(
+        vault: &mynote_core::Vault,
+        title: &str,
+        body: &str,
+        password: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let protected = password
+            .map(|p| mynote_core::encrypt_note_body(body, p))
+            .transpose()?;
+        let data = zeroize::Zeroizing::new(serde_json::to_vec(&(
+            title,
+            protected.as_deref().unwrap_or(body),
+        ))?);
+        vault.with_keys(|k| {
+            Ok(Self {
+                vault_id: k.header.id.clone(),
+                data: k.seal("desktop-card-draft", &k.header.id, &data)?,
+            })
+        })
     }
 
-    fn restore(&self, vault: &mynote_core::Vault) -> anyhow::Result<Note> {
+    fn restore(&self, vault: &mut mynote_core::Vault) -> anyhow::Result<Note> {
         let data = vault.with_keys(|k| {
             anyhow::ensure!(k.header.id == self.vault_id, "草稿属于另一个笔记库");
             k.open("desktop-card-draft", &self.vault_id, &self.data)
@@ -156,12 +177,10 @@ impl DesktopCardManager {
     }
 
     pub fn open_note_in_main(note_id: String, force_reload: bool, cx: &mut App) {
-        let target = cx
-            .try_global::<Self>()
-            .and_then(|m| m.main_window.clone());
+        let target = cx.try_global::<Self>().and_then(|m| m.main_window.clone());
         if let Some((win, weak_app)) = target {
             cx.spawn(async move |cx| {
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     let _ = win.update(cx, |_, window, cx| {
                         let _ = weak_app.update(cx, |app, cx| {
                             app.open_note_from_card(note_id, force_reload, window, cx);
@@ -174,12 +193,10 @@ impl DesktopCardManager {
     }
 
     fn notify_main_registry_changed(cx: &mut App) {
-        let target = cx
-            .try_global::<Self>()
-            .and_then(|m| m.main_window.clone());
+        let target = cx.try_global::<Self>().and_then(|m| m.main_window.clone());
         if let Some((win, weak_app)) = target {
             cx.spawn(async move |cx| {
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     let _ = win.update(cx, |_, _, cx| {
                         let _ = weak_app.update(cx, |_, cx| {
                             cx.notify();
@@ -295,11 +312,14 @@ impl DesktopCardManager {
         if mgr.pending_drafts.is_empty() {
             return;
         }
-        let vault = backend.vault.write().unwrap();
+        let mut vault = backend.vault.write().unwrap();
         mgr.pending_drafts.retain(|draft| {
-            let Ok(note) = draft.restore(&vault) else { return true };
+            let Ok(note) = draft.restore(&mut vault) else {
+                return true;
+            };
             let _ = backend.card_action_tx.send(CardToMainAction::VaultMutated {
-                note_id: note.id, immediate_sync: true,
+                note_id: note.id,
+                immediate_sync: true,
             });
             false
         });
@@ -594,7 +614,7 @@ impl DesktopCardManager {
         cx.spawn(async move |cx| {
             if let Err(err) = open_task.await {
                 eprintln!("[MyNote] Failed to open desktop card window: {err:?}");
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     if cx.has_global::<DesktopCardManager>() {
                         cx.global_mut::<DesktopCardManager>()
                             .opening_cards
@@ -604,31 +624,6 @@ impl DesktopCardManager {
             }
         })
         .detach();
-    }
-
-    fn update_card_meta(
-        card_id: u64,
-        note_id: Option<String>,
-        expanded_rect: DesktopRect,
-        dock_y: f32,
-        dock_h: f32,
-        pinned: bool,
-        docked: bool,
-        backend: &Arc<AppBackend>,
-        cx: &mut App,
-    ) {
-        if !cx.has_global::<Self>() {
-            return;
-        }
-        if let Some(entry) = cx.global_mut::<Self>().cards.get_mut(&card_id) {
-            entry.note_id = note_id;
-            entry.expanded_rect = expanded_rect;
-            entry.dock_y = dock_y;
-            entry.dock_h = dock_h;
-            entry.pinned = pinned;
-            entry.docked = docked;
-        }
-        Self::persist_all(backend, cx);
     }
 
     fn unregister_card(card_id: u64, backend: &Arc<AppBackend>, persist: bool, cx: &mut App) {
@@ -755,14 +750,13 @@ fn derive_display_title(title: &str, body: &str, encrypted: bool) -> String {
     if !t.is_empty() {
         return t.to_string();
     }
-    if !encrypted {
-        if let Some(line) = body
+    if !encrypted
+        && let Some(line) = body
             .lines()
             .map(|l| l.trim_start_matches('#').trim())
             .find(|l| !l.is_empty())
-        {
-            return line.chars().take(18).collect();
-        }
+    {
+        return line.chars().take(18).collect();
     }
     "新便签".to_string()
 }
@@ -947,10 +941,8 @@ impl DesktopCardView {
                         this.schedule_save(cx);
                         cx.notify();
                     }
-                    InputEvent::PressEnter { .. } => {
-                        if !this.is_locked() {
-                            this.body_input.update(cx, |s, cx| s.focus(window, cx));
-                        }
+                    InputEvent::PressEnter { .. } if !this.is_locked() => {
+                        this.body_input.update(cx, |s, cx| s.focus(window, cx));
                     }
                     _ => {}
                 }
@@ -1022,6 +1014,10 @@ impl DesktopCardView {
         // Observe window activation for smooth auto-dock on blur when unpinned
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                #[cfg(target_os = "macos")]
+                if let Some(native) = this.native {
+                    native.restore_input_responder();
+                }
                 this.blur_gen = this.blur_gen.wrapping_add(1);
                 cx.notify();
             } else {
@@ -1115,8 +1111,8 @@ impl DesktopCardView {
                     if focus_immediately && !start_docked && card.mode == CardMode::Expanded {
                         #[cfg(target_os = "macos")]
                         window.activate_window();
-                        if card.is_locked() {
-                            card.pwd_input.update(cx, |s, cx| s.focus(window, cx));
+                        if card.is_locked() || card.crypto_panel != CardCryptoPanel::None {
+                            card.restore_panel_focus(window, cx);
                         } else {
                             card.focus_body_at_end(window, cx);
                         }
@@ -1139,8 +1135,8 @@ impl DesktopCardView {
                             }
                             #[cfg(target_os = "macos")]
                             window.activate_window();
-                            if card.is_locked() {
-                                card.pwd_input.update(cx, |s, cx| s.focus(window, cx));
+                            if card.is_locked() || card.crypto_panel != CardCryptoPanel::None {
+                                card.restore_panel_focus(window, cx);
                             } else {
                                 card.focus_body_at_end(window, cx);
                             }
@@ -1172,12 +1168,13 @@ impl DesktopCardView {
 
         if hovered && let Some(native) = self.native {
             let seq = self.hover_watch_gen;
-            // Safety guard for macOS non-activating floating panels at the screen edge where
-            // AppKit occasionally omits `mouseExited:` when moving rapidly into another app.
+            // macOS uses this watcher as its only exit signal. On Windows it
+            // covers a missed mouse leave while dragging across applications.
             cx.spawn_in(window, async move |this, cx| {
+                let mut outside = false;
                 loop {
                     cx.background_executor()
-                        .timer(Duration::from_millis(110))
+                        .timer(Duration::from_millis(55))
                         .await;
                     let still_watching = this
                         .read_with(cx, |card, _| {
@@ -1189,16 +1186,7 @@ impl DesktopCardView {
                     if !still_watching {
                         break;
                     }
-                    let inside = match (native.cursor_pos(), native.frame()) {
-                        (Some((cx_pos, cy_pos)), Some(f)) => {
-                            cx_pos >= f.x - 2.0
-                                && cx_pos <= f.right() + 2.0
-                                && cy_pos >= f.y - 2.0
-                                && cy_pos <= f.bottom() + 2.0
-                        }
-                        _ => false,
-                    };
-                    if !inside {
+                    if confirmed_dock_exit(&mut outside, native.pointer_inside(2.0)) {
                         let _ = this.update(cx, |card, cx| {
                             if card.hover_watch_gen == seq && card.dock_hovered {
                                 card.dock_hovered = false;
@@ -1240,17 +1228,22 @@ impl DesktopCardView {
 
     fn sync_manager_meta(&self, cx: &mut Context<Self>) {
         let dock_h = self.current_dock_height(cx);
-        DesktopCardManager::update_card_meta(
-            self.card_id,
-            self.note_id.clone(),
-            self.expanded_rect,
-            self.dock_y,
-            dock_h,
-            self.pinned,
-            self.mode == CardMode::DockedRight,
-            &self.backend,
-            cx,
-        );
+        if !cx.has_global::<DesktopCardManager>() {
+            return;
+        }
+        if let Some(entry) = cx
+            .global_mut::<DesktopCardManager>()
+            .cards
+            .get_mut(&self.card_id)
+        {
+            entry.note_id.clone_from(&self.note_id);
+            entry.expanded_rect = self.expanded_rect;
+            entry.dock_y = self.dock_y;
+            entry.dock_h = dock_h;
+            entry.pinned = self.pinned;
+            entry.docked = self.mode == CardMode::DockedRight;
+        }
+        DesktopCardManager::persist_all(&self.backend, cx);
     }
 
     fn on_window_blurred(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1289,10 +1282,47 @@ impl DesktopCardView {
     }
 
     fn clear_crypto_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pwd_input.update(cx, |s, cx| s.set_value("", window, cx));
-        self.pwd_confirm_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        for input in [&self.pwd_input, &self.pwd_confirm_input] {
+            input.update(cx, |s, cx| {
+                s.set_value("", window, cx);
+                s.set_masked(true, window, cx);
+            });
+        }
         self.crypto_error = None;
+    }
+
+    fn restore_panel_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.crypto_panel == CardCryptoPanel::UnlockedActions {
+            window.focus(&self.focus_handle, cx);
+        } else if self.crypto_panel != CardCryptoPanel::Encrypt
+            || !self.pwd_confirm_input.read(cx).focus_handle(cx).is_focused(window)
+        {
+            self.pwd_input.update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
+    fn focus_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.blur_gen = self.blur_gen.wrapping_add(1);
+        #[cfg(target_os = "macos")]
+        window.activate_window();
+        self.pwd_input.update(cx, |s, cx| s.focus(window, cx));
+        // The editor is replaced by the password panel on the next frame.
+        // Restore the input handler only if this panel is still on screen.
+        let panel = self.crypto_panel;
+        cx.on_next_frame(window, move |card, window, cx| {
+            if card.mode != CardMode::Expanded
+                || card.crypto_panel != panel
+                || !(card.is_locked()
+                    || matches!(panel, CardCryptoPanel::Encrypt | CardCryptoPanel::DecryptRemove))
+            {
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(native) = card.native {
+                native.restore_input_responder();
+            }
+            card.restore_panel_focus(window, cx);
+        });
     }
 
     fn animate_dock_transition(
@@ -1480,8 +1510,8 @@ impl DesktopCardView {
                 window.refresh();
                 #[cfg(target_os = "macos")]
                 window.activate_window();
-                if card.is_locked() {
-                    card.pwd_input.update(cx, |s, cx| s.focus(window, cx));
+                if card.is_locked() || card.crypto_panel != CardCryptoPanel::None {
+                    card.restore_panel_focus(window, cx);
                 } else {
                     card.body_input.update(cx, |s, cx| s.focus(window, cx));
                 }
@@ -1576,8 +1606,8 @@ impl DesktopCardView {
                 let _ = this.update_in(cx, |card, window, cx| {
                     #[cfg(target_os = "macos")]
                     window.activate_window();
-                    if card.is_locked() {
-                        card.pwd_input.update(cx, |s, cx| s.focus(window, cx));
+                    if card.is_locked() || card.crypto_panel != CardCryptoPanel::None {
+                        card.restore_panel_focus(window, cx);
                     } else {
                         card.body_input.update(cx, |s, cx| s.focus(window, cx));
                     }
@@ -2023,36 +2053,32 @@ impl DesktopCardView {
 
     // ==================== In-Card Encryption / Decryption ====================
 
+    fn close_crypto_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.crypto_panel = CardCryptoPanel::None;
+        self.clear_crypto_inputs(window, cx);
+        self.body_input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
     fn on_click_crypto_btn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_locked() {
-            // Already showing unlock view; focus password field
-            self.pwd_input.update(cx, |s, cx| s.focus(window, cx));
+            self.focus_password(window, cx);
             return;
         }
-        if self.encrypted {
-            // Unlocked encrypted note -> toggle quick Lock / Permanent Decrypt action panel
-            if self.crypto_panel == CardCryptoPanel::None {
-                self.crypto_panel = CardCryptoPanel::UnlockedActions;
-                self.panel_anim_seq = self.panel_anim_seq.wrapping_add(1);
-                self.clear_crypto_inputs(window, cx);
-            } else {
-                self.crypto_panel = CardCryptoPanel::None;
-                self.clear_crypto_inputs(window, cx);
-            }
-            cx.notify();
-        } else {
-            // Plain note -> open inline encrypt panel
-            if self.crypto_panel == CardCryptoPanel::Encrypt {
-                self.crypto_panel = CardCryptoPanel::None;
-                self.clear_crypto_inputs(window, cx);
-            } else {
-                self.crypto_panel = CardCryptoPanel::Encrypt;
-                self.panel_anim_seq = self.panel_anim_seq.wrapping_add(1);
-                self.clear_crypto_inputs(window, cx);
-                self.pwd_input.update(cx, |s, cx| s.focus(window, cx));
-            }
-            cx.notify();
+        if self.crypto_panel != CardCryptoPanel::None {
+            self.close_crypto_panel(window, cx);
+            return;
         }
+        self.panel_anim_seq = self.panel_anim_seq.wrapping_add(1);
+        self.clear_crypto_inputs(window, cx);
+        if self.encrypted {
+            self.crypto_panel = CardCryptoPanel::UnlockedActions;
+            window.focus(&self.focus_handle, cx);
+        } else {
+            self.crypto_panel = CardCryptoPanel::Encrypt;
+            self.focus_password(window, cx);
+        }
+        cx.notify();
     }
 
     fn submit_encrypt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2073,6 +2099,7 @@ impl DesktopCardView {
         self.flush_save(cx);
         if self.dirty {
             self.crypto_error = Some("保存失败，未加密".into());
+            cx.notify();
             return;
         }
         let Some(nid) = self.ensure_note_created(cx) else {
@@ -2096,6 +2123,7 @@ impl DesktopCardView {
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.suppress_input_events = false;
                 self.status_text = "已加密锁定".into();
+                self.focus_password(window, cx);
                 self.backend.emit_event(VaultEvent {
                     kind: "updated".into(),
                     note_id: Some(nid.clone()),
@@ -2199,6 +2227,7 @@ impl DesktopCardView {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.suppress_input_events = false;
         self.status_text = "已锁定".into();
+        self.focus_password(window, cx);
         let _ = self.backend.card_action_tx.send(CardToMainAction::VaultMutated {
             note_id: nid,
             immediate_sync: false,
@@ -2311,6 +2340,7 @@ impl DesktopCardView {
             self.card_id, self.mode_anim_seq, tr as usize
         ));
 
+        let native_hover = cfg!(target_os = "macos") && self.native.is_some();
         let tab = div()
             .id(("desktop-dock-tab", self.card_id as usize))
             .font_family(cx.theme().font_family.clone())
@@ -2340,9 +2370,22 @@ impl DesktopCardView {
             .border_l_1()
             .border_color(t::line2())
             .cursor_pointer()
-            .on_hover(cx.listener(|this, &hovered, window, cx| {
-                this.set_dock_hovered(hovered, window, cx);
-            }))
+            .when(native_hover, |tab| {
+                // Do not feed GPUI's hover invalidations back into the hover
+                // state of an inactive AppKit panel.
+                tab.on_mouse_move(cx.listener(|this, _, window, cx| {
+                    if !this.dock_hovered
+                        && this.native.and_then(|n| n.pointer_inside(0.0)) == Some(true)
+                    {
+                        this.set_dock_hovered(true, window, cx);
+                    }
+                }))
+            })
+            .when(!native_hover, |tab| {
+                tab.on_hover(cx.listener(|this, &hovered, window, cx| {
+                    this.set_dock_hovered(hovered, window, cx);
+                }))
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
@@ -2655,9 +2698,7 @@ impl DesktopCardView {
                                     .hover(|h| h.bg(t::bg4()).text_color(t::fg()))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.crypto_panel = CardCryptoPanel::None;
-                                        this.clear_crypto_inputs(window, cx);
-                                        cx.notify();
+                                        this.close_crypto_panel(window, cx);
                                     }))
                                     .child("取消"),
                             )
@@ -2763,7 +2804,7 @@ impl DesktopCardView {
                                         this.crypto_panel = CardCryptoPanel::DecryptRemove;
                                         this.panel_anim_seq = this.panel_anim_seq.wrapping_add(1);
                                         this.clear_crypto_inputs(window, cx);
-                                        this.pwd_input.update(cx, |s, cx| s.focus(window, cx));
+                                        this.focus_password(window, cx);
                                         cx.notify();
                                     }))
                                     .child("永久解密"),
@@ -2780,10 +2821,7 @@ impl DesktopCardView {
                             .hover(|h| h.text_color(t::fg()).bg(t::bg3()))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.crypto_panel = CardCryptoPanel::None;
-                                this.clear_crypto_inputs(window, cx);
-                                this.body_input.update(cx, |s, cx| s.focus(window, cx));
-                                cx.notify();
+                                this.close_crypto_panel(window, cx);
                             }))
                             .child("返回继续编辑"),
                     )
@@ -2854,9 +2892,7 @@ impl DesktopCardView {
                                     .hover(|h| h.bg(t::bg4()).text_color(t::fg()))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.crypto_panel = CardCryptoPanel::None;
-                                        this.clear_crypto_inputs(window, cx);
-                                        cx.notify();
+                                        this.close_crypto_panel(window, cx);
                                     }))
                                     .child("取消"),
                             )
@@ -2924,6 +2960,7 @@ impl DesktopCardView {
             .font_family(cx.theme().font_family.clone())
             .text_color(t::fg())
             .track_focus(&self.focus_handle)
+            .tab_group()
             .size_full()
             .rounded(px(12.))
             .bg(t::bg2())
@@ -2932,12 +2969,21 @@ impl DesktopCardView {
             .overflow_hidden()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
-                if key == "escape" {
+                let mods = ev.keystroke.modifiers;
+                // Transparent card windows have no component Root to advance focus.
+                // The multiline editor consumes indentation before this bubble handler.
+                if key == "tab" && !mods.control && !mods.alt && !mods.platform {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    if mods.shift {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                } else if key == "escape" {
                     cx.stop_propagation();
                     if this.crypto_panel != CardCryptoPanel::None {
-                        this.crypto_panel = CardCryptoPanel::None;
-                        this.clear_crypto_inputs(window, cx);
-                        cx.notify();
+                        this.close_crypto_panel(window, cx);
                     } else if !this.pinned {
                         this.dock_to_right(window, cx);
                     }
@@ -2990,7 +3036,7 @@ impl DesktopCardView {
                             .text_color(t::fg3()),
                     )
                     // Compact bold title area (keeps plenty of empty header space for dragging)
-                    .child(if locked {
+                    .child(if show_crypto_overlay {
                         div()
                             .max_w(px(142.))
                             .px(px(4.))
@@ -3241,19 +3287,13 @@ impl DesktopCardView {
                         h_flex()
                             .gap(px(6.))
                             .items_center()
-                            .child(
-                                div()
-                                    .w(px(6.))
-                                    .h(px(6.))
-                                    .rounded_full()
-                                    .bg(if self.is_saving {
-                                        t::amber()
-                                    } else if locked {
-                                        t::amber()
-                                    } else {
-                                        t::teal()
-                                    }),
-                            )
+                            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(
+                                if self.is_saving || locked {
+                                    t::amber()
+                                } else {
+                                    t::teal()
+                                },
+                            ))
                             .child(
                                 div()
                                     .px(px(5.))
@@ -3377,18 +3417,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dock_hover_survives_jitter_and_missing_samples() {
+        let mut outside = false;
+        for sample in [Some(true), Some(false), None, Some(false), Some(true), Some(false)] {
+            assert!(!confirmed_dock_exit(&mut outside, sample));
+        }
+        assert!(confirmed_dock_exit(&mut outside, Some(false)));
+        assert!(!confirmed_dock_exit(&mut outside, Some(true)));
+    }
+
+    #[test]
     fn failed_card_write_survives_lock_with_note_password() -> anyhow::Result<()> {
-        use mynote_core::{Vault, key_manager::{KeyManager,VaultMode}};
+        use mynote_core::{
+            Vault,
+            key_manager::{KeyManager, VaultMode},
+        };
         let temp = tempfile::tempdir()?;
         let (key, _) = KeyManager::create(VaultMode::Secure, "master-pass")?;
-        let vault = Vault::create_secure(temp.path(), key, &Default::default())?;
+        let mut vault = Vault::create_secure(temp.path(), key, &Default::default())?;
         let draft = LockedDraft::seal(&vault, "作业", "未落盘的正文", Some("note-password"))?;
         vault.lock();
-        assert!(draft.restore(&vault).is_err());
+        assert!(draft.restore(&mut vault).is_err());
         vault.unlock("master-pass")?;
-        let note = draft.restore(&vault)?;
+        let note = draft.restore(&mut vault)?;
         assert!(vault.get_note(&note.id)?.encrypted);
-        assert_eq!(vault.decrypt_note_content(&note.id, "note-password", false)?.body, "未落盘的正文");
+        assert_eq!(
+            vault
+                .decrypt_note_content(&note.id, "note-password", false)?
+                .body,
+            "未落盘的正文"
+        );
         Ok(())
     }
 

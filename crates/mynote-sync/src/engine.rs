@@ -357,7 +357,7 @@ impl SyncEngine {
         Ok(())
     }
 
-    pub fn stage(&mut self, v: &Vault, allow_delete: bool) -> Result<Report> {
+    pub fn stage(&mut self, v: &mut Vault, allow_delete: bool) -> Result<Report> {
         if v.secure() && self.counts()?.incoming == 0 {
             let index = digest(&fs::read(v.root().join("index.enc"))?);
             let previous = self
@@ -700,12 +700,12 @@ impl SyncEngine {
         allow: bool,
     ) -> Result<Report> {
         let stage = |this: &mut Self| -> Result<bool> {
-            let vault = v.write().unwrap();
+            let mut vault = v.write().unwrap();
             ensure!(vault.root() == root, "已切换笔记库");
             if vault.locked() {
                 return Ok(false);
             }
-            Ok(this.stage(&vault, allow)?.changed)
+            Ok(this.stage(&mut vault, allow)?.changed)
         };
         // A crash or a bad sector can damage an already downloaded queue item.
         // Redownload before applying it. The committed cursor has not advanced.

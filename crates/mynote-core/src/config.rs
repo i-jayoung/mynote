@@ -500,6 +500,9 @@ pub fn normalize_shortcut(raw: &str) -> Result<String> {
     }
 
     let main_key = key.ok_or_else(|| anyhow!("缺少主键，例如 ctrl-n 或 alt-up"))?;
+    if main_key == "tab" && !ctrl && !alt && !meta {
+        return Err(anyhow!("Tab 和 Shift+Tab 用于切换输入框和调整缩进"));
+    }
     let mut parts = Vec::new();
     if ctrl {
         parts.push("ctrl".to_string());
@@ -854,6 +857,21 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_navigation_cannot_be_overridden_by_shortcuts() {
+        assert!(normalize_shortcut("Tab").is_err());
+        assert!(normalize_shortcut("Shift+Tab").is_err());
+        assert_eq!(normalize_shortcut("Ctrl+Tab").unwrap(), "ctrl-tab");
+        let mut keys = ShortcutConfig {
+            new_note: "tab".into(),
+            quick_capture: "shift-tab".into(),
+            ..Default::default()
+        };
+        keys.normalize_all();
+        assert_eq!(keys.new_note, def_new_note());
+        assert_eq!(keys.quick_capture, def_quick_capture());
+    }
 
     #[test]
     fn api_only_opens_after_explicit_opt_in() {

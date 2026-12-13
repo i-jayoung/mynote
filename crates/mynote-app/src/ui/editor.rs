@@ -24,6 +24,56 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+/// Scope feedback to this fence. Replacing the task cancels its previous
+/// timer, so a second click always gets the full confirmation interval.
+pub(super) fn copy_code_button(
+    source: SharedString,
+    offset: usize,
+    label: &'static str,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> impl IntoElement {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    source.hash(&mut hash);
+    let key = format!("copy-status-{offset}-{:x}", hash.finish());
+    let feedback = window.use_keyed_state(key, cx, |_, _| None::<gpui::Task<()>>);
+    let copied = feedback.read(cx).is_some();
+    div()
+        .id(("code-copy", offset))
+        .flex()
+        .items_center()
+        .justify_center()
+        .min_w(px(if label == "复制" { 54. } else { 66. }))
+        .px(px(7.))
+        .py(px(2.))
+        .rounded(px(5.))
+        .bg(t::bg3())
+        .border_1()
+        .border_color(if copied { t::teal() } else { t::line2() })
+        .text_size(px(11.))
+        .text_color(if copied { t::teal() } else { t::fg2() })
+        .when(!copied, |button| {
+            button.hover(|h| h.bg(t::bg4()).border_color(t::amber().opacity(0.6)).text_color(t::amber()))
+        })
+        .active(|a| a.bg(t::amber_bg()))
+        .cursor_pointer()
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(source.to_string()));
+            feedback.update(cx, |timer, cx| {
+                *timer = Some(cx.spawn(async move |weak, cx| {
+                    cx.background_executor().timer(Duration::from_millis(1600)).await;
+                    let _ = weak.update(cx, |timer, cx| {
+                        *timer = None;
+                        cx.notify();
+                    });
+                }));
+                cx.notify();
+            });
+        })
+        .child(if copied { "已复制" } else { label })
+}
+
 impl MyNoteApp {
     pub(super) fn render_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let note = self.active_note.as_ref();
@@ -1086,17 +1136,13 @@ impl MyNoteApp {
                                             }
                                             ImageSource::from(uri.clone())
                                         })
-                                        .code_block_actions(|block, _window, _cx| {
+                                        .code_block_actions(|block, window, cx| {
                                             let lang_label = block
                                                 .lang()
                                                 .map(|l| l.trim().to_ascii_uppercase())
                                                 .filter(|l| !l.is_empty());
                                             let code_text = block.code();
-                                            let copy_id: SharedString = format!(
-                                                "cb-copy-{:x}",
-                                                block.span.map(|s| s.start).unwrap_or(0)
-                                            )
-                                            .into();
+                                            let offset = block.span.map(|s| s.start).unwrap_or(0);
                                             h_flex()
                                                 .gap(px(6.))
                                                 .items_center()
@@ -1113,33 +1159,9 @@ impl MyNoteApp {
                                                             .child(lang),
                                                     )
                                                 })
-                                                .child(
-                                                    div()
-                                                        .id(copy_id)
-                                                        .px(px(7.))
-                                                        .py(px(2.))
-                                                        .rounded(px(5.))
-                                                        .bg(t::bg3())
-                                                        .border_1()
-                                                        .border_color(t::line2())
-                                                        .text_size(px(11.))
-                                                        .text_color(t::fg2())
-                                                        .hover(|h| {
-                                                            h.bg(t::bg4())
-                                                                .border_color(t::amber().opacity(0.6))
-                                                                .text_color(t::amber())
-                                                        })
-                                                        .active(|a| a.bg(t::amber_bg()))
-                                                        .cursor_pointer()
-                                                        .on_click(move |_, _, cx| {
-                                                            cx.write_to_clipboard(
-                                                                ClipboardItem::new_string(
-                                                                    code_text.to_string(),
-                                                                ),
-                                                            );
-                                                        })
-                                                        .child("复制"),
-                                                )
+                                                .child(copy_code_button(
+                                                    code_text, offset, "复制", window, cx,
+                                                ))
                                         })
                                         .on_reveal(move |line, _, _| {
                                             let viewport = scroll_for_reveal.bounds();

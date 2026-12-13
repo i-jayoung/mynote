@@ -602,6 +602,7 @@ impl MyNoteApp {
                             cx.listener(move |this, _, window, cx| {
                                 this.backup.mask(window, cx);
                                 this.backup.draft.provider = kind;
+                                this.modal_focus_pending = true;
                                 cx.notify();
                             }),
                         )

@@ -286,7 +286,7 @@ impl AppBackend {
                             && !old.locked()
                             && (|| -> Result<bool> {
                                 let mut db = SyncEngine::open(&path.join("state.sqlite"), id)?;
-                                db.stage(&old, false)?;
+                                db.stage(&mut old, false)?;
                                 let counts = db.counts()?;
                                 Ok(counts.pending == 0
                                     && counts.incoming == 0
@@ -518,9 +518,9 @@ impl AppBackend {
                 let remote = match CloudVault::connect(&c.server, id) {
                     Ok(r) => r,
                     Err(e) => {
-                        let v = self.vault.write().unwrap();
+                        let mut v = self.vault.write().unwrap();
                         if v.root() == path && !v.locked() {
-                            db.stage(&v, matches!(cmd, Sync(true)))?;
+                            db.stage(&mut v, matches!(cmd, Sync(true)))?;
                         }
                         return Err(e);
                     }

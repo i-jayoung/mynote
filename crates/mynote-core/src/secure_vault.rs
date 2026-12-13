@@ -545,6 +545,72 @@ impl Vault {
     }
 }
 
+impl Vault {
+    /// Network paths are never trusted, even after authenticated decryption.
+    pub fn apply_tree(&self, old: &Tree, new: &Tree) -> Result<()> {
+        if old == new {
+            return Ok(());
+        }
+        for (p, d) in new {
+            path_ok(p)?;
+            ensure!(
+                d.is_none()
+                    || p.starts_with("assets/")
+                    || p.starts_with(".trash/")
+                    || p.to_ascii_lowercase().ends_with(".md"),
+                "同步路径不属于笔记库"
+            );
+        }
+        if self.secure() {
+            return self.with_store(|s| {
+                ensure!(&s.export()? == old, "本地文件已变化，等待重试");
+                s.replace(new)
+            });
+        }
+        ensure!(&self.export_tree()? == old, "本地文件已变化，等待重试");
+        let apply = |from: &Tree, to: &Tree| -> Result<()> {
+            for (p, d) in to {
+                if from.get(p) == Some(d) {
+                    continue;
+                }
+                let path = self.root.join(p);
+                if let Some(data) = d {
+                    fs::create_dir_all(path.parent().unwrap())?;
+                    ensure!(
+                        path.parent()
+                            .unwrap()
+                            .canonicalize()?
+                            .starts_with(self.root.canonicalize()?),
+                        "目录不安全"
+                    );
+                    if !from.contains_key(p) {
+                        ensure!(!path.try_exists()?, "存在同名文件");
+                    }
+                    atomic(&path, data)?;
+                } else {
+                    fs::create_dir_all(path)?;
+                }
+            }
+            for (p, d) in from.iter().rev() {
+                if to.contains_key(p) {
+                    continue;
+                }
+                let path = self.root.join(p);
+                if let Some(prev) = d {
+                    if path.exists() {
+                        ensure!(fs::read(&path)? == *prev, "文件已更改");
+                        fs::remove_file(path)?;
+                    }
+                } else {
+                    let _ = fs::remove_dir(path);
+                }
+            }
+            Ok(())
+        };
+        apply(old, new)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,71 +699,5 @@ mod tests {
         assert_eq!(v.bytes(&path)?, b"private-bytes");
         assert_eq!(v.get_note(&n.id)?.body, "private-edited");
         Ok(())
-    }
-}
-
-impl Vault {
-    /// Network paths are never trusted, even after authenticated decryption.
-    pub fn apply_tree(&self, old: &Tree, new: &Tree) -> Result<()> {
-        if old == new {
-            return Ok(());
-        }
-        for (p, d) in new {
-            path_ok(p)?;
-            ensure!(
-                d.is_none()
-                    || p.starts_with("assets/")
-                    || p.starts_with(".trash/")
-                    || p.to_ascii_lowercase().ends_with(".md"),
-                "同步路径不属于笔记库"
-            );
-        }
-        if self.secure() {
-            return self.with_store(|s| {
-                ensure!(&s.export()? == old, "本地文件已变化，等待重试");
-                s.replace(new)
-            });
-        }
-        ensure!(&self.export_tree()? == old, "本地文件已变化，等待重试");
-        let apply = |from: &Tree, to: &Tree| -> Result<()> {
-            for (p, d) in to {
-                if from.get(p) == Some(d) {
-                    continue;
-                }
-                let path = self.root.join(p);
-                if let Some(data) = d {
-                    fs::create_dir_all(path.parent().unwrap())?;
-                    ensure!(
-                        path.parent()
-                            .unwrap()
-                            .canonicalize()?
-                            .starts_with(self.root.canonicalize()?),
-                        "目录不安全"
-                    );
-                    if !from.contains_key(p) {
-                        ensure!(!path.try_exists()?, "存在同名文件");
-                    }
-                    atomic(&path, data)?;
-                } else {
-                    fs::create_dir_all(path)?;
-                }
-            }
-            for (p, d) in from.iter().rev() {
-                if to.contains_key(p) {
-                    continue;
-                }
-                let path = self.root.join(p);
-                if let Some(prev) = d {
-                    if path.exists() {
-                        ensure!(fs::read(&path)? == *prev, "文件已更改");
-                        fs::remove_file(path)?;
-                    }
-                } else {
-                    let _ = fs::remove_dir(path);
-                }
-            }
-            Ok(())
-        };
-        apply(old, new)
     }
 }

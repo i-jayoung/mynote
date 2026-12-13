@@ -172,20 +172,22 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         let source_filter = filter.source.as_deref();
 
         notes.retain(|n| {
-            if let Some(p) = filter.pinned {
-                if n.pinned != p {
-                    return false;
-                }
+            if let Some(p) = filter.pinned
+                && n.pinned != p
+            {
+                return false;
             }
-            if let Some(ref f) = folder_filter {
-                if !f.is_empty() && n.folder != *f && !n.folder.starts_with(&format!("{}/", f)) {
-                    return false;
-                }
+            if let Some(ref f) = folder_filter
+                && !f.is_empty()
+                && n.folder != *f
+                && !n.folder.starts_with(&format!("{}/", f))
+            {
+                return false;
             }
-            if let Some(ref t) = tag_filter {
-                if !n.tags.iter().any(|nt| nt.to_lowercase() == *t) {
-                    return false;
-                }
+            if let Some(ref t) = tag_filter
+                && !n.tags.iter().any(|nt| nt.to_lowercase() == *t)
+            {
+                return false;
             }
             if let Some(s) = source_filter {
                 if s == "api" {
@@ -623,7 +625,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
 
     pub fn list_trash(&self) -> Result<Vec<NoteSummary>> {
         let mut notes = self.scan_trash_notes()?;
-        notes.sort_by(|a, b| b.updated.cmp(&a.updated));
+        notes.sort_by_key(|n| std::cmp::Reverse(n.updated));
         Ok(notes.iter().map(NoteSummary::from).collect())
     }
 
@@ -1330,7 +1332,7 @@ impl VaultMigrationState {
 
         // Remove subdirectories bottom-up (deepest first).
         let mut dirs = self.migrated_dirs;
-        dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+        dirs.sort_by_cached_key(|dir| std::cmp::Reverse(dir.components().count()));
         for dir in &dirs {
             if dir.exists() && fs::remove_dir(dir).is_err() {
                 self.report.cleanup_incomplete = true;

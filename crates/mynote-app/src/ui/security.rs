@@ -852,6 +852,7 @@ impl MyNoteApp {
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.guard.menu = if this.guard.menu == key { "" } else { key };
+                    this.modal_focus_pending = true;
                     this.guard.message.clear();
                     for (k, h) in PRIVATE {
                         this.guard.reset_secret_input(k, h, window, cx);

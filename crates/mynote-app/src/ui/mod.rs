@@ -6,6 +6,7 @@ pub mod desktop_card;
 mod editor;
 mod helpers;
 mod markdown_ext;
+mod mermaid;
 mod modals;
 mod note_list;
 mod security;
@@ -123,6 +124,7 @@ pub fn bind_app_shortcuts(prev: Option<&ShortcutConfig>, s: &ShortcutConfig, cx:
 pub struct MyNoteApp {
     pub(super) backend: Arc<AppBackend>,
     focus_handle: FocusHandle,
+    overlay_focus: FocusHandle,
     backup: backup::Panel,
     guard: security::Guard,
 
@@ -551,36 +553,36 @@ impl MyNoteApp {
                 let mut got_toggle = false;
                 let mut got_show = false;
                 let mut got_quit = false;
-                if let Ok(guard) = backend_poll.hotkey_rx.lock() {
-                    if let Some(ref rx) = *guard {
-                        while let Ok(sig) = rx.try_recv() {
-                            match sig {
-                                HotkeySignal::QuickCapture => got_capture = true,
-                                HotkeySignal::DesktopCard => got_desktop_card = true,
-                                HotkeySignal::ToggleWindow => got_toggle = true,
-                            }
+                if let Ok(guard) = backend_poll.hotkey_rx.lock()
+                    && let Some(ref rx) = *guard
+                {
+                    while let Ok(sig) = rx.try_recv() {
+                        match sig {
+                            HotkeySignal::QuickCapture => got_capture = true,
+                            HotkeySignal::DesktopCard => got_desktop_card = true,
+                            HotkeySignal::ToggleWindow => got_toggle = true,
                         }
                     }
                 }
-                if let Ok(guard) = backend_poll.tray_rx.lock() {
-                    if let Some(ref rx) = *guard {
-                        while let Ok(sig) = rx.try_recv() {
-                            match sig {
-                                TraySignal::ShowWindow => got_show = true,
-                                TraySignal::QuickCapture => got_capture = true,
-                                TraySignal::DesktopCard => got_desktop_card = true,
-                                TraySignal::Quit => got_quit = true,
-                            }
+                if let Ok(guard) = backend_poll.tray_rx.lock()
+                    && let Some(ref rx) = *guard
+                {
+                    while let Ok(sig) = rx.try_recv() {
+                        match sig {
+                            TraySignal::ShowWindow => got_show = true,
+                            TraySignal::QuickCapture => got_capture = true,
+                            TraySignal::DesktopCard => got_desktop_card = true,
+                            TraySignal::Quit => got_quit = true,
                         }
                     }
                 }
 
                 let mut card_actions = Vec::new();
-                if let Ok(guard) = backend_poll.card_action_rx.lock() {
-                    if let Some(ref rx) = *guard {
-                        while let Ok(act) = rx.try_recv() {
-                            card_actions.push(act);
-                        }
+                if let Ok(guard) = backend_poll.card_action_rx.lock()
+                    && let Some(ref rx) = *guard
+                {
+                    while let Ok(act) = rx.try_recv() {
+                        card_actions.push(act);
                     }
                 }
 
@@ -691,124 +693,124 @@ impl MyNoteApp {
                                 this.guard.local_change(&this.config, true);
                                 this.refresh_vault_data(cx);
                                 // Reload active note if modified externally and user is not mid-edit
-                                if !this.saving {
-                                    if let Some(active_id) =
+                                if !this.saving
+                                    && let Some(active_id) =
                                         this.active_note.as_ref().map(|n| n.id.clone())
-                                    {
-                                        let in_trash = this.is_trash_view();
-                                        let fetched = {
-                                            let v = this.backend.vault.read().unwrap();
-                                            if in_trash {
-                                                v.get_trash_note(&active_id)
-                                            } else {
-                                                v.get_note(&active_id)
-                                            }
-                                        };
-                                        match fetched {
-                                            Ok(fresh) => {
-                                                let fresh = if fresh.encrypted {
-                                                    if let Some(pwd) =
-                                                        this.backend.unlocked_password(&active_id)
-                                                    {
-                                                        match this
-                                                            .backend
-                                                            .vault
-                                                            .read()
-                                                            .unwrap()
-                                                            .decrypt_note_content(
-                                                                &active_id,
-                                                                &pwd,
-                                                                in_trash,
-                                                            ) {
-                                                            Ok(dec) => dec,
-                                                            Err(_) => {
-                                                                this.backend
-                                                                    .remove_unlocked_password(
-                                                                        &active_id,
-                                                                    );
-                                                                fresh
-                                                            }
+                                {
+                                    let in_trash = this.is_trash_view();
+                                    let fetched = {
+                                        let v = this.backend.vault.read().unwrap();
+                                        if in_trash {
+                                            v.get_trash_note(&active_id)
+                                        } else {
+                                            v.get_note(&active_id)
+                                        }
+                                    };
+                                    match fetched {
+                                        Ok(fresh) => {
+                                            let fresh = if fresh.encrypted {
+                                                if let Some(pwd) =
+                                                    this.backend.unlocked_password(&active_id)
+                                                {
+                                                    match this
+                                                        .backend
+                                                        .vault
+                                                        .read()
+                                                        .unwrap()
+                                                        .decrypt_note_content(
+                                                            &active_id,
+                                                            &pwd,
+                                                            in_trash,
+                                                        ) {
+                                                        Ok(dec) => dec,
+                                                        Err(_) => {
+                                                            this.backend
+                                                                .remove_unlocked_password(
+                                                                    &active_id,
+                                                                );
+                                                            fresh
                                                         }
-                                                    } else {
-                                                        fresh
                                                     }
                                                 } else {
                                                     fresh
-                                                };
-                                                let changed = this
-                                                    .active_note
-                                                    .as_ref()
-                                                    .map(|cur| {
-                                                        cur.body != fresh.body
-                                                            || cur.title != fresh.title
-                                                            || cur.pinned != fresh.pinned
-                                                            || cur.updated != fresh.updated
-                                                            || cur.rel_path != fresh.rel_path
-                                                            || cur.tags != fresh.tags
-                                                            || cur.folder != fresh.folder
-                                                            || cur.encrypted != fresh.encrypted
-                                                    })
-                                                    .unwrap_or(true);
-                                                if changed {
-                                                    let body_for_ui = if fresh.encrypted
-                                                        && !this
-                                                            .backend
-                                                            .is_note_unlocked(&active_id)
-                                                    {
-                                                        String::new()
-                                                    } else {
-                                                        if fresh.encrypted {
-                                                            this.backend.cache_decrypted_body(
-                                                                &active_id,
-                                                                fresh.updated,
-                                                                fresh.body.clone(),
-                                                            );
-                                                        }
-                                                        fresh.body.clone()
-                                                    };
-                                                    let new_hash = compute_content_hash(&fresh.id, &body_for_ui);
-                                                    this.suppress_editor_events = true;
-                                                    this.title_input.update(cx, |s, cx| {
-                                                        s.set_value(fresh.title.clone(), window, cx)
-                                                    });
-                                                    if this.mode != EditorMode::Preview {
-                                                        this.body_input.update(cx, |s, cx| {
-                                                            s.set_value(body_for_ui, window, cx)
-                                                        });
-                                                        this.body_input_synced_hash = new_hash;
-                                                    } else {
-                                                        this.body_input_synced_hash = 0;
-                                                    }
-                                                    this.suppress_editor_events = false;
-                                                    this.active_note_base = Some(fresh.clone());
-                                                    this.active_note = Some(fresh);
-                                                    this.sync_preview_and_stats(false, cx);
                                                 }
+                                            } else {
+                                                fresh
+                                            };
+                                            let changed = this
+                                                .active_note
+                                                .as_ref()
+                                                .map(|cur| {
+                                                    cur.body != fresh.body
+                                                        || cur.title != fresh.title
+                                                        || cur.pinned != fresh.pinned
+                                                        || cur.updated != fresh.updated
+                                                        || cur.rel_path != fresh.rel_path
+                                                        || cur.tags != fresh.tags
+                                                        || cur.folder != fresh.folder
+                                                        || cur.encrypted != fresh.encrypted
+                                                })
+                                                .unwrap_or(true);
+                                            if changed {
+                                                let body_for_ui = if fresh.encrypted
+                                                    && !this
+                                                        .backend
+                                                        .is_note_unlocked(&active_id)
+                                                {
+                                                    String::new()
+                                                } else {
+                                                    if fresh.encrypted {
+                                                        this.backend.cache_decrypted_body(
+                                                            &active_id,
+                                                            fresh.updated,
+                                                            fresh.body.clone(),
+                                                        );
+                                                    }
+                                                    fresh.body.clone()
+                                                };
+                                                let new_hash = compute_content_hash(&fresh.id, &body_for_ui);
+                                                this.suppress_editor_events = true;
+                                                this.title_input.update(cx, |s, cx| {
+                                                    s.set_value(fresh.title.clone(), window, cx)
+                                                });
+                                                if this.mode != EditorMode::Preview {
+                                                    this.body_input.update(cx, |s, cx| {
+                                                        s.set_value(body_for_ui, window, cx)
+                                                    });
+                                                    this.body_input_synced_hash = new_hash;
+                                                } else {
+                                                    this.body_input_synced_hash = 0;
+                                                }
+                                                this.suppress_editor_events = false;
+                                                this.active_note_base = Some(fresh.clone());
+                                                this.active_note = Some(fresh);
+                                                this.sync_preview_and_stats(false, cx);
                                             }
-                                            Err(_) => {
-                                                // Active note was deleted externally; reselect cleanly.
-                                                this.backend.remove_unlocked_password(&active_id);
-                                                let next = this
-                                                    .filtered_notes(cx)
-                                                    .first()
-                                                    .map(|n| n.id.clone());
-                                                this.select_note(next, window, cx);
-                                            }
+                                        }
+                                        Err(_) => {
+                                            // Active note was deleted externally; reselect cleanly.
+                                            this.backend.remove_unlocked_password(&active_id);
+                                            let next = this
+                                                .filtered_notes(cx)
+                                                .first()
+                                                .map(|n| n.id.clone());
+                                            this.select_note(next, window, cx);
                                         }
                                     }
                                 }
-                                if (src == "api" || src == "mcp") && ev.kind == "created" {
-                                    if let Some(title) = ev.title {
-                                        this.show_toast(
-                                            format!(
-                                                "{} 写入了「{}」",
-                                                if src == "mcp" { "MCP" } else { "API" },
-                                                title
-                                            ),
-                                            true,
-                                            cx,
-                                        );
-                                    }
+                                if (src == "api" || src == "mcp")
+                                    && ev.kind == "created"
+                                    && let Some(title) = ev.title
+                                {
+                                    this.show_toast(
+                                        format!(
+                                            "{} 写入了「{}」",
+                                            if src == "mcp" { "MCP" } else { "API" },
+                                            title
+                                        ),
+                                        true,
+                                        cx,
+                                    );
                                 }
                             }
                         }
@@ -828,6 +830,7 @@ impl MyNoteApp {
         let mut app = Self {
             backend,
             focus_handle,
+            overlay_focus: cx.focus_handle(),
             guard: security::Guard::new(&config, window, cx),
             backup: backup::Panel::new(&config.backup, window, cx, &mut subs),
             config,
@@ -943,7 +946,7 @@ impl MyNoteApp {
                 cx.background_executor()
                     .timer(Duration::from_millis(140))
                     .await;
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     desktop_card::DesktopCardManager::restore_persisted(backend_restore, cx);
                 });
             })
@@ -1512,7 +1515,7 @@ impl MyNoteApp {
                         return (Ok(disk.clone()), false, false, pwd);
                     }
                     let diverged = linked
-                        && disk_note.as_ref().map_or(true, |disk| {
+                        && disk_note.as_ref().is_none_or(|disk| {
                             disk.updated != note.updated
                                 || disk.rel_path != note.rel_path
                                 || disk.encrypted != note.encrypted
@@ -1772,15 +1775,16 @@ impl MyNoteApp {
                 if v == "api" && n.source != "api" && n.source != "mcp" {
                     return false;
                 }
-                if let Some(f) = v.strip_prefix("f:") {
-                    if n.folder != f && !n.folder.starts_with(&format!("{}/", f)) {
-                        return false;
-                    }
+                if let Some(f) = v.strip_prefix("f:")
+                    && n.folder != f
+                    && !n.folder.starts_with(&format!("{}/", f))
+                {
+                    return false;
                 }
-                if let Some(tag) = v.strip_prefix("t:") {
-                    if !n.tags.iter().any(|x| x.eq_ignore_ascii_case(tag)) {
-                        return false;
-                    }
+                if let Some(tag) = v.strip_prefix("t:")
+                    && !n.tags.iter().any(|x| x.eq_ignore_ascii_case(tag))
+                {
+                    return false;
                 }
                 if !q.is_empty() {
                     let hay = format!(
@@ -1922,15 +1926,16 @@ impl MyNoteApp {
                 if v == "api" && n.source != "api" && n.source != "mcp" {
                     return false;
                 }
-                if let Some(f) = v.strip_prefix("f:") {
-                    if n.folder != f && !n.folder.starts_with(&format!("{}/", f)) {
-                        return false;
-                    }
+                if let Some(f) = v.strip_prefix("f:")
+                    && n.folder != f
+                    && !n.folder.starts_with(&format!("{}/", f))
+                {
+                    return false;
                 }
-                if let Some(tag) = v.strip_prefix("t:") {
-                    if !n.tags.iter().any(|x| x.eq_ignore_ascii_case(tag)) {
-                        return false;
-                    }
+                if let Some(tag) = v.strip_prefix("t:")
+                    && !n.tags.iter().any(|x| x.eq_ignore_ascii_case(tag))
+                {
+                    return false;
                 }
                 if !q.is_empty() {
                     let hay = format!(
@@ -2115,7 +2120,7 @@ impl MyNoteApp {
             // A remote edit or deletion during typing needs either clean 3-way merge or a conflict copy.
             let diverged = !same_content
                 && self.config.linked.contains_key(&self.config.vault_path)
-                && disk_note.as_ref().map_or(true, |disk| {
+                && disk_note.as_ref().is_none_or(|disk| {
                     disk.updated != note.updated
                         || disk.rel_path != note.rel_path
                         || disk.encrypted != note.encrypted
@@ -2991,17 +2996,15 @@ impl MyNoteApp {
     pub(super) fn open_overlay(&mut self, overlay: ActiveOverlay, cx: &mut Context<Self>) {
         self.closing_overlay = None;
         self.overlay_close_task = None;
-        // Take keyboard focus away from background editor when opening non-input modals
-        if matches!(
+        // Input dialogs focus their own field. Other dialogs start inside the Tab scope.
+        self.modal_focus_pending = matches!(
             overlay,
             ActiveOverlay::Settings(_)
                 | ActiveOverlay::ConfirmDelete(_)
                 | ActiveOverlay::ConfirmClose
                 | ActiveOverlay::ConfirmBackup
                 | ActiveOverlay::BackupExitFailed
-        ) {
-            self.modal_focus_pending = true;
-        }
+        );
         self.overlay = overlay;
         self.overlay_seq = self.overlay_seq.wrapping_add(1);
         cx.notify();
@@ -3363,7 +3366,7 @@ impl MyNoteApp {
         cx: &mut Context<Self>,
     ) {
         self.recording_shortcut = Some(field);
-        window.focus(&self.focus_handle, cx);
+        window.focus(&self.overlay_focus, cx);
         cx.notify();
     }
 
@@ -3955,7 +3958,11 @@ impl Render for MyNoteApp {
         }
         if self.modal_focus_pending {
             self.modal_focus_pending = false;
-            window.focus(&self.focus_handle, cx);
+            if self.overlay == ActiveOverlay::None {
+                window.focus(&self.focus_handle, cx);
+            } else {
+                window.focus(&self.overlay_focus, cx);
+            }
         }
         let root = v_flex()
             .key_context("MyNote")

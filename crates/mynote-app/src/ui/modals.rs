@@ -13,7 +13,7 @@ use gpui::{
 };
 use gpui_component::input::{Input, Textarea};
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::{h_flex, v_flex, Icon, IconName, Sizable as _};
+use gpui_component::{FocusTrapElement, h_flex, v_flex, Icon, IconName, Sizable as _};
 use std::time::Duration;
 
 impl MyNoteApp {
@@ -24,10 +24,8 @@ impl MyNoteApp {
     ) -> Option<AnyElement> {
         let (target_overlay, closing) = if self.overlay != ActiveOverlay::None {
             (&self.overlay, false)
-        } else if let Some(ref c) = self.closing_overlay {
-            (c, true)
         } else {
-            return None;
+            (self.closing_overlay.as_ref()?, true)
         };
 
         let content: AnyElement = match target_overlay {
@@ -114,6 +112,8 @@ impl MyNoteApp {
                                 },
                             ),
                     )
+                    .tab_group()
+                    .focus_trap("modal-tab-scope", &self.overlay_focus)
                     .with_animation(
                         bg_anim_id,
                         Animation::new(Duration::from_millis(bg_dur)).with_easing(ease_out_cubic),
@@ -166,10 +166,11 @@ impl MyNoteApp {
             })
             .collect();
 
+        type CommandAction = Box<dyn Fn(&mut MyNoteApp, &mut Window, &mut Context<MyNoteApp>)>;
         let cmd_row = |id: &'static str,
                        label: &'static str,
                        shortcut: &str,
-                       on_click: Box<dyn Fn(&mut MyNoteApp, &mut Window, &mut Context<MyNoteApp>)>,
+                       on_click: CommandAction,
                        cx: &mut Context<Self>| {
             h_flex()
                 .id(id)

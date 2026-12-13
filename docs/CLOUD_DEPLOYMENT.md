@@ -6,7 +6,7 @@
 |---|---|---|
 | 正式 | https://mynote.demoo.org | mynote-sync、mynote-backups |
 
-正式同步服务运行 V0.3.0。打开 [健康检查](https://mynote.demoo.org/v1/health) 可以查看服务名称和版本。根地址只提供 API。已有账号直接登录，原所有者可以创建独立账号。保留正式 Coordinator 的 SQLite 数据和两只私有 R2 桶。验收使用的临时环境已下线。
+正式同步服务于 2026 年 12 月 14 日更新到 V0.3.8。打开 [健康检查](https://mynote.demoo.org/v1/health) 可以查看服务名称和版本。根地址只提供 API。已有账号直接登录，原所有者可以创建独立账号。保留正式 Coordinator 的 SQLite 数据和两只私有 R2 桶。
 
 路由为 `mynote.demoo.org/*`，目标 Worker 为 `mynote-sync`。正式客户端仅使用 `https://mynote.demoo.org`。更新前请确认笔记已同步，更新后重新登录。新域名不读取其他地址的凭据或缓存。自建服务请在编译前修改 `crates/mynote-app/src/backend/sync.rs` 中的 `SERVICE`。
 

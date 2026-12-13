@@ -16,13 +16,14 @@ use gpui_component::text::{
 use gpui_component::{h_flex, v_flex};
 use std::sync::OnceLock;
 
-/// Builds the shared `MarkdownExtensions` bundle (Math + GitHub Alerts) with a stable
+/// Builds the shared `MarkdownExtensions` bundle (Math, Mermaid and alerts) with a stable
 /// parser revision so `TextView` reuses parsed documents across frames without reparsing.
 pub fn mynote_markdown_extensions() -> MarkdownExtensions {
     static EXT: OnceLock<MarkdownExtensions> = OnceLock::new();
     EXT.get_or_init(|| {
         MarkdownExtensions::default()
-            .parser_revision(2)
+            .parser_revision(3)
+            .plugin(super::mermaid::Mermaid)
             .plugin(BlockMathPlugin)
             .plugin(InlineMathPlugin)
             .block_surface("note", |_, _| {

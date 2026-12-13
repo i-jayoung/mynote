@@ -170,11 +170,30 @@ impl NativeCardWindow {
         }
     }
 
+    /// Use a single coordinate space for polling a floating tab. AppKit can
+    /// dispatch synthetic exit events when a non-key panel is redrawn.
+    pub fn pointer_inside(&self, margin: f32) -> Option<bool> {
+        #[cfg(target_os = "macos")]
+        let (x, y, w, h) = mac_impl::local_pointer(self.ns_view)?;
+        #[cfg(not(target_os = "macos"))]
+        let (x, y, w, h) = {
+            let (x, y) = self.cursor_pos()?;
+            let f = self.frame()?;
+            (x - f.x, y - f.y, f.w, f.h)
+        };
+        Some(x >= -margin && y >= -margin && x <= w + margin && y <= h + margin)
+    }
+
     pub fn bring_to_front_and_focus(&self) {
         #[cfg(windows)]
         win_impl::bring_to_front_and_focus(self.hwnd);
         #[cfg(target_os = "macos")]
         mac_impl::bring_to_front_and_focus(self.ns_view);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn restore_input_responder(&self) {
+        mac_impl::restore_input_responder(self.ns_view);
     }
 
     /// Reveals a newly configured floating window (created with `show: false` so it never
@@ -603,6 +622,9 @@ mod mac_impl {
             NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
         if win.styleMask() != desired_mask {
             win.setStyleMask(desired_mask);
+            // A style change can detach the GPUI content view from the key
+            // responder chain even though the GPUI input remains focused.
+            restore_input_responder(ns_view_raw);
         }
         // Crucial on macOS: NSPanel defaults to hidesOnDeactivate = YES, which would
         // hide pinned & docked cards whenever the user clicks another application.
@@ -613,6 +635,7 @@ mod mac_impl {
                 | NSWindowCollectionBehavior::FullScreenAuxiliary,
         );
         win.setMovableByWindowBackground(false);
+        win.setAcceptsMouseMovedEvents(true);
         win.setOpaque(false);
         win.setBackgroundColor(Some(&NSColor::clearColor()));
         win.setHasShadow(true);
@@ -661,6 +684,14 @@ mod mac_impl {
         win.setFrameOrigin(NSPoint::new(x as f64, appkit_y));
     }
 
+    pub fn local_pointer(ns_view_raw: usize) -> Option<(f32, f32, f32, f32)> {
+        let _mtm = MainThreadMarker::new()?;
+        let win = ns_window_from_view(ns_view_raw)?;
+        let point = win.mouseLocationOutsideOfEventStream();
+        let size = win.frame().size;
+        Some((point.x as f32, point.y as f32, size.width as f32, size.height as f32))
+    }
+
     pub fn cursor_pos() -> Option<(f32, f32)> {
         let mtm = MainThreadMarker::new()?;
         let primary_h = primary_screen_height(mtm);
@@ -668,11 +699,21 @@ mod mac_impl {
         Some((pt.x as f32, (primary_h - pt.y) as f32))
     }
 
+    pub fn restore_input_responder(ns_view_raw: usize) {
+        let Some(_mtm) = MainThreadMarker::new() else { return };
+        let Some(win) = ns_window_from_view(ns_view_raw) else { return };
+        // The window handle points at the GPUI NSView, which implements
+        // NSTextInputClient. Its NSWindow owns it for this synchronous call.
+        let view = unsafe { &*(ns_view_raw as *const NSView) };
+        win.makeFirstResponder(Some(view));
+    }
+
     pub fn bring_to_front_and_focus(ns_view_raw: usize) {
         let Some(win) = ns_window_from_view(ns_view_raw) else {
             return;
         };
         win.makeKeyAndOrderFront(None);
+        restore_input_responder(ns_view_raw);
         win.orderFrontRegardless();
     }
 

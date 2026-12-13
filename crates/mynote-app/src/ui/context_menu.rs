@@ -23,10 +23,8 @@ impl MyNoteApp {
     ) -> Option<AnyElement> {
         let (menu, closing) = if let Some(ref m) = self.context_menu {
             (m, false)
-        } else if let Some(ref m) = self.closing_context_menu {
-            (m, true)
         } else {
-            return None;
+            (self.closing_context_menu.as_ref()?, true)
         };
 
         let bounds = window.viewport_size();
@@ -845,10 +843,8 @@ impl MyNoteApp {
     ) -> Option<AnyElement> {
         let (dd, closing) = if let Some(ref d) = self.folder_dropdown {
             (d, false)
-        } else if let Some(ref d) = self.closing_folder_dropdown {
-            (d, true)
         } else {
-            return None;
+            (self.closing_folder_dropdown.as_ref()?, true)
         };
         let cur_folder = self.active_note.as_ref()?.folder.clone();
         let bounds = window.viewport_size();

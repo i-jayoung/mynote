@@ -25,7 +25,7 @@ zeroize = {version="1",features=["derive"]}
 argon2="0.5"
 hkdf="0.12"
 chacha20poly1305="0.10"
-ed25519-dalek="2"
+ed25519-dalek.workspace = true
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
 

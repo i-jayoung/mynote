@@ -210,10 +210,10 @@ impl AppBackend {
         config.secure = mynote_core::secure_vault::is_secure(&config.vault_path);
         sync::verify_link(&config, &config.vault_path)?;
         let vault = Vault::open(config.vault_path.clone())?;
-        if config.local_path.is_some() {
-            if let Ok(secret) = sync::cache_secret(&config) {
-                let _ = vault.unlock(&secret);
-            }
+        if config.local_path.is_some()
+            && let Ok(secret) = sync::cache_secret(&config)
+        {
+            let _ = vault.unlock(&secret);
         }
         let backend = Arc::new(Self::new(config, vault));
         api::spawn_api_server(backend.clone());
@@ -509,14 +509,14 @@ impl AppBackend {
             cfg.save()?;
             cfg.clone()
         };
-        if let Ok(guard) = self.hotkey_reload_tx.lock() {
-            if let Some(ref tx) = *guard {
-                let _ = tx.send((
-                    cfg_clone.shortcuts.quick_capture.clone(),
-                    cfg_clone.shortcuts.desktop_card.clone(),
-                    cfg_clone.shortcuts.toggle_window.clone(),
-                ));
-            }
+        if let Ok(guard) = self.hotkey_reload_tx.lock()
+            && let Some(ref tx) = *guard
+        {
+            let _ = tx.send((
+                cfg_clone.shortcuts.quick_capture.clone(),
+                cfg_clone.shortcuts.desktop_card.clone(),
+                cfg_clone.shortcuts.toggle_window.clone(),
+            ));
         }
         Ok(cfg_clone)
     }
@@ -636,16 +636,16 @@ pub fn open_in_explorer(path: &str) {
 }
 
 fn resolve_mcp_binary() -> String {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join(if cfg!(windows) {
-                "mynote-mcp.exe"
-            } else {
-                "mynote-mcp"
-            });
-            if candidate.exists() {
-                return candidate.to_string_lossy().to_string();
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join(if cfg!(windows) {
+            "mynote-mcp.exe"
+        } else {
+            "mynote-mcp"
+        });
+        if candidate.exists() {
+            return candidate.to_string_lossy().to_string();
         }
     }
     if cfg!(windows) {

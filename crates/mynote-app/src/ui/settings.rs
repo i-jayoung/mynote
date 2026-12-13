@@ -81,6 +81,7 @@ impl MyNoteApp {
                             this.recording_shortcut = None;
                             this.settings_tab_seq = this.settings_tab_seq.wrapping_add(1);
                             this.overlay = ActiveOverlay::Settings(target);
+                            this.modal_focus_pending = true;
                             if target == SettingsTab::Backup {
                                 this.enter_backup(cx);
                             }
@@ -261,7 +262,7 @@ impl MyNoteApp {
                 } else {
                     format!(
                         "{}••••••••••••••••",
-                        &self.config.api_token.chars().take(6).collect::<String>()
+                        self.config.api_token.chars().take(6).collect::<String>()
                     )
                 };
                 let sample_host = "127.0.0.1";

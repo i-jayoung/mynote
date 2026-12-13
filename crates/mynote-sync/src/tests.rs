@@ -266,7 +266,7 @@ fn pair(n: usize) -> Result<()> {
     let r = Cloud::default();
     let mut x = SyncEngine::open(&db, &id)?;
     let mut y = SyncEngine::open(&temp.path().join("y"), &id)?;
-    x.stage(&a.read().unwrap(), false)?;
+    x.stage(&mut a.write().unwrap(), false)?;
     assert_eq!(x.counts()?.pending, n);
     drop(x);
     let mut x = SyncEngine::open(&db, &id)?;
@@ -492,7 +492,7 @@ fn lost_ack_then_offline_edit_or_undo() -> Result<()> {
         drop(x);
         x = SyncEngine::open(&db, &id)?;
         a.read().unwrap().replace_secure(&tree)?;
-        x.stage(&a.read().unwrap(), false)?;
+        x.stage(&mut a.write().unwrap(), false)?;
         let report = x.run(&a, &root, &cloud, false)?;
         assert_eq!(report.conflicts, 0);
         assert_eq!(report.sent, 1);

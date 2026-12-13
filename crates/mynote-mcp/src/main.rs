@@ -15,10 +15,10 @@ fn resolve_vault_path() -> anyhow::Result<(PathBuf, bool)> {
             return Ok((PathBuf::from(path), require_secure));
         }
     }
-    if let Ok(env_path) = std::env::var("MYNOTE_VAULT") {
-        if !env_path.trim().is_empty() {
-            return Ok((PathBuf::from(env_path), require_secure));
-        }
+    if let Ok(env_path) = std::env::var("MYNOTE_VAULT")
+        && !env_path.trim().is_empty()
+    {
+        return Ok((PathBuf::from(env_path), require_secure));
     }
     let cfg = AppConfig::load()?;
     Ok((cfg.vault_path, require_secure || cfg.secure))
@@ -118,7 +118,7 @@ fn main() {
         }
         return;
     }
-    let vault = match Vault::open(vault_path.clone()) {
+    let mut vault = match Vault::open(vault_path.clone()) {
         Ok(v) => v,
         Err(e) => {
             eprintln!(
@@ -156,7 +156,7 @@ fn main() {
             }
         };
 
-        let (resp_opt, _events) = handle_mcp_payload(&vault, &req);
+        let (resp_opt, _events) = handle_mcp_payload(&mut vault, &req);
         if let Some(resp) = resp_opt {
             let _ = writeln!(stdout, "{}", resp);
             let _ = stdout.flush();

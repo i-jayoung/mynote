@@ -5,7 +5,7 @@ use opaque_ke::{
     CredentialFinalization, CredentialRequest, RegistrationRequest, RegistrationUpload,
     ServerLogin, ServerRegistration, ServerSetup,
 };
-use rand::{RngCore, rngs::OsRng};
+use rand::{Rng, rand_core::UnwrapErr, rngs::SysRng};
 use serde_json::{Value as V, json};
 use std::cell::Cell;
 use worker::*;
@@ -26,7 +26,7 @@ async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 
 fn token() -> String {
     let mut bytes = [0; 32];
-    OsRng.fill_bytes(&mut bytes);
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
     B64.encode(bytes)
 }
 fn now() -> i64 {
@@ -359,7 +359,7 @@ impl Coordinator {
             }
             let pending = format!("register:{path}:{scope}:{}", digest(auth.as_bytes()));
             if b["finish"] != true {
-                let setup = ServerSetup::<Suite>::new(&mut OsRng);
+                let setup = ServerSetup::<Suite>::new(&mut UnwrapErr(SysRng));
                 let start = ServerRegistration::start(
                     &setup,
                     RegistrationRequest::deserialize(&msg)?,
@@ -446,7 +446,7 @@ impl Coordinator {
             let setup = ServerSetup::<Suite>::deserialize(&B64.decode(text(&record, "setup")?)?)?;
             let file = ServerRegistration::deserialize(&B64.decode(text(&record, "file")?)?)?;
             let start = ServerLogin::start(
-                &mut OsRng,
+                &mut UnwrapErr(SysRng),
                 &setup,
                 Some(file),
                 CredentialRequest::deserialize(&msg)?,

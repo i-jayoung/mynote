@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/mynote-core", "crates/mynote-mcp", "crates/mynote-app","crates/mynote-sync","crates/mynote-cloud"]
 
 [workspace.package]
-version = "0.3.7"
+version = "0.3.8"
 edition = "2024"
 license = "MIT"
 
@@ -11,6 +11,11 @@ license = "MIT"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
+# Keep both endpoints on the same RFC 9807 implementation and KSF.
+opaque-ke = { version = "=5.0.0-pre.0", default-features = false, features = ["ristretto255", "argon2", "std"] }
+ed25519-dalek = "3"
+rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
+sha2 = "0.11"
 
 [profile.dev]
 debug = "line-tables-only"

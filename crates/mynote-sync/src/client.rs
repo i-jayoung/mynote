@@ -9,7 +9,7 @@ use mynote_core::{
     key_manager::{Header, KeyManager, valid_id},
 };
 use opaque_ke::*;
-use rand::rngs::OsRng;
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use reqwest::{
     Method, Url,
     blocking::{Client, Response},
@@ -202,7 +202,7 @@ impl CloudClient {
             c.register(path, user, password)?;
             c.session.access.clear();
         }
-        let start = ClientLogin::<Suite>::start(&mut OsRng, password.as_bytes())?;
+        let start = ClientLogin::<Suite>::start(&mut UnwrapErr(SysRng), password.as_bytes())?;
         let r = c.post(
             "/auth/login/start",
             json!({"username":user,"message":B64.encode(start.message.serialize())}),
@@ -210,7 +210,7 @@ impl CloudClient {
         let finish = start
             .state
             .finish(
-                &mut OsRng,
+                &mut UnwrapErr(SysRng),
                 password.as_bytes(),
                 CredentialResponse::deserialize(
                     &B64.decode(r["message"].as_str().context("登录响应无效")?)?,
@@ -220,7 +220,7 @@ impl CloudClient {
             .context("账号密码错误")?;
         let v=c.post("/auth/login/finish",json!({"username":user,"ticket":r["ticket"],"message":B64.encode(finish.message.serialize()),"name":name}))?;
         c.session = serde_json::from_value(v)?;
-        Ok((c, Zeroizing::new(B64.encode(&finish.export_key))))
+        Ok((c, Zeroizing::new(B64.encode(finish.export_key))))
     }
     fn register(&self, path: &str, user: &str, password: &str) -> Result<()> {
         self.register_with_home(path, user, password, None)
@@ -234,20 +234,20 @@ impl CloudClient {
         mut keys: Option<&mut KeyManager>,
     ) -> Result<Zeroizing<String>> {
         ensure!(password.chars().count() >= 10, "账号密码至少 10 个字符");
-        let start = ClientRegistration::<Suite>::start(&mut OsRng, password.as_bytes())?;
+        let start = ClientRegistration::<Suite>::start(&mut UnwrapErr(SysRng), password.as_bytes())?;
         let r = self.post(
             path,
             json!({"username":user,"message":B64.encode(start.message.serialize())}),
         )?;
         let finish = start.state.finish(
-            &mut OsRng,
+            &mut UnwrapErr(SysRng),
             password.as_bytes(),
             RegistrationResponse::deserialize(
                 &B64.decode(r["message"].as_str().context("初始化响应无效")?)?,
             )?,
             Default::default(),
         )?;
-        let secret = Zeroizing::new(B64.encode(&finish.export_key));
+        let secret = Zeroizing::new(B64.encode(finish.export_key));
         let mut body =
             json!({"username":user,"finish":true,"message":B64.encode(finish.message.serialize())});
         if let Some(keys) = keys.as_mut() {

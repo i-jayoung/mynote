@@ -297,14 +297,15 @@ fn check_auth(
         })
         .map(str::trim)
         .or(query_token);
-    if let Some(tok) = bearer {
-        if !tok.is_empty() && ct_eq(tok, &cfg.api_token) {
-            drop(cfg);
-            if state.vault.read().unwrap().locked() {
-                return Err((StatusCode::LOCKED, "VAULT_LOCKED"));
-            }
-            return Ok(());
+    if let Some(tok) = bearer
+        && !tok.is_empty()
+        && ct_eq(tok, &cfg.api_token)
+    {
+        drop(cfg);
+        if state.vault.read().unwrap().locked() {
+            return Err((StatusCode::LOCKED, "VAULT_LOCKED"));
         }
+        return Ok(());
     }
     Err((StatusCode::UNAUTHORIZED, "Unauthorized"))
 }
@@ -894,7 +895,7 @@ async fn mcp_endpoint(
         return auth_err_resp(&state, "POST", "/mcp", err);
     }
     // A batch may contain read-modify-write operations such as append_to_note.
-    let v = state.vault.write().unwrap();
+    let mut v = state.vault.write().unwrap();
     if v.locked()
         || headers.get("X-MyNote-Vault").is_some_and(|expected| {
             !mynote_core::secure_vault::header(v.root())
@@ -911,7 +912,7 @@ async fn mcp_endpoint(
             .filter(|s| s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphabetic() || c == '/'))
             .unwrap_or("mcp")
     };
-    let (resp_opt, events) = handle_mcp_payload(&v, &req);
+    let (resp_opt, events) = handle_mcp_payload(&mut v, &req);
     state.record_api_log(
         "POST",
         &format!("/mcp ({})", method),

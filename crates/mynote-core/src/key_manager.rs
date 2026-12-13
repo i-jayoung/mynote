@@ -150,7 +150,7 @@ impl KeyManager {
         let k = Zeroizing::new(random());
         self.header.recovery = seal(&k, &self.header.aad("recovery"), &*self.key)?;
         self.sign_header()?;
-        Ok(B64.encode(&*k))
+        Ok(B64.encode(*k))
     }
     fn sign_header(&mut self) -> Result<()> {
         self.header.generation = self
