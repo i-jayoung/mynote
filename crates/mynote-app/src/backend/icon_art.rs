@@ -1,5 +1,6 @@
 //! Procedural 4x4 supersampled anti-aliased RGBA renderer for the MyNote brand logo.
-//! Matches `assets/mynote-logo.svg` for crisp Windows Taskbar (64x64), Window (32x32), and Tray icons.
+//! Obsidian Squircle + Sculpted Champagne-Gold Fountain Pen Nib.
+//! Matches `assets/mynote-logo.svg` for crisp macOS `.icns`, Windows `.ico`, Window, and Tray icons.
 
 /// Renders the MyNote logo at `size x size` pixels as a valid 32-bit RGBA PNG (zero extra deps).
 pub fn render_logo_png(size: u32) -> Vec<u8> {
@@ -8,7 +9,6 @@ pub fn render_logo_png(size: u32) -> Vec<u8> {
 }
 
 fn encode_rgba_png(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
-    // Build raw scanlines: each row prefixed by filter byte 0 (None)
     let stride = (w as usize) * 4;
     let mut raw = Vec::with_capacity((stride + 1) * (h as usize));
     for y in 0..(h as usize) {
@@ -16,7 +16,6 @@ fn encode_rgba_png(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
         raw.extend_from_slice(&rgba[y * stride..(y + 1) * stride]);
     }
 
-    // Wrap raw scanlines in valid stored (uncompressed) zlib stream
     let mut zlib = Vec::with_capacity(raw.len() + 64);
     zlib.push(0x78); // CMF: deflate, 32K window
     zlib.push(0x01); // FLG: no dict, check bits (0x7801 % 31 == 0)
@@ -35,9 +34,8 @@ fn encode_rgba_png(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
     zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
 
     let mut png = Vec::with_capacity(zlib.len() + 128);
-    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
 
-    // IHDR
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&w.to_be_bytes());
     ihdr.extend_from_slice(&h.to_be_bytes());
@@ -103,11 +101,9 @@ pub fn render_logo_rgba(size: u32) -> Vec<u8> {
 
             for sy in 0..SS {
                 for sx in 0..SS {
-                    // Map pixel subsample into the 64x64 SVG coordinate space
                     let px = ((x as f32) + (sx as f32 + 0.5) / (SS as f32)) * (64.0 / size as f32);
                     let py = ((y as f32) + (sy as f32 + 0.5) / (SS as f32)) * (64.0 / size as f32);
                     let [r, g, b, a] = sample_logo(px, py);
-                    // Premultiplied accumulation
                     r_acc += r * a;
                     g_acc += g * a;
                     b_acc += b * a;
@@ -137,16 +133,17 @@ pub fn render_logo_rgba(size: u32) -> Vec<u8> {
     out
 }
 
-fn sd_rounded_rect(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> f32 {
-    let cx = (x0 + x1) * 0.5;
-    let cy = (y0 + y1) * 0.5;
-    let hx = (x1 - x0) * 0.5 - r;
-    let hy = (y1 - y0) * 0.5 - r;
-    let dx = (px - cx).abs() - hx;
-    let dy = (py - cy).abs() - hy;
-    let outside = (dx.max(0.0).hypot(dy.max(0.0))) - r;
-    let inside = dx.max(dy).min(0.0);
-    outside + inside
+fn hex(rgb: u32) -> [f32; 3] {
+    [
+        ((rgb >> 16) & 0xff) as f32 / 255.0,
+        ((rgb >> 8) & 0xff) as f32 / 255.0,
+        (rgb & 0xff) as f32 / 255.0,
+    ]
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
@@ -171,59 +168,167 @@ fn blend_over(dst: [f32; 4], src: [f32; 4]) -> [f32; 4] {
     ]
 }
 
+/// Smooth macOS-style continuous-curvature squircle SDF centered at (32, 32) with half-extent `half`.
+fn sd_squircle(px: f32, py: f32, half: f32) -> f32 {
+    let dx = (px - 32.0).abs() / half;
+    let dy = (py - 32.0).abs() / half;
+    let p = 5.4_f32;
+    let norm = (dx.powf(p) + dy.powf(p)).powf(1.0 / p);
+    (norm - 1.0) * half
+}
+
+/// Signed distance to a line segment AB.
+fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let h = ((pax * bax + pay * bay) / (bax * bax + bay * bay).max(1e-6)).clamp(0.0, 1.0);
+    (pax - bax * h).hypot(pay - bay * h)
+}
+
+/// Outer half-width of the fountain pen nib silhouette at vertical coordinate `y` (12.2..=49.8).
+fn nib_half_width(y: f32) -> Option<f32> {
+    if !(12.2..=49.8).contains(&y) {
+        return None;
+    }
+    if y <= 33.8 {
+        let t = ((y - 12.2) / (33.8 - 12.2)).clamp(0.0, 1.0);
+        let curve = 0.24 * t + 0.76 * t.powf(1.58);
+        Some(2.05 + (14.4 - 2.05) * curve)
+    } else if y <= 45.2 {
+        let t = ((y - 33.8) / (45.2 - 33.8)).clamp(0.0, 1.0);
+        let waist = (t * (1.0 - t)) * 1.4;
+        Some(14.4 + (9.4 - 14.4) * t - waist)
+    } else {
+        let t = ((y - 45.2) / (49.8 - 45.2)).clamp(0.0, 1.0);
+        Some(9.4 * (1.0 - t))
+    }
+}
+
+/// Fast, artifact-free signed distance (negative inside) to the sculpted fountain pen nib silhouette,
+/// including softly rounded edges and the vertical slit down to the breather hole.
+fn sd_nib(px: f32, py: f32) -> f32 {
+    let ax = (px - 32.0).abs();
+    if ax > 19.5 || !(7.5..=54.5).contains(&py) {
+        return 10.0;
+    }
+
+    let inside_outer = nib_half_width(py).is_some_and(|hw| ax <= hw);
+
+    let mut min_d = sd_segment(ax, py, 0.72, 12.2, 2.05, 12.2)
+        .min(sd_segment(ax, py, 9.4, 45.2, 0.0, 49.8));
+
+    let y0 = (py - 4.2).max(12.2);
+    let y1 = (py + 4.2).min(45.2);
+    if y1 >= y0 {
+        let steps = 20;
+        let inv = 1.0 / (steps as f32);
+        let mut prev_x = nib_half_width(y0).unwrap();
+        let mut prev_y = y0;
+        for i in 1..=steps {
+            let y = y0 + (y1 - y0) * (i as f32 * inv);
+            let x = nib_half_width(y).unwrap();
+            let d = sd_segment(ax, py, prev_x, prev_y, x, y);
+            if d < min_d {
+                min_d = d;
+            }
+            prev_x = x;
+            prev_y = y;
+        }
+    }
+
+    let body_d = if inside_outer { -min_d } else { min_d } + 0.35;
+    let slit_d = sd_segment(px, py, 32.0, 10.0, 32.0, 35.6) - 0.78;
+    body_d.max(-slit_d)
+}
+
 fn sample_logo(px: f32, py: f32) -> [f32; 4] {
-    // 1. Rounded dark charcoal squircle (3..61, r=15)
-    let d_bg = sd_rounded_rect(px, py, 3.0, 3.0, 61.0, 61.0, 15.0);
-    if d_bg > 0.5 {
+    // 1. Deep obsidian matte-glass macOS squircle (centered 32,32, half-size 28.5 => 3.5..60.5)
+    let d_bg = sd_squircle(px, py, 28.5);
+    if d_bg > 0.6 {
         return [0.0, 0.0, 0.0, 0.0];
     }
 
-    let t_bg = ((px - 6.0) + (py - 4.0)) / 108.0;
-    let bg_rgb = lerp3([0x28 as f32 / 255.0, 0x2c as f32 / 255.0, 0x38 as f32 / 255.0],
-                       [0x15 as f32 / 255.0, 0x17 as f32 / 255.0, 0x1e as f32 / 255.0], t_bg);
-    let mut col = [bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0];
+    let bg_alpha = 1.0 - smoothstep(-0.25, 0.35, d_bg);
+    let t_bg = ((px - 8.0) * 0.4 + (py - 6.0) * 0.85) / 68.0;
+    let base_rgb = lerp3(hex(0x242733), hex(0x12141b), t_bg);
+    let mut col = [base_rgb[0], base_rgb[1], base_rgb[2], bg_alpha];
 
-    // Subtle warm amber rim border (2px stroke)
-    if d_bg >= -2.1 {
-        let rim = [0xe3 as f32 / 255.0, 0xb2 as f32 / 255.0, 0x5f as f32 / 255.0, 0.52];
-        col = blend_over(col, rim);
+    // Subtle warm-amber tinted rim highlight
+    if d_bg > -1.7 {
+        let rim_t = smoothstep(-1.7, -0.15, d_bg);
+        let rim_c = lerp3(hex(0x343848), hex(0xe3b25f), 0.32);
+        col = blend_over(col, [rim_c[0], rim_c[1], rim_c[2], rim_t * 0.48 * bg_alpha]);
     }
 
-    // 2. Folded golden-amber note sheet (16..48, 13..51, r=4, cut top-right corner x+y > 61)
-    let d_page = sd_rounded_rect(px, py, 16.0, 13.0, 48.0, 51.0, 4.0);
-    let in_cut = (px - 38.0) + (13.0 - py) > 0.0 && px >= 38.0 && py <= 23.0 && (px + (23.0 - py)) > 48.0;
-    let below_diag = (px - 38.0) - (py - 13.0) <= 0.0;
-    let in_page = d_page <= 0.0 && (px < 38.0 || py > 23.0 || below_diag);
-    let _ = in_cut;
+    // 2. Soft ambient shadow beneath the golden nib
+    let d_nib_shadow = sd_nib(px - 0.15, py - 1.6);
+    if d_nib_shadow < 4.0 {
+        let sh = (1.0 - smoothstep(-0.3, 4.0, d_nib_shadow)).powf(1.5) * 0.42 * bg_alpha;
+        col = blend_over(col, [0.0, 0.0, 0.0, sh]);
+    }
 
-    if in_page {
-        let t_p = ((px - 16.0) + (py - 12.0)) / 72.0;
-        let page_rgb = lerp3(
-            [0xf5 as f32 / 255.0, 0xcf as f32 / 255.0, 0x86 as f32 / 255.0],
-            [0xc9 as f32 / 255.0, 0x91 as f32 / 255.0, 0x3b as f32 / 255.0],
-            t_p,
-        );
-        col = [page_rgb[0], page_rgb[1], page_rgb[2], 1.0];
+    // 3. Sculpted champagne-gold fountain pen nib
+    let d_nib = sd_nib(px, py);
+    let ax = (px - 32.0).abs();
 
-        // Dog-ear folded corner triangle (x >= 38, y <= 23, below diagonal)
-        if px >= 38.0 && py <= 23.0 && below_diag {
-            let fold_rgb = [0x99 as f32 / 255.0, 0x6a as f32 / 255.0, 0x20 as f32 / 255.0];
-            col = [fold_rgb[0], fold_rgb[1], fold_rgb[2], 1.0];
+    if d_nib < 0.45 {
+        let nib_a = (1.0 - smoothstep(-0.28, 0.32, d_nib)) * bg_alpha;
+        let wing_ridge_y = 35.6 - (ax / 14.4).clamp(0.0, 1.0) * 1.8;
+        let upper_inner_ridge = 1.6 + ((py - 12.2).max(0.0) / 22.0).powf(1.32) * 5.2;
+        let collar_ridge_y = 46.6 - (ax / 9.4).clamp(0.0, 1.0) * 3.1;
+        let is_left = px < 32.0;
+        let yn = ((py - 12.2) / 37.6).clamp(0.0, 1.0);
+
+        let mut nib_rgb = if py < wing_ridge_y {
+            let wb = smoothstep(upper_inner_ridge - 0.35, upper_inner_ridge + 0.35, ax);
+            let inner = if is_left {
+                lerp3(hex(0xf8db95), hex(0xe4b255), yn)
+            } else {
+                lerp3(hex(0xebc06b), hex(0xd19938), yn)
+            };
+            let wt = ((ax - upper_inner_ridge).max(0.0) / 9.0).clamp(0.0, 1.0);
+            let outer = if is_left {
+                lerp3(hex(0xfce6b0), hex(0xe7b85e), wt * 0.65 + yn * 0.35)
+            } else {
+                lerp3(hex(0xdfab4d), hex(0xc18527), wt * 0.65 + yn * 0.35)
+            };
+            lerp3(inner, outer, wb)
+        } else {
+            let lt = ((py - wing_ridge_y) / 14.5).clamp(0.0, 1.0);
+            let body = if is_left {
+                lerp3(hex(0xdca546), hex(0xb97d22), lt)
+            } else {
+                lerp3(hex(0xc88d31), hex(0x9e6616), lt)
+            };
+            let cb = smoothstep(collar_ridge_y - 0.35, collar_ridge_y + 0.35, py);
+            let collar = if is_left {
+                lerp3(hex(0xb0751e), hex(0x8a5811), lt)
+            } else {
+                lerp3(hex(0x9c6416), hex(0x76490c), lt)
+            };
+            lerp3(body, collar, cb)
+        };
+
+        // Crisp sunlit gold bevel along the top-left blade edge
+        if d_nib > -1.1 && py < wing_ridge_y && is_left {
+            nib_rgb = lerp3(
+                nib_rgb,
+                hex(0xfff5d6),
+                smoothstep(-1.1, -0.05, d_nib) * 0.45,
+            );
         }
 
-        // Minimalist dark note lines
-        if sd_rounded_rect(px, py, 22.0, 29.0, 38.0, 32.4, 1.6) <= 0.0 {
-            col = blend_over(col, [0.094, 0.102, 0.129, 0.84]);
-        } else if sd_rounded_rect(px, py, 22.0, 36.0, 42.0, 39.4, 1.6) <= 0.0 {
-            col = blend_over(col, [0.094, 0.102, 0.129, 0.70]);
-        } else if sd_rounded_rect(px, py, 22.0, 43.0, 34.0, 46.4, 1.6) <= 0.0 {
-            col = blend_over(col, [0.094, 0.102, 0.129, 0.54]);
-        }
+        col = blend_over(col, [nib_rgb[0], nib_rgb[1], nib_rgb[2], nib_a]);
+    }
 
-        // Teal AI spark dot at (42, 44.6), r = 2.7
-        if (px - 42.0).hypot(py - 44.6) <= 2.7 {
-            col = [0x6f as f32 / 255.0, 0xc3 as f32 / 255.0, 0xb2 as f32 / 255.0, 1.0];
-        }
+    // 4. Deep obsidian breather hole at the base of the slit (32.0, 35.6)
+    let r_dot = (px - 32.0).hypot(py - 35.6);
+    if r_dot < 3.0 {
+        let dot_a = (1.0 - smoothstep(2.35, 2.85, r_dot)) * bg_alpha;
+        let dot_rgb = lerp3(hex(0x1c202a), hex(0x11131a), (r_dot / 2.8).clamp(0.0, 1.0));
+        col = blend_over(col, [dot_rgb[0], dot_rgb[1], dot_rgb[2], dot_a]);
     }
 
     col

@@ -6,7 +6,6 @@
 use super::helpers::kbd_chip;
 use super::state::ActiveOverlay;
 use super::MyNoteApp;
-use crate::backend::open_in_explorer;
 use crate::theme as t;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -14,11 +13,6 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, WindowControlArea,
 };
 use gpui_component::{h_flex, Icon, IconName, Sizable as _};
-
-fn titlebar_path(config: &mynote_core::AppConfig) -> Option<String> {
-    // Never show or expose a shortcut to the account's internal cache.
-    super::show_local_storage(config).then(|| config.vault_path.to_string_lossy().into_owned())
-}
 
 fn titlebar_left_padding(window: &Window) -> Pixels {
     if cfg!(target_os = "macos") {
@@ -173,7 +167,7 @@ impl MyNoteApp {
             .border_b_1()
             .border_color(t::line())
             .items_center()
-            // Left half (`flex_1`): traffic light clearance (macOS) + Windows/Linux brand + optional local path + drag spacer
+            // Left half (`flex_1`): traffic light clearance (macOS) + Windows/Linux brand + drag spacer
             .child(
                 h_flex()
                     .flex_1()
@@ -192,28 +186,6 @@ impl MyNoteApp {
                                     .text_color(t::fg())
                                     .child("MyNote"),
                             )
-                    })
-                    .when_some(titlebar_path(&self.config), |row, vault_str| {
-                        let vault_open = vault_str.clone();
-                        row.child(
-                            div()
-                                .id("tb-vault")
-                                .max_w(px(200.))
-                                .min_w(px(0.))
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded(px(5.))
-                                .text_size(px(11.5))
-                                .text_color(t::fg3())
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .hover(|s| s.bg(t::bg2()).text_color(t::fg2()))
-                                .active(|a| a.bg(t::bg3()))
-                                .cursor_pointer()
-                                .on_click(move |_, _, _| open_in_explorer(&vault_open))
-                                .child(vault_str),
-                        )
                     })
                     .child(
                         div()
@@ -269,28 +241,5 @@ impl MyNoteApp {
                         row.child(self.render_windows_controls(is_max, has_popup, true, false, cx))
                     }),
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::titlebar_path;
-    use mynote_core::AppConfig;
-
-    #[test]
-    fn titlebar_only_links_to_local_notes_when_signed_out() {
-        let mut cfg = AppConfig {
-            vault_path: "notes".into(),
-            ..Default::default()
-        };
-        assert_eq!(titlebar_path(&cfg).as_deref(), Some("notes"));
-        cfg.username = "user".into();
-        assert_eq!(titlebar_path(&cfg), None);
-        cfg.local_path = Some(std::mem::replace(&mut cfg.vault_path, "account-cache".into()));
-        assert_eq!(titlebar_path(&cfg), None);
-        cfg.username.clear();
-        assert_eq!(titlebar_path(&cfg), None);
-        cfg.vault_path = cfg.local_path.take().unwrap();
-        assert_eq!(titlebar_path(&cfg).as_deref(), Some("notes"));
     }
 }
