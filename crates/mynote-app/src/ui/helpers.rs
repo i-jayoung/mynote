@@ -4,9 +4,64 @@ use crate::theme as t;
 use chrono::{Local, TimeZone};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, InteractiveElement, IntoElement, ParentElement, Stateful, StatefulInteractiveElement,
-    Styled,
+    App, Entity, Focusable, InteractiveElement, IntoElement, ParentElement, RenderOnce, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
+use gpui_component::{
+    Sizable, Size,
+    input::{Input, InputState},
+};
+
+/// Shared by the search box and form fields. Keep the border width constant
+/// so changing focus never moves the text, the caret, or the password toggle.
+pub(super) fn input_focus<S: Styled>(field: S) -> S {
+    field
+        .bg(t::bg2())
+        .rounded(px(10.))
+        .border_1()
+        .border_color(t::amber().opacity(0.75))
+        .shadow(vec![gpui::BoxShadow {
+            color: gpui::rgba(0xe3b25f26).into(),
+            offset: gpui::point(px(0.), px(0.)),
+            blur_radius: px(10.),
+            spread_radius: px(1.),
+            inset: false,
+        }])
+}
+
+#[derive(IntoElement)]
+pub(super) struct FormInput {
+    state: Entity<InputState>,
+    input: Input,
+}
+
+impl FormInput {
+    pub(super) fn new(state: &Entity<InputState>) -> Self {
+        Self {
+            state: state.clone(),
+            input: Input::new(state).focus_bordered(false).rounded(px(10.)),
+        }
+    }
+
+    pub(super) fn mask_toggle(mut self) -> Self {
+        self.input = self.input.mask_toggle();
+        self
+    }
+}
+
+impl Sizable for FormInput {
+    fn with_size(mut self, size: impl Into<Size>) -> Self {
+        self.input = self.input.with_size(size);
+        self
+    }
+}
+
+impl RenderOnce for FormInput {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.input
+            .when(self.state.focus_handle(cx).is_focused(window), input_focus)
+    }
+}
 
 pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)

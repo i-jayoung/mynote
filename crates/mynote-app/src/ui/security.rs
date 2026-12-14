@@ -1,7 +1,7 @@
 use super::{
     MyNoteApp,
-    editor::{CaretBg, SmoothCaretOverlay},
-    helpers::{action_btn, fmt_date, section_h3, section_hint},
+    editor::SmoothCaretOverlay,
+    helpers::{FormInput, action_btn, fmt_date, section_h3, section_hint},
     state::SettingsTab,
 };
 use crate::{
@@ -11,7 +11,7 @@ use crate::{
 use gpui::{Context, prelude::*, *};
 use gpui_component::{
     Sizable as _, h_flex,
-    input::{Input, InputState},
+    input::InputState,
     v_flex,
 };
 use mynote_core::{AppConfig, key_manager::Header};
@@ -71,7 +71,7 @@ impl Guard {
         for (key, hint) in PRIVATE {
             let input = field(hint, "", true, window, cx);
             let caret =
-                cx.new(|cx| SmoothCaretOverlay::for_input(&input, CaretBg::ThemeInputOn(t::bg1()), cx));
+                cx.new(|cx| SmoothCaretOverlay::for_input(&input, t::bg2(), cx));
             inputs.insert(key, input);
             carets.insert(key, caret);
         }
@@ -82,7 +82,7 @@ impl Guard {
         ] {
             let input = field(hint, value, false, window, cx);
             let caret =
-                cx.new(|cx| SmoothCaretOverlay::for_input(&input, CaretBg::ThemeInputOn(t::bg1()), cx));
+                cx.new(|cx| SmoothCaretOverlay::for_input(&input, t::bg2(), cx));
             inputs.insert(key, input);
             carets.insert(key, caret);
         }
@@ -158,7 +158,7 @@ impl Guard {
     ) {
         let input = field(hint, "", true, window, cx);
         let caret =
-            cx.new(|cx| SmoothCaretOverlay::for_input(&input, CaretBg::ThemeInputOn(t::bg1()), cx));
+            cx.new(|cx| SmoothCaretOverlay::for_input(&input, t::bg2(), cx));
         self.inputs.insert(key, input);
         self.carets.insert(key, caret);
     }
@@ -175,7 +175,7 @@ impl Guard {
             .relative()
             .w_full()
             .child(
-                Input::new(&self.inputs[key])
+                FormInput::new(&self.inputs[key])
                     .small()
                     .when(PRIVATE.iter().any(|(k, _)| *k == key), |s| s.mask_toggle()),
             )

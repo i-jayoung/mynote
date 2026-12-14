@@ -1,7 +1,7 @@
 use super::{
     MyNoteApp,
-    editor::{CaretBg, SmoothCaretOverlay},
-    helpers::{action_btn, fmt_date, section_h3, section_hint},
+    editor::SmoothCaretOverlay,
+    helpers::{FormInput, action_btn, fmt_date, section_h3, section_hint},
     state::{ActiveOverlay, SettingsTab},
 };
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
 use gpui::{Context, prelude::*, *};
 use gpui_component::{
     Sizable as _, h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     v_flex,
 };
 use mynote_core::{
@@ -91,7 +91,7 @@ impl Panel {
                 }),
             );
             let caret =
-                cx.new(|cx| SmoothCaretOverlay::for_input(&input, CaretBg::ThemeInputOn(t::bg2()), cx));
+                cx.new(|cx| SmoothCaretOverlay::for_input(&input, t::bg2(), cx));
             inputs.insert(key, input);
             carets.insert(key, caret);
         }
@@ -519,7 +519,7 @@ impl MyNoteApp {
                         .flex_1()
                         .min_w(px(0.))
                         .child(
-                            Input::new(&p.inputs[key])
+                            FormInput::new(&p.inputs[key])
                                 .small()
                                 .when(secret(key), |s| s.mask_toggle()),
                         )

@@ -185,6 +185,7 @@ pub struct MyNoteApp {
     preview_cache: Vec<(u64, Entity<TextViewState>)>,
     stats_cache: HashMap<u64, (usize, usize, Vec<OutlineHeading>)>,
     body_input_synced_hash: u64,
+    note_list_follow: note_list::ListFollow,
     pub(super) preview_scroll: ScrollHandle,
     pub(super) outline_scroll: ScrollHandle,
     last_preview_scroll_y: gpui::Pixels,
@@ -294,31 +295,28 @@ impl MyNoteApp {
         let preview_state = cx.new(|cx| TextViewState::markdown("", cx).hit_testable(true));
         let preview_scroll = ScrollHandle::new();
         let mut carets = HashMap::new();
-        for (entity, bg) in [
-            (&search_input, editor::CaretBg::Custom(t::bg2())),
-            (&title_input, editor::CaretBg::Custom(t::bg2())),
-            (&tag_input, editor::CaretBg::Custom(t::bg1())),
-            (&palette_input, editor::CaretBg::Custom(t::bg2())),
-            (&folder_input, editor::CaretBg::ThemeInputOn(t::bg2())),
-            (&tag_modal_input, editor::CaretBg::ThemeInputOn(t::bg2())),
-            (&unlock_input, editor::CaretBg::ThemeInputOn(t::bg1())),
-            (&crypto_pass_input, editor::CaretBg::ThemeInputOn(t::bg2())),
-            (&crypto_confirm_input, editor::CaretBg::ThemeInputOn(t::bg2())),
-            (&crypto_confirm2_input, editor::CaretBg::ThemeInputOn(t::bg2())),
-            (&api_port_input, editor::CaretBg::ThemeInputOn(t::bg1())),
+        for entity in [
+            &search_input,
+            &title_input,
+            &tag_input,
+            &palette_input,
+            &folder_input,
+            &tag_modal_input,
+            &unlock_input,
+            &crypto_pass_input,
+            &crypto_confirm_input,
+            &crypto_confirm2_input,
+            &api_port_input,
         ] {
             carets.insert(
                 entity.entity_id(),
-                cx.new(|cx| editor::SmoothCaretOverlay::for_input(entity, bg, cx)),
+                cx.new(|cx| editor::SmoothCaretOverlay::for_input(entity, t::bg2(), cx)),
             );
         }
-        for (entity, bg) in [
-            (&body_input, editor::CaretBg::Custom(t::bg2())),
-            (&capture_input, editor::CaretBg::Custom(t::bg2())),
-        ] {
+        for entity in [&body_input, &capture_input] {
             carets.insert(
                 entity.entity_id(),
-                cx.new(|cx| editor::SmoothCaretOverlay::for_textarea(entity, bg, cx)),
+                cx.new(|cx| editor::SmoothCaretOverlay::for_textarea(entity, t::bg2(), cx)),
             );
         }
 
@@ -330,6 +328,7 @@ impl MyNoteApp {
             |this, _, ev: &InputEvent, _window, cx| match ev {
                 InputEvent::Change => {
                     this.prev_selected_idx = None;
+                    this.note_list_follow.reset();
                     cx.notify();
                 }
                 InputEvent::Focus => {
@@ -886,6 +885,7 @@ impl MyNoteApp {
             stats_cache: HashMap::new(),
             body_input_synced_hash: 0,
             preview_scroll,
+            note_list_follow: Default::default(),
             outline_scroll: ScrollHandle::new(),
             last_preview_scroll_y: px(0.),
             outline_jump_lock_until: None,
@@ -4150,7 +4150,7 @@ impl Render for MyNoteApp {
                             .flex_shrink_0()
                             .overflow_hidden()
                             .child(self.render_sidebar(cx))
-                            .child(self.render_note_list(cx));
+                            .child(self.render_note_list(window, cx));
                         let total_w = 536.0_f32; // 232px sidebar + 304px note list
                         if self.focus_collapsing {
                             let panels_anim_id: SharedString =

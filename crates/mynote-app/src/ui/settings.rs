@@ -1,7 +1,7 @@
 //! Settings modal including backup and restore.
 
 use super::MyNoteApp;
-use super::helpers::{action_btn, code_box, ease_out_cubic, fmt_hm, section_h3, section_hint};
+use super::helpers::{FormInput, action_btn, code_box, ease_out_cubic, fmt_hm, section_h3, section_hint};
 use super::state::{ActiveOverlay, SettingsTab, ShortcutField};
 use crate::backend::open_in_explorer;
 use crate::theme as t;
@@ -11,7 +11,6 @@ use gpui::{
     SharedString, SpringAnimation, SpringConfig, StatefulInteractiveElement, Styled, Window, div,
     px,
 };
-use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Sizable as _, h_flex, v_flex};
 use std::time::Duration;
@@ -389,7 +388,7 @@ impl MyNoteApp {
                                     .flex_shrink_0()
                                     .child(self.smooth_input(
                                         &self.api_port_input,
-                                        Input::new(&self.api_port_input).small(),
+                                        FormInput::new(&self.api_port_input).small(),
                                     )),
                             )
                             .child(action_btn("btn-apply-port", "应用端口", true).on_click(

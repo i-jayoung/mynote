@@ -1,6 +1,6 @@
 //! Modal overlays: Command Palette, Quick Capture, Folder/Tag dialogs, and Delete Confirmation.
 
-use super::helpers::{ease_out_cubic, kbd_chip};
+use super::helpers::{FormInput, ease_out_cubic, kbd_chip};
 use super::state::{
     ActiveOverlay, CryptoDialogMode, DeleteTarget, FolderDialogMode, SettingsTab, TagDialogMode,
 };
@@ -11,7 +11,7 @@ use gpui::{
     deferred, div, px, Animation, AnimationExt, AnyElement, Context, InteractiveElement,
     IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
-use gpui_component::input::{Input, Textarea};
+use gpui_component::input::Textarea;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{FocusTrapElement, h_flex, v_flex, Icon, IconName, Sizable as _};
 use std::time::Duration;
@@ -210,9 +210,7 @@ impl MyNoteApp {
                     .border_color(t::line())
                     .child(self.smooth_input(
                         &self.palette_input,
-                        Input::new(&self.palette_input)
-                            .appearance(false)
-                            .bordered(false),
+                        FormInput::new(&self.palette_input),
                     )),
             )
             .child(
@@ -425,7 +423,7 @@ impl MyNoteApp {
                     .child(title),
             )
             .child(div().text_size(px(12.5)).text_color(t::fg3()).child(desc))
-            .child(self.smooth_input(&self.folder_input, Input::new(&self.folder_input).small()))
+            .child(self.smooth_input(&self.folder_input, FormInput::new(&self.folder_input).small()))
             .child(
                 h_flex()
                     .justify_end()
@@ -497,7 +495,7 @@ impl MyNoteApp {
             .child(div().text_size(px(12.5)).text_color(t::fg3()).child(desc))
             .child(self.smooth_input(
                 &self.tag_modal_input,
-                Input::new(&self.tag_modal_input).small(),
+                FormInput::new(&self.tag_modal_input).small(),
             ))
             .child(
                 h_flex()
@@ -598,18 +596,18 @@ impl MyNoteApp {
             .child(div().text_size(px(12.5)).text_color(t::fg3()).child(desc))
             .child(self.smooth_input(
                 &self.crypto_pass_input,
-                Input::new(&self.crypto_pass_input).small().mask_toggle(),
+                FormInput::new(&self.crypto_pass_input).small().mask_toggle(),
             ))
             .when(show_confirm, |s| {
                 s.child(self.smooth_input(
                     &self.crypto_confirm_input,
-                    Input::new(&self.crypto_confirm_input).small().mask_toggle(),
+                    FormInput::new(&self.crypto_confirm_input).small().mask_toggle(),
                 ))
             })
             .when(show_confirm2, |s| {
                 s.child(self.smooth_input(
                     &self.crypto_confirm2_input,
-                    Input::new(&self.crypto_confirm2_input).small().mask_toggle(),
+                    FormInput::new(&self.crypto_confirm2_input).small().mask_toggle(),
                 ))
             })
             .child(

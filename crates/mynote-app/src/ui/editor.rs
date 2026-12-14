@@ -1,7 +1,7 @@
 //! Right editor workspace: breadcrumbs, 3-mode switcher (Edit / Split / Preview),
 //! Markdown formatting toolbar, title/tags metadata, Rope Textarea, and native Markdown TextView.
 
-use super::helpers::{ease_out_cubic, fmt_date};
+use super::helpers::{FormInput, ease_out_cubic, fmt_date};
 use super::state::{CryptoDialogMode, EditorMode, FolderDropdownState, TagDialogMode};
 use super::MyNoteApp;
 use crate::theme as t;
@@ -59,6 +59,7 @@ pub(super) fn copy_code_button(
         .active(|a| a.bg(t::amber_bg()))
         .cursor_pointer()
         .on_click(move |_, _, cx| {
+            cx.stop_propagation();
             cx.write_to_clipboard(ClipboardItem::new_string(source.to_string()));
             feedback.update(cx, |timer, cx| {
                 *timer = Some(cx.spawn(async move |weak, cx| {
@@ -717,7 +718,7 @@ impl MyNoteApp {
                                             .mt(px(4.))
                                             .child(self.smooth_input(
                                                 &self.unlock_input,
-                                                Input::new(&self.unlock_input)
+                                                FormInput::new(&self.unlock_input)
                                                     .small()
                                                     .mask_toggle(),
                                             )),
@@ -1028,16 +1029,7 @@ impl MyNoteApp {
                                                             div()
                                                                 .relative()
                                                                 .w(px(108.))
-                                                                .rounded(px(6.))
-                                                                .border_1()
-                                                                .border_color(t::line())
-                                                                .bg(t::bg1())
-                                                                .child(
-                                                                    Input::new(&self.tag_input)
-                                                                        .xsmall()
-                                                                        .appearance(false)
-                                                                        .bordered(false),
-                                                                )
+                                                                .child(FormInput::new(&self.tag_input).xsmall())
                                                                 .children(
                                                                     self.caret_for(&self.tag_input),
                                                                 ),
@@ -1200,6 +1192,17 @@ impl MyNoteApp {
                                                 .size_full()
                                                 .overflow_y_scroll()
                                                 .track_scroll(&self.preview_scroll)
+                                                .when(is_full_preview && !in_trash, |pane| {
+                                                    pane.on_click(cx.listener(
+                                                        |this, ev: &gpui::ClickEvent, window, cx| {
+                                                            if ev.standard_click() && ev.click_count() == 2 {
+                                                                cx.stop_propagation();
+                                                                this.set_editor_mode(EditorMode::Edit, window, cx);
+                                                                this.body_input.update(cx, |s, cx| s.focus(window, cx));
+                                                            }
+                                                        },
+                                                    ))
+                                                })
                                                 .on_scroll(cx.listener(|this, _, _, cx| {
                                                     this.schedule_outline_scroll_sync(cx);
                                                 }))
@@ -1570,16 +1573,6 @@ fn build_markdown_style(highlight_theme: std::sync::Arc<HighlightTheme>) -> Text
     style
 }
 
-/// Background color matching strategy for `SmoothCaretOverlay`'s native-caret mask
-/// and character ink-fade veil so it blends seamlessly and opaquely on any surface.
-#[derive(Clone, Copy)]
-pub(super) enum CaretBg {
-    Custom(gpui::Hsla),
-    /// Bordered `gpui_component::Input` whose `input_background()` is semi-transparent
-    /// in dark mode; composited over the parent container surface so the mask is 100% opaque.
-    ThemeInputOn(gpui::Hsla),
-}
-
 /// Snapshot of an input's live caret geometry (all O(1), zero text allocation).
 #[derive(Clone, Copy)]
 struct CaretSample {
@@ -1667,7 +1660,7 @@ struct SmoothCaretAnimState {
 /// double-caret flicker, and softly fades newly typed characters in over 115ms.
 pub(super) struct SmoothCaretOverlay {
     target: Rc<CaretTarget>,
-    bg: CaretBg,
+    bg: gpui::Hsla,
     anim: Rc<RefCell<SmoothCaretAnimState>>,
     _sub: Subscription,
 }
@@ -1675,7 +1668,7 @@ pub(super) struct SmoothCaretOverlay {
 impl SmoothCaretOverlay {
     pub fn for_textarea(
         entity: &Entity<TextareaState>,
-        bg: CaretBg,
+        bg: gpui::Hsla,
         cx: &mut Context<Self>,
     ) -> Self {
         let _sub = cx.observe(entity, |_, _, cx| cx.notify());
@@ -1687,7 +1680,7 @@ impl SmoothCaretOverlay {
         }
     }
 
-    pub fn for_input(entity: &Entity<InputState>, bg: CaretBg, cx: &mut Context<Self>) -> Self {
+    pub fn for_input(entity: &Entity<InputState>, bg: gpui::Hsla, cx: &mut Context<Self>) -> Self {
         let _sub = cx.observe(entity, |_, _, cx| cx.notify());
         Self {
             target: Rc::new(CaretTarget::Input(entity.clone())),
@@ -1836,13 +1829,6 @@ impl Render for SmoothCaretOverlay {
                             return;
                         }
 
-                        let bg_col = match bg {
-                            CaretBg::Custom(c) => c,
-                            CaretBg::ThemeInputOn(surface) => {
-                                surface.blend(cx.theme().input_background())
-                            }
-                        };
-
                         let clip = ContentMask { bounds: sample.clip };
                         window.with_content_mask(Some(clip), |window| {
                             // 1. Subtle character ink-fade reveal veil (dissolves background over newly inserted glyphs)
@@ -1855,7 +1841,7 @@ impl Render for SmoothCaretOverlay {
                                     point(px(f.left), px(f.top)),
                                     size(px(f.width), px(f.height)),
                                 );
-                                window.paint_quad(fill(rect, bg_col.opacity(veil_alpha)));
+                                window.paint_quad(fill(rect, bg.opacity(veil_alpha)));
                                 // Whisper-soft warm amber sheen while emerging
                                 let sheen_alpha = (1.0 - ease) * 0.08;
                                 window.paint_quad(
@@ -1871,7 +1857,7 @@ impl Render for SmoothCaretOverlay {
                                     point(px(tx - 0.25), px(ty - 0.5)),
                                     size(px(tw.max(1.5) + 0.5), px(th + 1.0)),
                                 );
-                                window.paint_quad(fill(mask_bounds, bg_col));
+                                window.paint_quad(fill(mask_bounds, bg));
 
                                 // Soft ambient glow around the gliding caret
                                 let glow_bounds = Bounds::new(

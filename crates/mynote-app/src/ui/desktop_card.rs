@@ -3,8 +3,8 @@
 //! expand back to remembered coordinates, pin-to-stay-open, and inline per-note
 //! encryption / decryption / unlocking — natively supported on Windows and macOS.
 
-use super::editor::{CaretBg, SmoothCaretOverlay};
-use super::helpers::ease_out_cubic;
+use super::editor::SmoothCaretOverlay;
+use super::helpers::{FormInput, ease_out_cubic};
 use crate::backend::card_window::{DesktopRect, NativeCardWindow, active_work_area, is_mouse_button_down};
 use crate::backend::{AppBackend, AuthRateLimiter, CardToMainAction};
 use crate::theme as t;
@@ -896,7 +896,7 @@ impl DesktopCardView {
             s
         });
         let title_caret =
-            cx.new(|cx| SmoothCaretOverlay::for_input(&title_input, CaretBg::Custom(t::bg1()), cx));
+            cx.new(|cx| SmoothCaretOverlay::for_input(&title_input, t::bg1(), cx));
 
         let body_input = cx.new(|cx| {
             let mut s = TextareaState::new(window, cx)
@@ -907,7 +907,7 @@ impl DesktopCardView {
             s
         });
         let body_caret =
-            cx.new(|cx| SmoothCaretOverlay::for_textarea(&body_input, CaretBg::Custom(t::bg2()), cx));
+            cx.new(|cx| SmoothCaretOverlay::for_textarea(&body_input, t::bg2(), cx));
 
         let pwd_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("输入密码…");
@@ -915,7 +915,7 @@ impl DesktopCardView {
             s
         });
         let pwd_caret =
-            cx.new(|cx| SmoothCaretOverlay::for_input(&pwd_input, CaretBg::ThemeInputOn(t::bg2()), cx));
+            cx.new(|cx| SmoothCaretOverlay::for_input(&pwd_input, t::bg2(), cx));
 
         let pwd_confirm_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("再次确认密码…");
@@ -923,7 +923,7 @@ impl DesktopCardView {
             s
         });
         let pwd_confirm_caret = cx.new(|cx| {
-            SmoothCaretOverlay::for_input(&pwd_confirm_input, CaretBg::ThemeInputOn(t::bg2()), cx)
+            SmoothCaretOverlay::for_input(&pwd_confirm_input, t::bg2(), cx)
         });
 
         let mut subs = Vec::new();
@@ -2561,7 +2561,7 @@ impl DesktopCardView {
                         .w_full()
                         .max_w(px(264.))
                         .mt(px(2.))
-                        .child(Input::new(&self.pwd_input).small().mask_toggle())
+                        .child(FormInput::new(&self.pwd_input).small().mask_toggle())
                         .child(self.pwd_caret.clone()),
                 )
                 .when_some(self.crypto_error.clone(), |s, err| {
@@ -2660,14 +2660,14 @@ impl DesktopCardView {
                                 div()
                                     .relative()
                                     .w_full()
-                                    .child(Input::new(&self.pwd_input).small().mask_toggle())
+                                    .child(FormInput::new(&self.pwd_input).small().mask_toggle())
                                     .child(self.pwd_caret.clone()),
                             )
                             .child(
                                 div()
                                     .relative()
                                     .w_full()
-                                    .child(Input::new(&self.pwd_confirm_input).small().mask_toggle())
+                                    .child(FormInput::new(&self.pwd_confirm_input).small().mask_toggle())
                                     .child(self.pwd_confirm_caret.clone()),
                             ),
                     )
@@ -2862,7 +2862,7 @@ impl DesktopCardView {
                             .w_full()
                             .max_w(px(264.))
                             .mt(px(2.))
-                            .child(Input::new(&self.pwd_input).small().mask_toggle())
+                            .child(FormInput::new(&self.pwd_input).small().mask_toggle())
                             .child(self.pwd_caret.clone()),
                     )
                     .when_some(self.crypto_error.clone(), |s, err| {

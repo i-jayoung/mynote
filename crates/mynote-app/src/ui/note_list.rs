@@ -8,16 +8,145 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, px, Animation, AnimationExt, AnyElement, Context, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, ParentElement, SharedString, SpringAnimation, SpringConfig,
-    StatefulInteractiveElement, Styled,
+    ScrollHandle, StatefulInteractiveElement, Styled, Window,
 };
 use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::{h_flex, v_flex, Icon, IconName, Sizable as _};
+use gpui_component::{InteractiveElementExt as _, h_flex, v_flex, Icon, IconName, Sizable as _};
 use gpui_kit_assets::IconName as LucideIcon;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const CARD_HEIGHT: f32 = 92.;
+const GAP: f32 = 4.;
+const STRIDE: f32 = CARD_HEIGHT + GAP;
+
+#[derive(Default)]
+pub(super) struct ListFollow {
+    scroll: ScrollHandle,
+    last: Option<Selection>,
+    motion: Option<Reorder>,
+}
+
+struct Selection {
+    id: String,
+    view: usize,
+    index: usize,
+    updated: i64,
+}
+
+struct Reorder {
+    start: Instant,
+    duration: Duration,
+    from: usize,
+    to: usize,
+    scroll_from: f32,
+    scroll_to: f32,
+    last_scroll: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Frame {
+    from: usize,
+    to: usize,
+    card_top: f32,
+}
+
+impl Frame {
+    // Move the gap with the selected card. Each crossed row moves just one slot.
+    fn row_shift(self, index: usize) -> f32 {
+        if index > self.to && index <= self.from {
+            -(self.card_top - (index - 1) as f32 * STRIDE).clamp(0., STRIDE)
+        } else if index >= self.from && index < self.to {
+            ((index + 1) as f32 * STRIDE - self.card_top).clamp(0., STRIDE)
+        } else {
+            0.
+        }
+    }
+}
+
+impl Reorder {
+    fn new(from: usize, to: usize, scroll: f32, height: f32, now: Instant) -> Self {
+        let top = to as f32 * STRIDE;
+        let scroll_to = if top < scroll {
+            top
+        } else if top + CARD_HEIGHT > scroll + height {
+            (top + CARD_HEIGHT - height).min(top)
+        } else {
+            scroll
+        };
+        let rows = from.abs_diff(to) as f32;
+        Self {
+            start: now,
+            duration: Duration::from_millis((460. + 65. * rows.sqrt()).min(920.) as u64),
+            from,
+            to,
+            scroll_from: scroll,
+            scroll_to,
+            last_scroll: scroll,
+        }
+    }
+
+    fn sample(&self, t: f32) -> (Frame, f32) {
+        // One clock for the viewport and the card, with zero velocity at both ends.
+        let u = t * t * (3. - 2. * t);
+        let card_top = (self.from as f32 * (1. - u) + self.to as f32 * u) * STRIDE;
+        let scroll = self.scroll_from * (1. - u) + self.scroll_to * u;
+        (Frame { from: self.from, to: self.to, card_top }, scroll)
+    }
+}
+
+impl ListFollow {
+    pub(super) fn reset(&mut self) {
+        self.last = None;
+        self.motion = None;
+    }
+
+    fn update(&mut self, current: Option<Selection>, reduce_motion: bool) -> Option<Frame> {
+        let previous = std::mem::replace(&mut self.last, current);
+        let now = Instant::now();
+        let mut offset = self.scroll.offset();
+        let scroll = f32::from(-offset.y);
+        let height = f32::from(self.scroll.bounds().size.height);
+        match (previous, self.last.as_ref()) {
+            (Some(old), Some(new)) if old.id == new.id && old.view == new.view => {
+                if old.index != new.index {
+                    // Only follow an edited note, never a row displaced by other notes.
+                    self.motion = (old.updated != new.updated && height > 0.)
+                        .then(|| Reorder::new(old.index, new.index, scroll, height, now));
+                }
+            }
+            _ => self.motion = None,
+        }
+
+        let motion = self.motion.as_mut()?;
+        // Scrollbar dragging or trackpad input takes precedence over automatic motion.
+        if (scroll - motion.last_scroll).abs() > 0.5 {
+            self.motion = None;
+            return None;
+        }
+        let t = if reduce_motion {
+            1.
+        } else {
+            (now.duration_since(motion.start).as_secs_f32() / motion.duration.as_secs_f32()).min(1.)
+        };
+        let (frame, top) = motion.sample(t);
+        motion.last_scroll = top.clamp(0., f32::from(self.scroll.max_offset().y));
+        offset.y = px(-motion.last_scroll);
+        self.scroll.set_offset(offset);
+        if t >= 1. {
+            self.motion = None;
+            return None;
+        }
+        Some(frame)
+    }
+}
 
 impl MyNoteApp {
-    pub(super) fn render_note_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_note_list(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let list = self.filtered_notes(cx);
         let active_id = self.active_note.as_ref().map(|n| n.id.clone());
         let count_label = if list.is_empty() {
@@ -29,6 +158,19 @@ impl MyNoteApp {
         let active_idx = active_id
             .as_deref()
             .and_then(|aid| list.iter().position(|n| n.id == aid));
+
+        let frame = self.note_list_follow.update(
+            active_idx.map(|index| Selection {
+                id: list[index].id.clone(),
+                view: self.view_switch_seq,
+                index,
+                updated: list[index].updated,
+            }),
+            cx.reduce_motion(),
+        );
+        if frame.is_some() {
+            window.request_animation_frame();
+        }
 
         let active_bar_color = active_idx
             .and_then(|i| list.get(i))
@@ -43,14 +185,13 @@ impl MyNoteApp {
             })
             .unwrap_or_else(t::amber);
 
-        // Continuous physics spring selection backdrop + inset amber indicator (92px card + 4px gap = 96px stride)
         let sliding_indicator: Option<AnyElement> = active_idx.map(|curr| {
-            let to_y = (curr as f32) * 96.0_f32;
-            div()
+            let to_y = curr as f32 * STRIDE;
+            let indicator = div()
                 .absolute()
                 .left(px(8.))
                 .right(px(16.))
-                .h(px(92.))
+                .h(px(CARD_HEIGHT))
                 .pl(px(5.))
                 .rounded(px(8.))
                 .bg(t::bg3())
@@ -62,7 +203,11 @@ impl MyNoteApp {
                         .h(px(32.))
                         .rounded(px(2.))
                         .bg(active_bar_color),
-                )
+                );
+            if let Some(frame) = frame {
+                return indicator.top(px(frame.card_top)).into_any_element();
+            }
+            indicator
                 .with_spring(
                     "note-active-spring",
                     SpringAnimation::new(SpringConfig::new(420.0, 38.0, 1.0))
@@ -73,10 +218,28 @@ impl MyNoteApp {
                 .into_any_element()
         });
 
+        let (background, foreground) = if frame.is_some() {
+            (None, sliding_indicator)
+        } else {
+            (sliding_indicator, None)
+        };
+        // Keep the scroll extent stable without laying out every off-screen card each frame.
+        let scroll = &self.note_list_follow.scroll;
+        let visible = if frame.is_some() {
+            let top = f32::from(-scroll.offset().y);
+            let bottom = top + f32::from(scroll.bounds().size.height);
+            let start = ((top / STRIDE) as usize).saturating_sub(2).min(list.len());
+            let end = ((bottom / STRIDE).ceil() as usize + 2).min(list.len());
+            start..end
+        } else {
+            0..list.len()
+        };
+        let mut moving_card = None;
         let items: Vec<AnyElement> = list
             .iter()
             .enumerate()
-            .map(|(idx, n)| {
+            .filter(|(idx, _)| visible.contains(idx) || Some(*idx) == active_idx)
+            .filter_map(|(idx, n)| {
                 let id = n.id.clone();
                 let is_active = active_id.as_deref() == Some(n.id.as_str());
                 let is_just_created = self.last_created_id.as_deref() == Some(n.id.as_str());
@@ -95,7 +258,7 @@ impl MyNoteApp {
 
                 let card = h_flex()
                     .id(("note-item", idx))
-                    .h(px(92.))
+                    .h(px(CARD_HEIGHT))
                     .w_full()
                     .flex_shrink_0()
                     .pl(px(8.))
@@ -233,7 +396,7 @@ impl MyNoteApp {
                                         if is_unlocked {
                                             "已临时解锁 · 编辑将自动加密保存".to_string()
                                         } else {
-                                            "已加密笔记 · 点击输入密码解锁".to_string()
+                                            "已加密笔记".to_string()
                                         }
                                     } else if n.snippet.is_empty() {
                                         "空白笔记".to_string()
@@ -339,7 +502,29 @@ impl MyNoteApp {
                             ),
                     );
 
-                if is_just_created {
+                if let Some(frame) = frame {
+                    if is_active {
+                        // Keep a slot in the layout, painting the moving card above its neighbors.
+                        moving_card = Some(
+                            div()
+                                .absolute()
+                                .left(px(8.))
+                                .right(px(16.))
+                                .top(px(frame.card_top))
+                                .h(px(CARD_HEIGHT))
+                                .occlude()
+                                .child(card),
+                        );
+                        return visible.contains(&idx).then(|| {
+                            div().flex_shrink_0().h(px(CARD_HEIGHT)).into_any_element()
+                        });
+                    }
+                    let shift = frame.row_shift(idx);
+                    if shift != 0. {
+                        return Some(card.relative().top(px(shift)).into_any_element());
+                    }
+                }
+                Some(if is_just_created {
                     let create_anim_id: SharedString = format!("new-card-{}", n.id).into();
                     card.with_animation(
                         create_anim_id,
@@ -349,7 +534,7 @@ impl MyNoteApp {
                     .into_any_element()
                 } else {
                     card.into_any_element()
-                }
+                })
             })
             .collect();
 
@@ -424,27 +609,13 @@ impl MyNoteApp {
                             .gap(px(7.))
                             .items_center()
                             .rounded(px(10.))
-                            .bg(if search_focused { t::bg2() } else { t::bg0() })
+                            .bg(t::bg0())
                             .border_1()
-                            .border_color(if search_focused {
-                                t::amber().opacity(0.75)
-                            } else if has_query {
-                                t::line2()
-                            } else {
-                                t::line()
-                            })
+                            .border_color(if has_query { t::line2() } else { t::line() })
                             .when(!search_focused, |s| {
                                 s.hover(|h| h.bg(t::bg2()).border_color(t::line2()))
                             })
-                            .when(search_focused, |s| {
-                                s.shadow(vec![gpui::BoxShadow {
-                                    color: gpui::rgba(0xe3b25f26).into(),
-                                    offset: gpui::point(px(0.), px(0.)),
-                                    blur_radius: px(10.),
-                                    spread_radius: px(1.),
-                                    inset: false,
-                                }])
-                            })
+                            .when(search_focused, super::helpers::input_focus)
                             .cursor_text()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -531,16 +702,25 @@ impl MyNoteApp {
                     .flex_1()
                     .min_h(px(0.))
                     .w_full()
-                    .overflow_y_scrollbar()
+                    .overflow_y_scroll()
+                    .lock_scroll_axis()
+                    .track_scroll(&self.note_list_follow.scroll)
+                    .on_scroll(cx.listener(|this, _, _, cx| {
+                        if this.note_list_follow.motion.take().is_some() {
+                            cx.notify();
+                        }
+                    }))
                     .child(
                         v_flex()
                             .relative()
+                            .flex_shrink_0()
                             .w_full()
-                            .gap(px(4.))
+                            .gap(px(GAP))
                             .pl(px(8.))
                             .pr(px(16.))
-                            .pb(px(24.))
-                            .children(sliding_indicator)
+                            .pt(px(visible.start as f32 * STRIDE))
+                            .pb(px(24. + (list.len() - visible.end) as f32 * STRIDE))
+                            .children(background)
                             .when(items.is_empty(), |s| {
                                 s.child(
                                     v_flex()
@@ -572,13 +752,50 @@ impl MyNoteApp {
                                 )
                             })
                             .children(items)
+                            .children(foreground)
+                            .children(moving_card)
                             .with_animation(
                                 list_anim_id,
                                 Animation::new(Duration::from_millis(180))
                                     .with_easing(ease_out_cubic),
                                 |el, d| el.opacity(0.35 + 0.65 * d),
                             ),
-                    ),
+                    )
+                    .vertical_scrollbar(&self.note_list_follow.scroll),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edited_card_stays_in_view_on_the_way_to_the_top() {
+        for to in [0, 2] {
+            let motion = Reorder::new(25, to, 22. * STRIDE, 480., Instant::now());
+            let mut previous = motion.scroll_from;
+            for step in 0..=100 {
+                let (frame, scroll) = motion.sample(step as f32 / 100.);
+                let y = frame.card_top - scroll;
+                assert!((0.0..=480. - CARD_HEIGHT).contains(&y));
+                assert!(scroll <= previous);
+                previous = scroll;
+            }
+            assert_eq!(previous, to as f32 * STRIDE);
+        }
+    }
+
+    #[test]
+    fn visible_destination_does_not_scroll_and_only_crossed_rows_move() {
+        let motion = Reorder::new(6, 3, 2. * STRIDE, 500., Instant::now());
+        assert_eq!(motion.scroll_to, motion.scroll_from);
+        let (start, _) = motion.sample(0.);
+        let (end, _) = motion.sample(1.);
+        for row in 0..9 {
+            let shift = if (4..=6).contains(&row) { -STRIDE } else { 0. };
+            assert_eq!(start.row_shift(row), shift);
+            assert_eq!(end.row_shift(row), 0.);
+        }
     }
 }
