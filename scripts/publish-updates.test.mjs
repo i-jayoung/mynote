@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, createPublicKey, verify } from "node:crypto";
-import { prepare, publicKey, publish, pruneKeys } from "./publish-updates.mjs";
+import { prepare, publicKey, publish, pruneKeys, verifyLive } from "./publish-updates.mjs";
 
 const {privateKey:key}=generateKeyPairSync("ed25519");
 const make=v=>prepare(v,"更新说明",file=>Buffer.from(file),key);
@@ -49,4 +49,26 @@ test("failed upload leaves the old release and its history intact",()=>{
 test("retention ignores unrelated and future objects",()=>{
   assert.deepEqual(pruneKeys(["backup/0.1.0/manifest.json","desktop/../manifest.json","desktop/1.0.5/manifest.json","desktop/0.1.0/other.md"],"1.0.1"),[]);
   for(const v of ["0.01.0","v1.0.0","1.0.0-rc.1","99.0.0","../test"]) assert.throws(()=>make(v));
+});
+
+test("repeating a successful release checks every object without rewriting it",()=>{
+  const store=memoryStore();
+  const release=make("0.3.13");
+  publish(store,release,key);
+  const writes=[];
+  publish({...store,put:k=>writes.push(k)},release,key);
+  assert.deepEqual(writes,[]);
+  store.objects.set([...release.packages.keys()][0],Buffer.from("partial"));
+  assert.throws(()=>publish(store,release,key),/Remote content differs/);
+});
+
+test("live checks reject an old pointer, wrong key, or a changed installer",()=>{
+  const release=make("0.3.13");
+  const read=path=>path==="latest.json"?release.envelope:release.packages.get("desktop/"+path);
+  verifyLive("0.3.13",publicKey(key),read);
+  assert.throws(()=>verifyLive("0.3.14",publicKey(key),read),/version/);
+  const other=generateKeyPairSync("ed25519").privateKey;
+  assert.throws(()=>verifyLive("0.3.13",publicKey(other),read),/signature/);
+  assert.throws(()=>verifyLive("0.3.13",publicKey(key),path=>
+    path.endsWith("arm64.pkg")?Buffer.alloc(read(path).length):read(path)),/checksum/);
 });
