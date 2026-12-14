@@ -1,0 +1,65 @@
+name: Daily desktop packages
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Packages to build
+        type: choice
+        options: [both, macos-arm64, windows-x64]
+        default: both
+      intel_host:
+        description: Cross-build Apple Silicon on Intel when ARM runners are busy
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  MYNOTE_UPDATE_PUBLIC_KEY: ${{ vars.MYNOTE_UPDATE_PUBLIC_KEY }}
+
+jobs:
+  macos:
+    if: inputs.platform != 'windows-x64'
+    runs-on: ${{ inputs.intel_host && 'macos-15-intel' || 'macos-15' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: arm64
+      - run: bash scripts/build-macos.sh arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mynote-macos-arm64
+          if-no-files-found: error
+          path: dist/MyNote-*-macos-arm64*
+
+  windows:
+    if: inputs.platform != 'macos-arm64'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP 'inno.exe'
+          $dir = Join-Path $env:RUNNER_TEMP 'inno'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $setup
+          if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0') {
+            throw 'Inno Setup checksum mismatch'
+          }
+          $installer = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=`"$dir`"" -PassThru -Wait -WindowStyle Hidden
+          if ($installer.ExitCode -or !(Test-Path "$dir/Languages/ChineseSimplified.isl")) { throw 'Inno Setup installation failed' }
+          "ISCC_PATH=$dir/ISCC.exe" >> $env:GITHUB_ENV
+      - shell: pwsh
+        run: ./scripts/Build-Windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mynote-windows-x64
+          if-no-files-found: error
+          path: dist/MyNote-*-windows-x64*
