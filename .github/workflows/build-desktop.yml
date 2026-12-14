@@ -2,6 +2,11 @@ name: Build Desktop Installers
 
 on:
   workflow_dispatch:
+    inputs:
+      intel_host:
+        description: Build Apple Silicon on an Intel Mac when ARM runners are busy
+        type: boolean
+        default: true
   push:
     tags:
       - "v*"
@@ -12,7 +17,7 @@ env:
 jobs:
   macos:
     name: macOS (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ inputs.intel_host && 'macos-15-intel' || matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
@@ -24,9 +29,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install Apple Silicon target for cross-build
+        if: inputs.intel_host && matrix.arch == 'arm64'
+        run: rustup target add aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
       - name: Build macOS .pkg installer
-        run: bash scripts/build-macos.sh
+        run: bash scripts/build-macos.sh "${{ matrix.arch }}"
       - uses: actions/upload-artifact@v4
         with:
           name: mynote-macos-${{ matrix.arch }}

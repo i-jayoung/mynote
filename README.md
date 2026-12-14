@@ -6,9 +6,9 @@
 
 **已有 v0.3.10 或更高版本**，点击左下角版本号，选择「检查更新」。也可以从「设置 → 关于与更新」进入。这里能开启自动检查、自动下载和 Windows 退出时安装。用户不需要安装编译工具或下载源码。
 
-**首次安装或从更早版本升级**，请选择对应的 v0.4.3 安装包。
+**首次安装或从更早版本升级**，请选择对应的 v0.4.0 安装包。安装后可通过「检查更新」获取已发布的新版本。
 
-[Windows x64 安装向导](https://mynote.demoo.org/v1/updates/0.4.3/MyNote-0.4.3-windows-x64-Setup.exe) · [Mac Apple Silicon](https://mynote.demoo.org/v1/updates/0.4.3/MyNote-0.4.3-macos-arm64.pkg) · [Mac Intel](https://mynote.demoo.org/v1/updates/0.4.3/MyNote-0.4.3-macos-x86_64.pkg)
+[Windows x64 安装向导](https://mynote.demoo.org/v1/updates/0.4.0/MyNote-0.4.0-windows-x64-Setup.exe) · [Mac Apple Silicon](https://mynote.demoo.org/v1/updates/0.4.0/MyNote-0.4.0-macos-arm64.pkg) · [Mac Intel](https://mynote.demoo.org/v1/updates/0.4.0/MyNote-0.4.0-macos-x86_64.pkg)
 
 更新清单使用 Ed25519 签名。本版安装包尚无 Windows 代码签名和 Apple 签名、公证。详见[安装步骤](#安装桌面版)和[更新说明与故障排查](docs/UPDATES.md)。
 
@@ -111,7 +111,7 @@
 
 ## 开发与发布
 
-维护者推送版本标签后，GitHub Actions 会构建三个安装包。在发布机运行 `scripts/Release-Desktop.ps1` 即可复用构建结果，签名并上传。只有加上 `-Publish` 才会切换线上版本。详见[从修改代码到用户收到更新](docs/RELEASE.md)。
+维护者可以双击根目录的 `Build-All.cmd`，一次生成包含 Windows、两种 Mac 安装包和离线安装引导的 ZIP。需要 Python 3.11+、Git 和已登录的 GitHub CLI。该操作不推送代码、不发布。正式更新仍由发布机的 `scripts/Release-Desktop.ps1 -Publish` 单独执行。详见[桌面发布指南](docs/RELEASE.md)。
 
 本地开发调试可使用 `cargo run -p mynote`。
 

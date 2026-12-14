@@ -2,6 +2,14 @@
 
 已安装 MyNote 的用户请看[检查更新](UPDATES.md)。以下步骤供维护者在仓库根目录执行。以 `0.3.14` 为示例，请换成实际版本。
 
+## 一键生成离线合集
+
+安装 Python 3.11+、Git 和 GitHub CLI，执行一次 `gh auth login`，确保对本仓库有 Actions 写权限。把改动提交并推送至 `main`，保持工作区干净。在 Windows 双击仓库根目录 `Build-All.cmd`，或在任意开发机运行 `python -I -u scripts/build_all.py`。无需在 Windows 安装 Xcode，也不会上传本机未提交文件、创建标签、读取发布私钥或切换生产。
+
+程序按提交 SHA 查找同一工作流的成功构建，或接续进行中的任务。没有可复用构建时，调用 GitHub Actions 在 Windows 上生成安装向导，并在 Intel Mac 构建 Intel 和 Apple Silicon 两套包。后一套使用 `aarch64-apple-darwin` 目标；通过 `lipo` 检查架构和解包比较，并不代表已在 Apple Silicon 上运行。新任务加 `--native` 可改用两台不同架构的 Mac。标签自动构建始终优先使用原生架构。`python -I -u scripts/build_all.py --tag v0.4.3` 可复用历史版本，旧版工作流沿用当时的主机配置。网络中断后重跑可复用已校验的下载。
+
+产物位于 `dist/MyNote-版本-All-提交前八位-构建编号.zip`，旁边有整包 `.sha256`。先核对来源并完整解压。Windows 用户双击 `Install-Windows.cmd`；Mac 用户双击 `Install-Mac.command`，由其选择芯片架构并校验后打开原生安装向导。也可直接使用对应的 `Setup.exe` 或 `.pkg`。所有安装包都包含桌面应用和 MCP。合集内的校验值只能发现文件损坏，不能替代可信发布者签名。合集不是更新清单，不用于自动更新。
+
 ## 从修改代码到用户收到更新
 
 ### 1. 提交版本并触发打包

@@ -8,7 +8,13 @@ fi
 id="$(cargo pkgid --locked -p mynote)"
 version="${id##*@}"
 display="V${version%%-*}"
-arch="$(uname -m)"
+host="$(uname -m)"
+arch="${1:-$host}"
+case "$arch" in
+  arm64) target=aarch64-apple-darwin ;;
+  x86_64) target=x86_64-apple-darwin ;;
+  *) echo "Unsupported macOS architecture: $arch" >&2; exit 1 ;;
+esac
 mkdir -p target dist
 stage="$(mktemp -d "$PWD/target/pkg.XXXXXXXX")"
 trap 'rm -rf -- "$stage"' EXIT
@@ -18,13 +24,20 @@ rustc --edition=2024 --test scripts/installer_assets.rs -o "$stage/version-tests
 rustc --edition=2024 -O scripts/installer_assets.rs -o "$stage/assets"
 build="$("$stage/assets" "$version" "$stage/MyNote.iconset")"
 cargo test --locked --workspace
-cargo build --locked --release -p mynote -p mynote-mcp
+if [[ "$host" == "$arch" ]]; then
+  cargo build --locked --release -p mynote -p mynote-mcp
+  binaries=target/release
+else
+  export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+  cargo build --locked --release --target "$target" -p mynote -p mynote-mcp
+  binaries="target/$target/release"
+fi
 bundle="$stage/root/Applications/MyNote.app"
 contents="$bundle/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources/docs" "$stage/resources" "$stage/packages"
 for file in mynote mynote-mcp; do
-  lipo "target/release/$file" -verify_arch "$arch"
-  install -m 755 "target/release/$file" "$contents/MacOS/$file"
+  lipo "$binaries/$file" -verify_arch "$arch"
+  install -m 755 "$binaries/$file" "$contents/MacOS/$file"
 done
 cp docs/{SECURITY,SYNC_PROTOCOL,CLOUD_DEPLOYMENT,VALIDATION,API_AND_MCP,V0.4.0}.md "$contents/Resources/docs/"
 iconutil -c icns "$stage/MyNote.iconset" -o "$contents/Resources/MyNote.icns"
