@@ -12,7 +12,26 @@ use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 use walkdir::WalkDir;
 
-const IGNORED_DIRS: &[&str] = &[".mynote", ".git", ".obsidian", "assets", "node_modules"];
+const IGNORED_DIRS: &[&str] = &[
+    ".mynote",
+    ".git",
+    ".obsidian",
+    "assets",
+    "node_modules",
+    "__pycache__",
+];
+
+/// Guard against accidentally scanning huge non-note `.md` files (e.g. dumps/logs).
+const MAX_NOTE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn should_skip_walk_entry(entry: &walkdir::DirEntry) -> bool {
+    let name = entry.file_name().to_string_lossy();
+    if name.starts_with('.') || IGNORED_DIRS.contains(&name.as_ref()) {
+        return true;
+    }
+    // Skip build/cache directories marked with CACHEDIR.TAG (e.g., Rust `target/`).
+    entry.file_type().is_dir() && entry.path().join("CACHEDIR.TAG").is_file()
+}
 
 pub(crate) type EditHistoryEntry = (Option<SystemTime>, u64, i64);
 
@@ -1018,10 +1037,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             for entry in WalkDir::new(&self.root)
                 .min_depth(1)
                 .into_iter()
-                .filter_entry(|e| {
-                    let name = e.file_name().to_string_lossy();
-                    !name.starts_with('.') && !IGNORED_DIRS.contains(&name.as_ref())
-                })
+                .filter_entry(|e| !should_skip_walk_entry(e))
             {
                 let entry = match entry {
                     Ok(e) => e,
@@ -1381,10 +1397,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         WalkDir::new(&self.root)
             .min_depth(1)
             .into_iter()
-            .filter_entry(|e| {
-                let name = e.file_name().to_string_lossy();
-                !name.starts_with('.') && !IGNORED_DIRS.contains(&name.as_ref())
-            })
+            .filter_entry(|e| !should_skip_walk_entry(e))
             .flatten()
             .filter(|entry| {
                 entry.file_type().is_file()
@@ -1461,8 +1474,12 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
     }
 
     fn read_note_file(&self, path: &Path) -> Result<Note> {
-        let raw = fs::read_to_string(path)?;
         let meta = fs::metadata(path)?;
+        anyhow::ensure!(
+            meta.len() <= MAX_NOTE_FILE_BYTES,
+            "笔记文件过大（超过 16 MB），已跳过"
+        );
+        let raw = fs::read_to_string(path)?;
         let mtime = meta
             .modified()
             .ok()
@@ -2261,5 +2278,42 @@ mod tests {
 
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn test_scan_skips_cachedir_pycache_and_oversized_files() {
+        let dir = temp_test_dir("scan_guards");
+        fs::create_dir_all(dir.join("notes")).unwrap();
+        fs::write(dir.join("notes/normal.md"), "# 正常笔记\nhello").unwrap();
+
+        // Build/cache dir marked with CACHEDIR.TAG (e.g., Rust target/) should be skipped
+        fs::create_dir_all(dir.join("target/debug")).unwrap();
+        fs::write(
+            dir.join("target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::write(dir.join("target/debug/readme.md"), "# ignored").unwrap();
+
+        // __pycache__ should be skipped
+        fs::create_dir_all(dir.join("__pycache__")).unwrap();
+        fs::write(dir.join("__pycache__/temp.md"), "# ignored").unwrap();
+
+        // Oversized (> 16 MiB) markdown file should be skipped safely without stalling
+        let big_file = fs::File::create(dir.join("notes/huge.md")).unwrap();
+        big_file.set_len(MAX_NOTE_FILE_BYTES + 1024).unwrap();
+        drop(big_file);
+
+        let vault = Vault::open_existing_plain(dir.clone()).unwrap();
+        let notes = vault.list_notes(&SearchFilter::default()).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].title, "normal");
+
+        let folders = vault.list_folders().unwrap();
+        assert!(folders.iter().any(|f| f.path == "notes"));
+        assert!(!folders.iter().any(|f| f.path.starts_with("target")));
+        assert!(!folders.iter().any(|f| f.path == "__pycache__"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

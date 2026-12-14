@@ -2,25 +2,62 @@
 
 use super::AppBackend;
 use mynote_core::VaultEvent;
-use notify::{Event as FsEvent, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event as FsEvent, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
+
+fn relevant_event_kind(kind: &EventKind) -> bool {
+    !matches!(kind, EventKind::Access(_))
+}
 
 fn relevant_path(root: &std::path::Path, path: &std::path::Path) -> bool {
     let Ok(rel) = path.strip_prefix(root) else {
         return false;
     };
-    !rel.components().any(|c| {
+    if rel.components().any(|c| {
         matches!(
             c.as_os_str().to_str(),
-            Some(".mynote" | ".git" | "node_modules")
+            Some(".mynote" | ".git" | ".obsidian" | "node_modules" | "__pycache__")
         )
-    }) && !rel
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("tmp"))
-        && !rel
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with(".tmp"))
+    }) {
+        return false;
+    }
+    if let Some(name) = rel.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with(".tmp")
+            || lower.starts_with('~')
+            || matches!(
+                lower.as_str(),
+                "desktop.ini" | "thumbs.db" | ".ds_store" | "cachedir.tag"
+            )
+            || lower.ends_with(".sqlite-wal")
+            || lower.ends_with(".sqlite-shm")
+            || lower.ends_with(".sqlite-journal")
+            || lower.ends_with(".db-wal")
+            || lower.ends_with(".db-shm")
+        {
+            return false;
+        }
+    }
+    if let Some(ext) = rel.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "tmp"
+                | "swp"
+                | "swo"
+                | "bak"
+                | "log"
+                | "sqlite"
+                | "db"
+                | "lock"
+                | "part"
+                | "crdownload"
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn spawn_vault_watcher(state: Arc<AppBackend>) {
@@ -54,8 +91,12 @@ pub fn spawn_vault_watcher(state: Arc<AppBackend>) {
             loop {
                 match rx.recv_timeout(Duration::from_millis(120)) {
                     Ok(Ok(ev)) => {
-                        let now_root = state.vault.read().unwrap().root().to_path_buf();
-                        if now_root != current_root || state.vault.read().unwrap().secure() {
+                        if !relevant_event_kind(&ev.kind) {
+                            continue;
+                        }
+                        if let Ok(vault) = state.vault.try_read()
+                            && (vault.root() != current_root || vault.secure())
+                        {
                             break;
                         }
                         for path in ev
@@ -72,8 +113,9 @@ pub fn spawn_vault_watcher(state: Arc<AppBackend>) {
                     }
                     Ok(Err(_)) => {}
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        let now_root = state.vault.read().unwrap().root().to_path_buf();
-                        if now_root != current_root || state.vault.read().unwrap().secure() {
+                        if let Ok(vault) = state.vault.try_read()
+                            && (vault.root() != current_root || vault.secure())
+                        {
                             break;
                         }
                         if let Some(last) = pending_since
@@ -82,11 +124,9 @@ pub fn spawn_vault_watcher(state: Arc<AppBackend>) {
                             pending_since = None;
                             let own_save = changed.len() == 1
                                 && state.is_recent_internal_write(1500)
-                                && state
-                                    .vault
-                                    .read()
-                                    .unwrap()
-                                    .matches_last_write(changed.iter().next().unwrap());
+                                && state.vault.try_read().ok().is_some_and(|v| {
+                                    v.matches_last_write(changed.iter().next().unwrap())
+                                });
                             changed.clear();
                             if !own_save {
                                 state.emit_event(VaultEvent {
@@ -111,7 +151,30 @@ fn watcher_ignores_only_metadata_components() {
     for rel in ["notes/learn.git.md", ".trash/old.md", "notes/新文件.md"] {
         assert!(relevant_path(root, &root.join(rel)));
     }
-    for rel in [".git/HEAD", ".mynote/sync.json", "draft.tmp"] {
-        assert!(!relevant_path(root, &root.join(rel)));
+    for rel in [
+        ".git/HEAD",
+        ".mynote/sync.json",
+        ".obsidian/workspace.json",
+        "__pycache__/mod.pyc",
+        "draft.tmp",
+        ".tmp-save",
+        "~note.md",
+        "desktop.ini",
+        "Thumbs.db",
+        ".DS_Store",
+        "state.sqlite",
+        "state.sqlite-wal",
+        "app.log",
+    ] {
+        assert!(
+            !relevant_path(root, &root.join(rel)),
+            "expected watcher to ignore {rel}"
+        );
     }
+    assert!(!relevant_event_kind(&EventKind::Access(
+        notify::event::AccessKind::Any
+    )));
+    assert!(relevant_event_kind(&EventKind::Modify(
+        notify::event::ModifyKind::Any
+    )));
 }

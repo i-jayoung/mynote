@@ -153,7 +153,6 @@ pub use tray::{
 #[derive(Debug, Clone)]
 pub enum CardToMainAction {
     VaultMutated {
-        note_id: String,
         updated: Option<Box<Note>>,
         immediate_sync: bool,
     },

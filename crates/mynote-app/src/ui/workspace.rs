@@ -349,16 +349,21 @@ impl Workspace {
         Ok(Some(workspace))
     }
 
+    #[cfg(test)]
     pub fn save(&self, vault: &Vault) -> anyhow::Result<()> {
-        let path = Self::path(vault)?;
         let data = zeroize::Zeroizing::new(serde_json::to_vec(self)?);
+        Self::save_bytes(vault, &data)
+    }
+
+    pub fn save_bytes(vault: &Vault, data: &[u8]) -> anyhow::Result<()> {
+        let path = Self::path(vault)?;
         std::fs::create_dir_all(path.parent().unwrap())?;
         if vault.secure() {
             let blob =
-                vault.with_keys(|keys| keys.seal("desktop-workspace", &keys.header.id, &data))?;
+                vault.with_keys(|keys| keys.seal("desktop-workspace", &keys.header.id, data))?;
             mynote_core::secure_vault::atomic(&path, &blob)
         } else {
-            mynote_core::secure_vault::atomic(&path, &data)
+            mynote_core::secure_vault::atomic(&path, data)
         }
     }
 }

@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 fn safe_markdown(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) &&
         path.components().all(|segment| matches!(segment, Component::Normal(name)
-            if !name.to_string_lossy().starts_with('.') && !matches!(name.to_str(), Some("assets"|"node_modules"))))
+            if !name.to_string_lossy().starts_with('.') && !matches!(name.to_str(), Some("assets"|"node_modules"|"__pycache__"))))
 }
 
 impl Vault {
@@ -16,6 +16,7 @@ impl Vault {
         let dir = self.data_dir()?;
         std::fs::create_dir_all(&dir)?;
         let db = Connection::open(dir.join("index.sqlite"))?;
+        let _ = db.busy_timeout(std::time::Duration::from_millis(500));
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS paths(id TEXT PRIMARY KEY, path TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS catalog(id TEXT PRIMARY KEY, summary BLOB NOT NULL);",

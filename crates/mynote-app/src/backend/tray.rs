@@ -65,11 +65,13 @@ pub fn spawn_tray_icon(backend: Arc<AppBackend>) {
                 while let Ok(ev) = menu_rx.try_recv() {
                     match ev.id.0.as_str() {
                         "show" => {
-                            show_current_process_window();
+                            #[cfg(windows)]
+                            win_vis::show_async();
                             let _ = tx.send(TraySignal::ShowWindow);
                         }
                         "capture" => {
-                            show_current_process_window();
+                            #[cfg(windows)]
+                            win_vis::show_async();
                             let _ = tx.send(TraySignal::QuickCapture);
                         }
                         "card" => {
@@ -88,7 +90,8 @@ pub fn spawn_tray_icon(backend: Arc<AppBackend>) {
                         ..
                     } = ev
                     {
-                        show_current_process_window();
+                        #[cfg(windows)]
+                        win_vis::show_async();
                         let _ = tx.send(TraySignal::ShowWindow);
                     }
                 }
@@ -107,7 +110,7 @@ mod win_vis {
         BringWindowToTop, CreateIconFromResourceEx, EnumWindows, GW_OWNER, GWL_EXSTYLE,
         GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowThreadProcessId, HICON, ICON_BIG,
         ICON_SMALL, IsIconic, IsWindow, IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOW,
-        SendMessageW, SetForegroundWindow, SetWindowTextW, ShowWindow, WM_SETICON,
+        SendMessageW, SetForegroundWindow, SetWindowTextW, ShowWindow, ShowWindowAsync, WM_SETICON,
         WS_EX_TOOLWINDOW,
     };
 
@@ -197,6 +200,19 @@ mod win_vis {
         if let Some(hwnd) = get_main_hwnd() {
             unsafe {
                 ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    /// Non-blocking show for background threads (tray icon) to avoid cross-thread
+    /// `SendMessage` deadlocks with the UI message pump; the UI thread finishes focus activation.
+    pub fn show_async() {
+        if let Some(hwnd) = get_main_hwnd() {
+            unsafe {
+                ShowWindowAsync(hwnd, SW_SHOW);
+                if IsIconic(hwnd) != 0 {
+                    ShowWindowAsync(hwnd, SW_RESTORE);
+                }
             }
         }
     }

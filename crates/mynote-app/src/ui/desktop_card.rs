@@ -299,44 +299,73 @@ impl DesktopCardManager {
     }
 
     /// Restores persisted desktop cards from `AppConfig` on startup (or after vault unlock).
+    /// Validates note IDs off the UI thread so startup and unlock never block rendering.
     pub fn restore_persisted(backend: Arc<AppBackend>, cx: &mut App) {
         Self::init(cx);
-        if backend.vault.read().unwrap().locked() {
+        let Ok(vault_locked) = backend.vault.try_read().map(|v| v.locked()) else {
+            return;
+        };
+        if vault_locked {
             return;
         }
         Self::retry_drafts(&backend, cx);
-        let saved = {
+        let (root, saved) = {
             let cfg = backend.config.read().unwrap();
-            cfg.desktop_cards.clone()
+            (cfg.vault_path.clone(), cfg.desktop_cards.clone())
         };
         if saved.is_empty() {
             return;
         }
-        let mut valid_ids = HashSet::new();
-        {
-            let vault = backend.vault.read().unwrap();
-            for st in &saved {
-                if vault.get_note(&st.note_id).is_ok() {
-                    valid_ids.insert(st.note_id.clone());
+        let check_backend = backend.clone();
+        let check_root = root.clone();
+        let check_saved = saved.clone();
+        cx.spawn(async move |cx| {
+            let valid_ids = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut ids = HashSet::new();
+                    let Ok(vault) = check_backend.vault.read() else {
+                        return ids;
+                    };
+                    if vault.root() != check_root || vault.locked() {
+                        return ids;
+                    }
+                    for st in &check_saved {
+                        if vault.get_note(&st.note_id).is_ok() {
+                            ids.insert(st.note_id.clone());
+                        }
+                    }
+                    ids
+                })
+                .await;
+            cx.update(|cx| {
+                let still_same_root = backend
+                    .vault
+                    .try_read()
+                    .ok()
+                    .is_some_and(|v| v.root() == root && !v.locked());
+                if !still_same_root {
+                    return;
                 }
-            }
-        }
-        for st in saved {
-            if !valid_ids.contains(&st.note_id) {
-                continue;
-            }
-            if Self::is_note_open(&st.note_id, cx) {
-                continue;
-            }
-            Self::open_or_focus_note(
-                backend.clone(),
-                Some(st.note_id.clone()),
-                Some(st),
-                false,
-                cx,
-            );
-        }
-        Self::persist_all(&backend, cx);
+                for st in saved {
+                    if !valid_ids.contains(&st.note_id) {
+                        continue;
+                    }
+                    if Self::is_note_open(&st.note_id, cx) {
+                        continue;
+                    }
+                    Self::open_or_focus_note(
+                        backend.clone(),
+                        Some(st.note_id.clone()),
+                        Some(st),
+                        false,
+                        cx,
+                    );
+                }
+                Self::persist_all(&backend, cx);
+            });
+        })
+        .detach();
     }
 
     fn retry_drafts(backend: &AppBackend, cx: &mut App) {
@@ -346,11 +375,10 @@ impl DesktopCardManager {
         }
         let mut vault = backend.vault.write().unwrap();
         mgr.pending_drafts.retain(|draft| {
-            let Ok(note) = draft.restore(&mut vault) else {
+            if draft.restore(&mut vault).is_err() {
                 return true;
-            };
+            }
             let _ = backend.card_action_tx.send(CardToMainAction::VaultMutated {
-                note_id: note.id,
                 updated: None,
                 immediate_sync: true,
             });
@@ -2037,7 +2065,6 @@ impl DesktopCardView {
                                 card.backend
                                     .card_action_tx
                                     .send(CardToMainAction::VaultMutated {
-                                        note_id: created.id.clone(),
                                         updated: Some(Box::new(created)),
                                         immediate_sync: true,
                                     });
@@ -2176,7 +2203,6 @@ impl DesktopCardView {
                             .backend
                             .card_action_tx
                             .send(CardToMainAction::VaultMutated {
-                                note_id,
                                 updated: Some(Box::new(updated)),
                                 immediate_sync: false,
                             });
@@ -2245,7 +2271,6 @@ impl DesktopCardView {
             .backend
             .card_action_tx
             .send(CardToMainAction::VaultMutated {
-                note_id: created.id.clone(),
                 updated: Some(Box::new(created.clone())),
                 immediate_sync: true,
             });
@@ -2368,7 +2393,6 @@ impl DesktopCardView {
                         .backend
                         .card_action_tx
                         .send(CardToMainAction::VaultMutated {
-                            note_id,
                             updated: Some(Box::new(updated)),
                             immediate_sync: false,
                         });
@@ -2593,7 +2617,6 @@ impl DesktopCardView {
                     .backend
                     .card_action_tx
                     .send(CardToMainAction::VaultMutated {
-                        note_id: nid,
                         updated: None,
                         immediate_sync: true,
                     });
@@ -2653,7 +2676,6 @@ impl DesktopCardView {
                     .backend
                     .card_action_tx
                     .send(CardToMainAction::VaultMutated {
-                        note_id: nid,
                         updated: None,
                         immediate_sync: false,
                     });
@@ -2698,7 +2720,6 @@ impl DesktopCardView {
             .backend
             .card_action_tx
             .send(CardToMainAction::VaultMutated {
-                note_id: nid,
                 updated: None,
                 immediate_sync: false,
             });
@@ -2771,7 +2792,6 @@ impl DesktopCardView {
                     .backend
                     .card_action_tx
                     .send(CardToMainAction::VaultMutated {
-                        note_id: nid,
                         updated: None,
                         immediate_sync: true,
                     });

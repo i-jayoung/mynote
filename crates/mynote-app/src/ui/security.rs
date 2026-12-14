@@ -546,48 +546,56 @@ impl MyNoteApp {
                         if result.refresh {
                             self.guard.locked = self.backend.vault.read().unwrap().locked();
                             if !self.guard.locked {
-                                super::desktop_card::DesktopCardManager::restore_persisted(
-                                    self.backend.clone(),
-                                    cx,
-                                );
-                                self.refresh_vault_data(cx);
-                                if unlocked && !result.switched && !self.saving {
-                                    self.restore_workspace(window, cx);
-                                } else if !self.saving
-                                    && self.save_inflight.is_none()
-                                    && self.active_note.is_some()
-                                {
-                                    let id = self.active_note.as_ref().map(|n| n.id.clone());
-                                    let pool = if self.is_trash_view() {
-                                        &self.trash_notes
-                                    } else {
-                                        &self.notes
-                                    };
-                                    let target = id
-                                        .clone()
-                                        .filter(|i| pool.iter().any(|n| &n.id == i))
-                                        .or_else(|| pool.first().map(|n| n.id.clone()));
-                                    // Only reload the editor if the active note itself changed or disappeared,
-                                    // so syncing another note never resets the user's cursor or selection!
-                                    let need_reload = match (&target, &self.active_note) {
-                                        (Some(tid), Some(cur)) if tid == &cur.id => {
-                                            let v = self.backend.vault.read().unwrap();
-                                            let fresh = if self.is_trash_view() {
-                                                v.get_trash_note(tid)
-                                            } else {
-                                                v.get_note(tid)
-                                            };
-                                            fresh.map_or(true, |n| {
-                                                n.updated != cur.updated
-                                                    || n.rel_path != cur.rel_path
-                                                    || n.encrypted != cur.encrypted
-                                            })
+                                if unlocked || logged_in {
+                                    super::desktop_card::DesktopCardManager::restore_persisted(
+                                        self.backend.clone(),
+                                        cx,
+                                    );
+                                }
+                                if sync && !unlocked && !result.switched {
+                                    // Run cloud sync vault rescan + search index rebuild off the UI thread
+                                    // so syncing never freezes typing or triggers "Not Responding".
+                                    self.refresh_vault_async(true, window, cx);
+                                } else {
+                                    self.refresh_vault_data(cx);
+                                    if unlocked && !result.switched && !self.saving {
+                                        self.restore_workspace(window, cx);
+                                    } else if !self.saving
+                                        && self.save_inflight.is_none()
+                                        && self.active_note.is_some()
+                                    {
+                                        let id = self.active_note.as_ref().map(|n| n.id.clone());
+                                        let pool = if self.is_trash_view() {
+                                            &self.trash_notes
+                                        } else {
+                                            &self.notes
+                                        };
+                                        let target = id
+                                            .clone()
+                                            .filter(|i| pool.iter().any(|n| &n.id == i))
+                                            .or_else(|| pool.first().map(|n| n.id.clone()));
+                                        // Only reload the editor if the active note itself changed or disappeared,
+                                        // so syncing another note never resets the user's cursor or selection!
+                                        let need_reload = match (&target, &self.active_note) {
+                                            (Some(tid), Some(cur)) if tid == &cur.id => {
+                                                let v = self.backend.vault.read().unwrap();
+                                                let fresh = if self.is_trash_view() {
+                                                    v.get_trash_note(tid)
+                                                } else {
+                                                    v.get_note(tid)
+                                                };
+                                                fresh.map_or(true, |n| {
+                                                    n.updated != cur.updated
+                                                        || n.rel_path != cur.rel_path
+                                                        || n.encrypted != cur.encrypted
+                                                })
+                                            }
+                                            (None, None) => false,
+                                            _ => true,
+                                        };
+                                        if need_reload {
+                                            self.passive_select(target, window, cx);
                                         }
-                                        (None, None) => false,
-                                        _ => true,
-                                    };
-                                    if need_reload {
-                                        self.passive_select(target, window, cx);
                                     }
                                 }
                             }
@@ -617,28 +625,7 @@ impl MyNoteApp {
                         if sync {
                             // Pull may have committed locally before a later upload failed.
                             if !self.guard.locked {
-                                self.refresh_vault_data(cx);
-                                if !self.saving
-                                    && let Some(id) =
-                                        self.active_note.as_ref().map(|n| n.id.clone())
-                                {
-                                    let changed = self.active_note.as_ref().is_some_and(|old| {
-                                        let v = self.backend.vault.read().unwrap();
-                                        let fresh = if self.is_trash_view() {
-                                            v.get_trash_note(&id)
-                                        } else {
-                                            v.get_note(&id)
-                                        };
-                                        fresh.map_or(true, |n| {
-                                            n.updated != old.updated
-                                                || n.rel_path != old.rel_path
-                                                || n.encrypted != old.encrypted
-                                        })
-                                    });
-                                    if changed {
-                                        self.select_note(Some(id), window, cx);
-                                    }
-                                }
+                                self.refresh_vault_async(true, window, cx);
                             }
                             self.guard.status = format!("同步失败 · {e}");
                             self.guard.failures = (self.guard.failures + 1).min(5);

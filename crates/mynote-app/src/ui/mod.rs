@@ -173,6 +173,7 @@ pub struct MyNoteApp {
     tab_ui: tabs::TabUi,
     search: search::Index,
     catalog_job: Option<Task<()>>,
+    refresh_job: Option<Task<()>>,
     catalog_edits: HashSet<String>,
     save_failed: bool,
     history: Option<history::History>,
@@ -709,7 +710,7 @@ impl MyNoteApp {
                             cx.notify();
                         }
                         if !cfg!(test) {
-                            this.remember_window(window);
+                            this.remember_window(window, cx);
                         }
                         this.checkpoint_workspace(false, cx);
                         if this.backup.blocked() {
@@ -762,7 +763,6 @@ impl MyNoteApp {
                         for act in card_actions {
                             match act {
                                 CardToMainAction::VaultMutated {
-                                    note_id,
                                     updated,
                                     immediate_sync,
                                 } => {
@@ -825,13 +825,7 @@ impl MyNoteApp {
                                         false
                                     };
                                     if !fast_patched {
-                                        this.refresh_vault_data(cx);
-                                        if !this.saving
-                                            && this.active_note.as_ref().map(|n| n.id.as_str())
-                                                == Some(note_id.as_str())
-                                        {
-                                            this.select_note(Some(note_id), window, cx);
-                                        }
+                                        this.refresh_vault_async(true, window, cx);
                                     }
                                 }
                                 CardToMainAction::CardRegistryChanged => {
@@ -839,114 +833,13 @@ impl MyNoteApp {
                                 }
                             }
                         }
+                        let mut need_async_refresh = false;
                         for ev in ext_events {
                             let src = ev.source.as_deref().unwrap_or("");
                             if src == "api" || src == "mcp" || src == "fs" {
                                 desktop_card::DesktopCardManager::sync_from_vault_event(&ev, cx);
                                 this.guard.local_change(&this.config, true);
-                                this.refresh_vault_data(cx);
-                                // Reload active note if modified externally and user is not mid-edit
-                                if !this.saving
-                                    && let Some(active_id) =
-                                        this.active_note.as_ref().map(|n| n.id.clone())
-                                {
-                                    let in_trash = this.is_trash_view();
-                                    let fetched = {
-                                        let v = this.backend.vault.read().unwrap();
-                                        if in_trash {
-                                            v.get_trash_note(&active_id)
-                                        } else {
-                                            v.get_note(&active_id)
-                                        }
-                                    };
-                                    match fetched {
-                                        Ok(fresh) => {
-                                            let fresh = if fresh.encrypted {
-                                                if let Some(pwd) =
-                                                    this.backend.unlocked_password(&active_id)
-                                                {
-                                                    match this
-                                                        .backend
-                                                        .vault
-                                                        .read()
-                                                        .unwrap()
-                                                        .decrypt_note_content(
-                                                            &active_id, &pwd, in_trash,
-                                                        ) {
-                                                        Ok(dec) => dec,
-                                                        Err(_) => {
-                                                            this.backend.remove_unlocked_password(
-                                                                &active_id,
-                                                            );
-                                                            fresh
-                                                        }
-                                                    }
-                                                } else {
-                                                    fresh
-                                                }
-                                            } else {
-                                                fresh
-                                            };
-                                            let changed = this
-                                                .active_note
-                                                .as_ref()
-                                                .map(|cur| {
-                                                    cur.body != fresh.body
-                                                        || cur.title != fresh.title
-                                                        || cur.pinned != fresh.pinned
-                                                        || cur.updated != fresh.updated
-                                                        || cur.rel_path != fresh.rel_path
-                                                        || cur.tags != fresh.tags
-                                                        || cur.folder != fresh.folder
-                                                        || cur.encrypted != fresh.encrypted
-                                                })
-                                                .unwrap_or(true);
-                                            if changed {
-                                                let body_for_ui = if fresh.encrypted
-                                                    && !this.backend.is_note_unlocked(&active_id)
-                                                {
-                                                    String::new()
-                                                } else {
-                                                    if fresh.encrypted {
-                                                        this.backend.cache_decrypted_body(
-                                                            &active_id,
-                                                            fresh.updated,
-                                                            fresh.body.clone(),
-                                                        );
-                                                    }
-                                                    fresh.body.clone()
-                                                };
-                                                let new_hash =
-                                                    compute_content_hash(&fresh.id, &body_for_ui);
-                                                this.suppress_editor_events = true;
-                                                this.title_input.update(cx, |s, cx| {
-                                                    s.set_value(fresh.title.clone(), window, cx)
-                                                });
-                                                if this.mode != EditorMode::Preview {
-                                                    this.body_input.update(cx, |s, cx| {
-                                                        s.set_value(body_for_ui, window, cx)
-                                                    });
-                                                    this.body_input_synced_hash = new_hash;
-                                                } else {
-                                                    this.body_input_synced_hash = 0;
-                                                }
-                                                this.suppress_editor_events = false;
-                                                this.active_note_base = Some(fresh.clone());
-                                                this.active_note = Some(fresh);
-                                                this.sync_preview_and_stats(false, cx);
-                                            }
-                                        }
-                                        Err(_) => {
-                                            // Active note was deleted externally; reselect cleanly.
-                                            this.backend.remove_unlocked_password(&active_id);
-                                            let next = this
-                                                .filtered_notes(cx)
-                                                .first()
-                                                .map(|n| n.id.clone());
-                                            this.passive_select(next, window, cx);
-                                        }
-                                    }
-                                }
+                                need_async_refresh = true;
                                 if (src == "api" || src == "mcp")
                                     && ev.kind == "created"
                                     && let Some(title) = ev.title
@@ -962,6 +855,9 @@ impl MyNoteApp {
                                     );
                                 }
                             }
+                        }
+                        if need_async_refresh {
+                            this.refresh_vault_async(true, window, cx);
                         }
                         cx.notify();
                     });
@@ -995,6 +891,7 @@ impl MyNoteApp {
             tab_ui: Default::default(),
             search: Default::default(),
             catalog_job: None,
+            refresh_job: None,
             catalog_edits: HashSet::new(),
             save_failed: false,
             history: None,
@@ -1146,30 +1043,39 @@ impl MyNoteApp {
         let cold = self.notes.is_empty();
         self.catalog_edits.clear();
         let root = self.config.vault_path.clone();
+        let scan_root = root.clone();
         self.catalog_job = Some(cx.spawn_in(window, async move |weak, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let vault = mynote_core::Vault::open_existing_plain(root)?;
-                    let mut index = search::Index::default();
-                    let notes = vault
-                        .list_with_visitor(&SearchFilter::default(), |note| index.update(note))?;
-                    let _ = vault.index_catalog(&notes);
-                    Ok::<_, anyhow::Error>((
-                        notes,
-                        index,
-                        vault.list_folders()?,
-                        vault.list_trash()?,
-                    ))
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        let vault = mynote_core::Vault::open_existing_plain(scan_root)?;
+                        let mut index = search::Index::default();
+                        let notes = vault.list_with_visitor(&SearchFilter::default(), |note| {
+                            index.update(note)
+                        })?;
+                        let _ = vault.index_catalog(&notes);
+                        Ok::<_, anyhow::Error>((
+                            notes,
+                            index,
+                            vault.list_folders()?,
+                            vault.list_trash()?,
+                        ))
+                    })) {
+                        Ok(res) => res,
+                        Err(_) => Err(anyhow::anyhow!("索引线程异常中断")),
+                    }
                 })
                 .await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.catalog_job = None;
-                if this.guard.locked {
+                if this.guard.locked || this.config.vault_path != root {
+                    cx.notify();
                     return;
                 }
                 let Ok((mut notes, mut index, folders, trash)) = result else {
                     this.show_toast("无法刷新索引，请检查笔记库读取权限", false, cx);
+                    cx.notify();
                     return;
                 };
                 // Saves committed during the scan take precedence over its snapshot.
@@ -1210,8 +1116,198 @@ impl MyNoteApp {
         }));
     }
 
+    /// Refreshes vault notes, folders, trash, search index, and optionally reloads the
+    /// active note completely off the UI thread so external file changes and cloud sync
+    /// completions never block the UI thread or trigger "Not Responding".
+    pub(super) fn refresh_vault_async(
+        &mut self,
+        reload_active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.guard.locked {
+            return;
+        }
+        let backend = self.backend.clone();
+        let root = self.config.vault_path.clone();
+        let scan_root = root.clone();
+        let active_id = if reload_active && !self.saving && self.save_inflight.is_none() {
+            self.active_note.as_ref().map(|n| n.id.clone())
+        } else {
+            None
+        };
+        let check_active_id = active_id.clone();
+        let in_trash = self.is_trash_view();
+
+        self.refresh_job = Some(cx.spawn_in(window, async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        let vault = backend.vault.read().ok()?;
+                        if vault.root() != scan_root || vault.locked() {
+                            return None;
+                        }
+                        let mut index = search::Index::default();
+                        let notes = vault
+                            .list_with_visitor(&SearchFilter::default(), |note| index.update(note))
+                            .ok()?;
+                        let trash = vault.list_trash().unwrap_or_default();
+                        let folders = vault.list_folders().unwrap_or_default();
+                        let active_fetch = check_active_id.map(|aid| {
+                            let fetched = if in_trash {
+                                vault.get_trash_note(&aid)
+                            } else {
+                                vault.get_note(&aid)
+                            };
+                            match fetched {
+                                Ok(mut fresh) => {
+                                    let mut unlock_revoked = false;
+                                    if fresh.encrypted {
+                                        if let Some(cached) =
+                                            backend.cached_decrypted_body(&aid, fresh.updated)
+                                        {
+                                            fresh.body = cached;
+                                        } else if let Some(pwd) = backend.unlocked_password(&aid) {
+                                            match vault.decrypt_note_content(&aid, &pwd, in_trash) {
+                                                Ok(dec) => fresh = dec,
+                                                Err(_) => unlock_revoked = true,
+                                            }
+                                        }
+                                    }
+                                    Ok((fresh, unlock_revoked))
+                                }
+                                Err(e) => Err(e),
+                            }
+                        });
+                        drop(vault);
+                        let config = backend.config.read().unwrap().clone();
+                        let api_log = backend.api_log.read().unwrap().clone();
+                        let mcp_info = backend.get_mcp_info();
+                        Some((
+                            notes,
+                            index,
+                            trash,
+                            folders,
+                            config,
+                            api_log,
+                            mcp_info,
+                            active_fetch,
+                        ))
+                    }))
+                    .ok()
+                    .flatten()
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.refresh_job = None;
+                this.catalog_job = None;
+                this.catalog_edits.clear();
+                if this.guard.locked || this.config.vault_path != root {
+                    cx.notify();
+                    return;
+                }
+                let Some((notes, index, trash, folders, config, api_log, mcp_info, active_fetch)) =
+                    result
+                else {
+                    cx.notify();
+                    return;
+                };
+                this.notes = notes;
+                this.search = index;
+                this.trash_notes = trash;
+                this.folders = folders;
+                this.workspace
+                    .retain(&this.notes.iter().map(|note| note.id.as_str()).collect());
+                this.tags = mynote_core::Vault::count_tags(
+                    this.notes.iter().flat_map(|note| note.tags.iter().cloned()),
+                );
+                this.config = config;
+                this.api_log = api_log;
+                this.mcp_info = mcp_info;
+
+                if reload_active
+                    && !this.saving
+                    && this.save_inflight.is_none()
+                    && in_trash == this.is_trash_view()
+                    && let (Some(aid), Some(fetched)) = (active_id, active_fetch)
+                    && this.active_note.as_ref().map(|n| n.id.as_str()) == Some(aid.as_str())
+                {
+                    match fetched {
+                        Ok((fresh, unlock_revoked)) => {
+                            if unlock_revoked {
+                                this.backend.remove_unlocked_password(&aid);
+                            }
+                            let changed = this
+                                .active_note
+                                .as_ref()
+                                .map(|cur| {
+                                    cur.body != fresh.body
+                                        || cur.title != fresh.title
+                                        || cur.pinned != fresh.pinned
+                                        || cur.updated != fresh.updated
+                                        || cur.rel_path != fresh.rel_path
+                                        || cur.tags != fresh.tags
+                                        || cur.folder != fresh.folder
+                                        || cur.encrypted != fresh.encrypted
+                                })
+                                .unwrap_or(true);
+                            if changed {
+                                let body_for_ui =
+                                    if fresh.encrypted && !this.backend.is_note_unlocked(&aid) {
+                                        String::new()
+                                    } else {
+                                        if fresh.encrypted {
+                                            this.backend.cache_decrypted_body(
+                                                &aid,
+                                                fresh.updated,
+                                                fresh.body.clone(),
+                                            );
+                                        }
+                                        fresh.body.clone()
+                                    };
+                                let new_hash = compute_content_hash(&fresh.id, &body_for_ui);
+                                this.suppress_editor_events = true;
+                                this.title_input.update(cx, |s, cx| {
+                                    s.set_value(fresh.title.clone(), window, cx)
+                                });
+                                if this.mode != EditorMode::Preview {
+                                    this.body_input
+                                        .update(cx, |s, cx| s.set_value(body_for_ui, window, cx));
+                                    this.body_input_synced_hash = new_hash;
+                                } else {
+                                    this.body_input_synced_hash = 0;
+                                }
+                                this.suppress_editor_events = false;
+                                this.active_note_base = Some(fresh.clone());
+                                this.active_note = Some(fresh);
+                                this.sync_preview_and_stats(false, cx);
+                            }
+                        }
+                        Err(_) => {
+                            this.backend.remove_unlocked_password(&aid);
+                            let next = this.filtered_notes(cx).first().map(|n| n.id.clone());
+                            this.passive_select(next, window, cx);
+                        }
+                    }
+                } else if reload_active
+                    && !this.saving
+                    && this.save_inflight.is_none()
+                    && this.active_note.is_none()
+                    && !this.is_trash_view()
+                    && let Some(first_id) = this.notes.first().map(|n| n.id.clone())
+                {
+                    this.passive_select(Some(first_id), window, cx);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     pub(super) fn refresh_vault_data(&mut self, _cx: &mut Context<Self>) {
         self.catalog_job = None;
+        self.refresh_job = None;
         self.catalog_edits.clear();
         if let Ok(vault) = self.backend.vault.read() {
             let mut index = search::Index::default();

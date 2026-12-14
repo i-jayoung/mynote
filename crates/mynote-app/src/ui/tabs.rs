@@ -31,6 +31,7 @@ pub(super) struct TabUi {
     pub bounds: Option<[f32; 4]>,
     last_sync: Option<Instant>,
     fingerprint: Option<u64>,
+    saving_fingerprint: Option<u64>,
     blocked: bool,
 }
 
@@ -67,7 +68,7 @@ pub(crate) fn initial_bounds(cx: &App) -> Option<gpui::Bounds<Pixels>> {
 }
 
 impl MyNoteApp {
-    pub(super) fn remember_window(&mut self, window: &Window) {
+    pub(super) fn remember_window(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self
             .tab_ui
             .last_sync
@@ -87,10 +88,23 @@ impl MyNoteApp {
                 && rect[3] >= 320.
                 && let Ok(data) = serde_json::to_vec(&rect)
             {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static WINDOW_SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+                static WINDOW_SAVE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+                    std::sync::OnceLock::new();
+
+                self.tab_ui.bounds = Some(rect);
+                let seq = WINDOW_SAVE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
                 let path = mynote_core::config_file_path().with_file_name("window.json");
-                if mynote_core::secure_vault::atomic(&path, &data).is_ok() {
-                    self.tab_ui.bounds = Some(rect);
-                }
+                cx.background_executor()
+                    .spawn(async move {
+                        let lock = WINDOW_SAVE_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+                        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if WINDOW_SAVE_GEN.load(Ordering::Acquire) == seq {
+                            let _ = mynote_core::secure_vault::atomic(&path, &data);
+                        }
+                    })
+                    .detach();
             }
         }
     }
@@ -198,22 +212,64 @@ impl MyNoteApp {
         let mut hasher = DefaultHasher::new();
         bytes.hash(&mut hasher);
         let hash = hasher.finish();
-        if self.tab_ui.fingerprint == Some(hash) {
+        if self.tab_ui.fingerprint == Some(hash)
+            || (!force && self.tab_ui.saving_fingerprint == Some(hash))
+        {
             return;
         }
-        let result = {
-            let vault = self.backend.vault.read().unwrap();
-            if vault.root() != self.config.vault_path || vault.locked() {
-                return;
+        if force {
+            let result = {
+                let vault = self.backend.vault.read().unwrap();
+                if vault.root() != self.config.vault_path || vault.locked() {
+                    return;
+                }
+                Workspace::save_bytes(&vault, &bytes)
+            };
+            if result.is_ok() {
+                self.tab_ui.fingerprint = Some(hash);
+                self.tab_ui.saving_fingerprint = None;
+            } else {
+                self.tab_ui.blocked = true;
+                self.show_toast("无法保存工作区，本次仅保存在内存中", false, cx);
             }
-            self.workspace.save(&vault)
-        };
-        if result.is_ok() {
-            self.tab_ui.fingerprint = Some(hash);
-        } else {
-            self.tab_ui.blocked = true;
-            self.show_toast("无法保存工作区，本次仅保存在内存中", false, cx);
+            return;
         }
+        // Periodic checkpoints run asynchronously with `try_read()` so a background cloud sync
+        // holding `vault.write()` can NEVER stall the UI thread or trigger "Not Responding".
+        self.tab_ui.saving_fingerprint = Some(hash);
+        let backend = self.backend.clone();
+        let root = self.config.vault_path.clone();
+        let data = zeroize::Zeroizing::new(bytes);
+        cx.spawn(async move |weak, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let Ok(vault) = backend.vault.try_read() else {
+                        return Ok(false);
+                    };
+                    if vault.root() != root || vault.locked() {
+                        return Ok(false);
+                    }
+                    Workspace::save_bytes(&vault, &data).map(|()| true)
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.tab_ui.saving_fingerprint == Some(hash) {
+                    this.tab_ui.saving_fingerprint = None;
+                }
+                match outcome {
+                    Ok(true) => {
+                        this.tab_ui.fingerprint = Some(hash);
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        this.tab_ui.blocked = true;
+                        this.show_toast("无法保存工作区，本次仅保存在内存中", false, cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn restore_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -1,5 +1,12 @@
 # 桌面版验证记录
 
+## V0.4.7 · 2026 年 12 月 15 日
+
+- 周期性工作区保存（`checkpoint_workspace(false)`）改用后台线程 + `vault.try_read()`，窗口尺寸持久化（`remember_window`）与桌面卡片恢复（`DesktopCardManager::restore_persisted`）移至后台，云端同步与文件监控触发的库刷新统一走 `refresh_vault_async` 并在后台完成搜索索引重建与加密笔记明文缓存复用，避免主 UI 线程因锁竞争或重扫出现「未响应」。
+- 加固 `start_catalog`（`catch_unwind` + 目录一致性检查 + 必清 `catalog_job` 与通知），新增 `test_scan_skips_cachedir_pycache_and_oversized_files` 与扩展版 `watcher_ignores_only_metadata_components` 单元测试，验证 `CACHEDIR.TAG`、`__pycache__`、超大 `.md`（> 16 MB）、`EventKind::Access` 与常见系统/SQLite 噪音文件均被安全跳过。
+- 系统托盘唤醒改用 Windows 非阻塞 `ShowWindowAsync`，账号登录过渡文案简化为「正在登录中...」。
+- 全工作区 `cargo fmt --check`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、打包单测及更新单测全部通过。
+
 ## V0.4.6 · 2026 年 12 月 15 日
 
 - 桌面卡片改为后台异步自动保存（750ms 防抖、共享读锁、无逐键整卡重绘），并验证 `CardToMainAction::VaultMutated` 走内存增量补丁，不再触发主窗口全库重扫。
