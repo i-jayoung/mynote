@@ -11,9 +11,9 @@ use crate::backend::{AppBackend, AuthRateLimiter, CardToMainAction};
 use crate::theme as t;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt, AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context,
     Entity, FocusHandle, Focusable, Global, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    MouseButton, MouseDownEvent, ParentElement, Render, StatefulInteractiveElement,
     Styled, Subscription, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
     WindowOptions, div, point, px, size,
 };
@@ -23,7 +23,7 @@ use gpui_kit_assets::IconName as LucideIcon;
 use mynote_core::{CreateNoteInput, DesktopCardState, Note, VaultEvent};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DEFAULT_CARD_W: f32 = 368.0;
 const DEFAULT_CARD_H: f32 = 324.0;
@@ -62,6 +62,24 @@ enum CardTransition {
     DockingIn,
     ExpandingOut,
     ExpandingIn,
+}
+
+impl CardTransition {
+    fn opacity(self, elapsed_ms: f32, from: f32) -> f32 {
+        let (duration, incoming) = match self {
+            Self::Idle => return 1.,
+            Self::DockingOut => (DOCK_OUT_MS, false),
+            Self::DockingIn => (DOCK_IN_MS, true),
+            Self::ExpandingOut => (EXPAND_OUT_MS, false),
+            Self::ExpandingIn => (EXPAND_IN_MS, true),
+        };
+        let p = (elapsed_ms / duration).clamp(0., 1.);
+        if incoming {
+            from + (1. - from) * ease_out_cubic(p)
+        } else {
+            from * (1. - ease_in_cubic(p))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -843,9 +861,9 @@ pub struct DesktopCardView {
     status_text: String,
     suppress_input_events: bool,
 
-    mode_anim_seq: usize,
-    pin_anim_seq: usize,
-    panel_anim_seq: usize,
+    transition_start: Instant,
+    transition_from: f32,
+    panel_start: Option<Instant>,
 
     _subs: Vec<Subscription>,
 }
@@ -951,6 +969,12 @@ impl DesktopCardView {
         });
 
         let mut subs = Vec::new();
+        subs.push(cx.observe(&body_input, |_, entity, cx| {
+            let input = entity.read(cx);
+            if input.is_composing() || !input.decorations().is_empty() {
+                entity.update(cx, super::editor::sync_ime_runs);
+            }
+        }));
         subs.push(cx.subscribe_in(
             &title_input,
             window,
@@ -1114,9 +1138,9 @@ impl DesktopCardView {
                 "已同步".into()
             },
             suppress_input_events: false,
-            mode_anim_seq: 1,
-            pin_anim_seq: 0,
-            panel_anim_seq: 0,
+            transition_start: Instant::now(),
+            transition_from: 1.,
+            panel_start: None,
             _subs: subs,
         };
 
@@ -1319,9 +1343,12 @@ impl DesktopCardView {
 
     fn restore_panel_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.crypto_panel == CardCryptoPanel::UnlockedActions {
-            window.focus(&self.focus_handle, cx);
-        } else if self.crypto_panel != CardCryptoPanel::Encrypt
-            || !self.pwd_confirm_input.read(cx).focus_handle(cx).is_focused(window)
+            if !self.focus_handle.is_focused(window) {
+                window.focus(&self.focus_handle, cx);
+            }
+        } else if !self.pwd_input.read(cx).focus_handle(cx).is_focused(window)
+            && (self.crypto_panel != CardCryptoPanel::Encrypt
+                || !self.pwd_confirm_input.read(cx).focus_handle(cx).is_focused(window))
         {
             self.pwd_input.update(cx, |s, cx| s.focus(window, cx));
         }
@@ -1351,6 +1378,24 @@ impl DesktopCardView {
         });
     }
 
+    fn current_opacity(&self) -> f32 {
+        self.transition.opacity(
+            self.transition_start.elapsed().as_secs_f32() * 1000.,
+            self.transition_from,
+        )
+    }
+
+    fn begin_transition(&mut self, next: CardTransition) {
+        self.transition_from = match (self.transition, next) {
+            (CardTransition::DockingOut, CardTransition::ExpandingIn) => self.current_opacity(),
+            (_, CardTransition::DockingIn | CardTransition::ExpandingIn) => 0.,
+            _ => self.current_opacity(),
+        };
+        self.transition_start = Instant::now();
+        self.transition = next;
+        self.panel_start = None;
+    }
+
     fn animate_dock_transition(
         &mut self,
         from_rect: DesktopRect,
@@ -1361,16 +1406,16 @@ impl DesktopCardView {
     ) {
         let Some(native) = self.native else {
             self.mode = CardMode::DockedRight;
+            self.crypto_panel = CardCryptoPanel::None;
+            self.clear_crypto_inputs(window, cx);
             self.transition = CardTransition::Idle;
-            self.mode_anim_seq = self.mode_anim_seq.wrapping_add(1);
             self.sync_manager_meta(cx);
             cx.notify();
             return;
         };
         self.anim_gen = self.anim_gen.wrapping_add(1);
         let seq = self.anim_gen;
-        self.transition = CardTransition::DockingOut;
-        self.mode_anim_seq = self.mode_anim_seq.wrapping_add(1);
+        self.begin_transition(CardTransition::DockingOut);
         cx.notify();
 
         let glide_end_x = (from_rect.x + 110.0).min(work.right() - from_rect.w * 0.45);
@@ -1399,13 +1444,14 @@ impl DesktopCardView {
 
             // Phase 2: Single native resize while opacity == 0.0 -> 100% invisible swap, zero visual pop!
             let switched = this
-                .update(cx, |card, cx| {
+                .update_in(cx, |card, window, cx| {
                     if card.anim_gen != seq {
                         return false;
                     }
                     card.mode = CardMode::DockedRight;
-                    card.transition = CardTransition::DockingIn;
-                    card.mode_anim_seq = card.mode_anim_seq.wrapping_add(1);
+                    card.begin_transition(CardTransition::DockingIn);
+                    card.crypto_panel = CardCryptoPanel::None;
+                    card.clear_crypto_inputs(window, cx);
                     card.sync_manager_meta(cx);
                     cx.notify();
                     true
@@ -1462,7 +1508,6 @@ impl DesktopCardView {
         let Some(native) = self.native else {
             self.mode = CardMode::Expanded;
             self.transition = CardTransition::Idle;
-            self.mode_anim_seq = self.mode_anim_seq.wrapping_add(1);
             self.sync_manager_meta(cx);
             cx.notify();
             return;
@@ -1475,12 +1520,15 @@ impl DesktopCardView {
         });
         let was_docked = self.mode == CardMode::DockedRight;
         if was_docked {
-            self.transition = CardTransition::ExpandingOut;
-            self.mode_anim_seq = self.mode_anim_seq.wrapping_add(1);
+            self.begin_transition(CardTransition::ExpandingOut);
             cx.notify();
         }
 
-        let start_x = (target.x + 84.0).min(work.right() - target.w + 32.0);
+        let start_x = if was_docked {
+            (target.x + 84.0).min(work.right() - target.w + 32.0)
+        } else {
+            from_dock_rect.x
+        };
         let dock_tuck_x = from_dock_rect.x + 26.0;
 
         cx.spawn_in(window, async move |this, cx| {
@@ -1514,10 +1562,9 @@ impl DesktopCardView {
                         return false;
                     }
                     card.mode = CardMode::Expanded;
-                    card.transition = CardTransition::ExpandingIn;
+                    card.begin_transition(CardTransition::ExpandingIn);
                     card.dock_hovered = false;
                     card.hover_watch_gen = card.hover_watch_gen.wrapping_add(1);
-                    card.mode_anim_seq = card.mode_anim_seq.wrapping_add(1);
                     card.sync_manager_meta(cx);
                     cx.notify();
                     true
@@ -1589,11 +1636,6 @@ impl DesktopCardView {
                 return;
             }
         }
-        if self.crypto_panel != CardCryptoPanel::None {
-            self.crypto_panel = CardCryptoPanel::None;
-            self.clear_crypto_inputs(window, cx);
-        }
-
         let work = self.native.map(|n| n.work_area()).unwrap_or_else(active_work_area);
         let from_rect = self
             .native
@@ -1615,6 +1657,9 @@ impl DesktopCardView {
 
     pub fn expand_and_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.blur_gen = self.blur_gen.wrapping_add(1);
+        if matches!(self.transition, CardTransition::ExpandingOut | CardTransition::ExpandingIn) {
+            return;
+        }
         let work = self.native.map(|n| n.work_area()).unwrap_or_else(active_work_area);
         self.expanded_rect = self.expanded_rect.clamp_into(work, 10.0);
 
@@ -1647,7 +1692,6 @@ impl DesktopCardView {
 
     fn toggle_pin(&mut self, cx: &mut Context<Self>) {
         self.pinned = !self.pinned;
-        self.pin_anim_seq = self.pin_anim_seq.wrapping_add(1);
         self.blur_gen = self.blur_gen.wrapping_add(1);
         if self.pinned {
             self.anim_gen = self.anim_gen.wrapping_add(1);
@@ -2062,9 +2106,10 @@ impl DesktopCardView {
             self.status_text = "已同步".into();
         }
 
-        // If currently docked, resize tab height smoothly OUTSIDE cx.update so vertical title
-        // updates immediately without waiting for hover.
+        // A delayed vault event must not move an expanding window back to the dock.
         if self.mode == CardMode::DockedRight
+            && self.transition == CardTransition::Idle
+            && self.drag_mode.is_none()
             && let Some(native) = self.native
         {
             let work = native.work_area();
@@ -2073,7 +2118,18 @@ impl DesktopCardView {
             self.dock_y = fit_dock_y(work, self.dock_y, dh, &occupied);
             let next_rect = DesktopRect::new(work.right() - DOCK_W, self.dock_y, DOCK_W, dh);
             self.sync_manager_meta(cx);
+            let generation = self.anim_gen;
             cx.spawn_in(window, async move |this, cx| {
+                let valid = this.read_with(cx, |card, _| {
+                    card.anim_gen == generation
+                        && card.mode == CardMode::DockedRight
+                        && card.transition == CardTransition::Idle
+                        && card.drag_mode.is_none()
+                        && card.dock_y == next_rect.y
+                }).unwrap_or(false);
+                if !valid || native.frame() == Some(next_rect) {
+                    return;
+                }
                 native.set_frame(next_rect);
                 native.invalidate_shadow();
                 let _ = this.update_in(cx, |_, window, cx| {
@@ -2106,7 +2162,7 @@ impl DesktopCardView {
             self.close_crypto_panel(window, cx);
             return;
         }
-        self.panel_anim_seq = self.panel_anim_seq.wrapping_add(1);
+        self.panel_start = (self.transition == CardTransition::Idle).then(Instant::now);
         self.clear_crypto_inputs(window, cx);
         if self.encrypted {
             self.crypto_panel = CardCryptoPanel::UnlockedActions;
@@ -2375,12 +2431,6 @@ impl DesktopCardView {
             t::amber()
         };
 
-        let tr = self.transition;
-        let anim_id = SharedString::from(format!(
-            "card-dock-{}-{}-{}",
-            self.card_id, self.mode_anim_seq, tr as usize
-        ));
-
         let native_hover = cfg!(target_os = "macos") && self.native.is_some();
         let tab = div()
             .id(("desktop-dock-tab", self.card_id as usize))
@@ -2520,37 +2570,13 @@ impl DesktopCardView {
                     })),
             );
 
-        match tr {
-            CardTransition::ExpandingOut => tab
-                .with_animation(
-                    anim_id,
-                    Animation::new(Duration::from_millis(EXPAND_OUT_MS as u64))
-                        .with_easing(ease_in_cubic),
-                    |el, delta| el.opacity(1.0 - delta),
-                )
-                .into_any_element(),
-            CardTransition::DockingIn => tab
-                .with_animation(
-                    anim_id,
-                    Animation::new(Duration::from_millis(DOCK_IN_MS as u64))
-                        .with_easing(ease_out_cubic),
-                    |el, delta| el.opacity(delta),
-                )
-                .into_any_element(),
-            _ => tab.into_any_element(),
-        }
+        tab.opacity(self.current_opacity()).into_any_element()
     }
 
     /// Unified full-card centered security overlay for Encrypt, Unlock (Locked),
     /// UnlockedActions (Lock Now / Permanent Decrypt), and DecryptRemove states.
     fn render_full_crypto_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let locked = self.is_locked();
-        let anim_id = SharedString::from(format!(
-            "card-crypto-view-{}-{}-{}",
-            self.card_id,
-            self.panel_anim_seq,
-            if locked { 1usize } else { 0usize }
-        ));
 
         let badge = |icon: LucideIcon, fg: gpui::Hsla, bg: gpui::Hsla| {
             div()
@@ -2843,7 +2869,7 @@ impl DesktopCardView {
                                     .pressable()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.crypto_panel = CardCryptoPanel::DecryptRemove;
-                                        this.panel_anim_seq = this.panel_anim_seq.wrapping_add(1);
+                                        this.panel_start = (this.transition == CardTransition::Idle).then(Instant::now);
                                         this.clear_crypto_inputs(window, cx);
                                         this.focus_password(window, cx);
                                         cx.notify();
@@ -2969,11 +2995,9 @@ impl DesktopCardView {
             .w_full()
             .flex()
             .child(body)
-            .with_animation(
-                anim_id,
-                Animation::new(Duration::from_millis(165)).with_easing(ease_out_cubic),
-                |el, d| el.opacity(0.25 + 0.75 * d),
-            )
+            .opacity(self.panel_start.map_or(1., |start| {
+                0.25 + 0.75 * ease_out_cubic((start.elapsed().as_secs_f32() / 0.165).min(1.))
+            }))
             .into_any_element()
     }
 
@@ -2989,12 +3013,6 @@ impl DesktopCardView {
         } else {
             t::line()
         };
-
-        let tr = self.transition;
-        let anim_id = SharedString::from(format!(
-            "card-exp-{}-{}-{}",
-            self.card_id, self.mode_anim_seq, tr as usize
-        ));
 
         let card = v_flex()
             .id(("desktop-card-root", self.card_id as usize))
@@ -3422,30 +3440,18 @@ impl DesktopCardView {
                     ),
             );
 
-        match tr {
-            CardTransition::DockingOut => card
-                .with_animation(
-                    anim_id,
-                    Animation::new(Duration::from_millis(DOCK_OUT_MS as u64))
-                        .with_easing(ease_in_cubic),
-                    |el, d| el.opacity(1.0 - d),
-                )
-                .into_any_element(),
-            CardTransition::ExpandingIn => card
-                .with_animation(
-                    anim_id,
-                    Animation::new(Duration::from_millis(EXPAND_IN_MS as u64))
-                        .with_easing(ease_out_cubic),
-                    |el, d| el.opacity(d),
-                )
-                .into_any_element(),
-            _ => card.into_any_element(),
-        }
+        card.opacity(self.current_opacity()).into_any_element()
     }
 }
 
 impl Render for DesktopCardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.panel_start.is_some_and(|t| t.elapsed() >= Duration::from_millis(165)) {
+            self.panel_start = None;
+        }
+        if self.transition != CardTransition::Idle || self.panel_start.is_some() {
+            window.request_animation_frame();
+        }
         match self.mode {
             CardMode::DockedRight => self.render_docked_tab(cx),
             CardMode::Expanded => self.render_expanded_card(window, cx),
@@ -3456,6 +3462,28 @@ impl Render for DesktopCardView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_fades_do_not_restart_at_resize_or_settle() {
+        use CardTransition::*;
+        for (out, enter) in [(DockingOut, DockingIn), (ExpandingOut, ExpandingIn)] {
+            let mut alpha = 1.;
+            for ms in 0..=200 {
+                let next = out.opacity(ms as f32, 1.);
+                assert!(next <= alpha);
+                alpha = next;
+            }
+            assert_eq!(alpha, 0.);
+            for ms in 0..=200 {
+                let next = enter.opacity(ms as f32, 0.);
+                assert!(next >= alpha);
+                alpha = next;
+            }
+            assert_eq!(alpha, Idle.opacity(0., 0.));
+        }
+        let interrupted = DockingOut.opacity(80., 1.);
+        assert_eq!(ExpandingIn.opacity(0., interrupted), interrupted);
+    }
 
     #[test]
     fn dock_hover_survives_jitter_and_missing_samples() {
