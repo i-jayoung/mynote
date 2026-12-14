@@ -360,6 +360,9 @@ impl Vault {
             root: root.into(),
             locations: Default::default(),
             last_markdown: Default::default(),
+            edit_history_cache: Default::default(),
+            session_hmac_key: Vault::new_session_hmac_key(),
+            verified_cipher: Default::default(),
             secure: Some(Mutex::new(Some(verified))),
         })
     }

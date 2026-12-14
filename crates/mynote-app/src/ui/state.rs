@@ -13,6 +13,7 @@ pub enum EditorMode {
 pub enum ActiveOverlay {
     None,
     Palette,
+    LinkNote,
     History,
     Reviews,
     Table,

@@ -110,8 +110,40 @@ impl Vault {
         self.remember_revision(note, &format!("草稿/{session}"), secret)
     }
 
+    fn history_file_stamp(&self, id: &str) -> Option<(Option<std::time::SystemTime>, u64)> {
+        let path = self.history_path(id).ok()?;
+        let meta = fs::metadata(path).ok()?;
+        Some((meta.modified().ok(), meta.len()))
+    }
+
+    pub(crate) fn can_skip_edit_revision(&self, id: &str) -> bool {
+        let Some((mtime, len)) = self.history_file_stamp(id) else {
+            return false;
+        };
+        if mtime.is_none() {
+            return false;
+        }
+        let now = Utc::now().timestamp_millis();
+        self.edit_history_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(id).copied())
+            .is_some_and(|(cached_mtime, cached_len, cached_time)| {
+                cached_mtime == mtime
+                    && cached_len == len
+                    && (0..300_000).contains(&(now - cached_time))
+            })
+    }
+
+    fn invalidate_edit_history_cache(&self, id: &str) {
+        if let Ok(mut cache) = self.edit_history_cache.lock() {
+            cache.remove(id);
+        }
+    }
+
     pub fn finish_draft(&self, id: &str, password: Option<&str>, session: &str) -> Result<()> {
         let _guard = self.write_guard()?;
+        self.invalidate_edit_history_cache(id);
         let mut entries = self.read_history(id, password)?;
         let source = format!("草稿/{session}");
         let count = entries.len();
@@ -128,6 +160,7 @@ impl Vault {
         old: Option<&str>,
         new: Option<&str>,
     ) -> Result<()> {
+        self.invalidate_edit_history_cache(id);
         let revisions = self.read_history(id, old)?;
         if !revisions.is_empty() {
             self.write_history(id, &revisions, new)?;
@@ -145,6 +178,12 @@ impl Vault {
             !note.encrypted || password.is_some(),
             "无法记录未解锁笔记的历史"
         );
+        if source == "编辑" && self.can_skip_edit_revision(&note.id) {
+            return Ok(());
+        }
+        if source != "编辑" {
+            self.invalidate_edit_history_cache(&note.id);
+        }
         let mut entries = self.read_history(&note.id, password)?;
         if source.starts_with("草稿/") {
             entries.retain(|entry| entry.source != source);
@@ -162,12 +201,23 @@ impl Vault {
                     })
                 && !latest.source.starts_with("草稿/")
             {
+                if source == "编辑"
+                    && let Some((mtime, len)) = self.history_file_stamp(&note.id)
+                    && let Ok(mut cache) = self.edit_history_cache.lock()
+                {
+                    cache.insert(note.id.clone(), (mtime, len, latest.time));
+                }
                 return Ok(());
             }
             if source == "编辑"
                 && latest.source == source
                 && (0..300_000).contains(&(time - latest.time))
             {
+                if let Some((mtime, len)) = self.history_file_stamp(&note.id)
+                    && let Ok(mut cache) = self.edit_history_cache.lock()
+                {
+                    cache.insert(note.id.clone(), (mtime, len, latest.time));
+                }
                 return Ok(());
             }
         }
@@ -188,7 +238,14 @@ impl Vault {
             bytes += entry.title.len() + entry.body.len() + 1;
             first || (bytes <= 16 * 1024 * 1024 && time - entry.time <= 90 * 86_400_000)
         });
-        self.write_history(&note.id, &entries, password)
+        self.write_history(&note.id, &entries, password)?;
+        if source == "编辑"
+            && let Some((mtime, len)) = self.history_file_stamp(&note.id)
+            && let Ok(mut cache) = self.edit_history_cache.lock()
+        {
+            cache.insert(note.id.clone(), (mtime, len, time));
+        }
+        Ok(())
     }
 }
 

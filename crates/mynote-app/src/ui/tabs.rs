@@ -48,12 +48,19 @@ pub(crate) fn initial_bounds(cx: &App) -> Option<gpui::Bounds<Pixels>> {
                 && px(left) < bounds.right()
                 && px(top) < bounds.bottom()
         })?;
+    let (mut left, mut width, mut height) = (left, width, height);
+    // Upgrade untouched legacy 1240x800 default bounds to the wider 1340x820 layout.
+    if (width - 1240.).abs() < 1. && (height - 800.).abs() < 1. {
+        left = (left - 50.).max(f32::from(screen.left()));
+        width = 1340.;
+        height = 820.;
+    }
     let width = px(width.max(780.)).min(screen.size.width);
     let height = px(height.max(480.)).min(screen.size.height);
     Some(gpui::Bounds {
         origin: gpui::point(
-            px(left).min(screen.right() - width),
-            px(top).min(screen.bottom() - height),
+            px(left).min(screen.right() - width).max(screen.left()),
+            px(top).min(screen.bottom() - height).max(screen.top()),
         ),
         size: gpui::size(width, height),
     })

@@ -6,21 +6,67 @@ use crate::models::{
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use rand::Rng;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 use walkdir::WalkDir;
 
 const IGNORED_DIRS: &[&str] = &[".mynote", ".git", ".obsidian", "assets", "node_modules"];
 
+pub(crate) type EditHistoryEntry = (Option<SystemTime>, u64, i64);
+
 pub struct Vault {
     pub(crate) root: PathBuf,
     pub(crate) secure: Option<std::sync::Mutex<Option<crate::secure_vault::SecureStore>>>,
-    pub(crate) locations: std::sync::Mutex<std::collections::HashMap<String, PathBuf>>,
+    pub(crate) locations: std::sync::Mutex<HashMap<String, PathBuf>>,
     pub(crate) last_markdown: std::sync::Mutex<Option<(PathBuf, u64, u64)>>,
+    pub(crate) edit_history_cache: std::sync::Mutex<HashMap<String, EditHistoryEntry>>,
+    pub(crate) session_hmac_key: zeroize::Zeroizing<[u8; 32]>,
+    pub(crate) verified_cipher: std::sync::Mutex<HashMap<String, [u8; 32]>>,
 }
 
 impl Vault {
+    pub(crate) fn new_session_hmac_key() -> zeroize::Zeroizing<[u8; 32]> {
+        let mut key = zeroize::Zeroizing::new([0u8; 32]);
+        rand::thread_rng().fill(&mut key[..]);
+        key
+    }
+
+    fn cipher_token(&self, ciphertext: &str, password: &str) -> [u8; 32] {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.session_hmac_key[..])
+            .expect("HMAC accepts any key size");
+        mac.update(ciphertext.as_bytes());
+        mac.update(&[0u8]);
+        mac.update(password.as_bytes());
+        mac.finalize().into_bytes().into()
+    }
+
+    fn remember_verified_cipher(&self, id: &str, ciphertext: &str, password: &str) {
+        let token = self.cipher_token(ciphertext, password);
+        if let Ok(mut map) = self.verified_cipher.lock() {
+            map.insert(id.to_string(), token);
+        }
+    }
+
+    fn is_verified_cipher(&self, id: &str, ciphertext: &str, password: &str) -> bool {
+        let expected = self.cipher_token(ciphertext, password);
+        self.verified_cipher
+            .lock()
+            .ok()
+            .and_then(|map| map.get(id).copied())
+            .is_some_and(|stored| {
+                // Constant-time byte comparison
+                let mut diff = 0u8;
+                for (a, b) in stored.iter().zip(expected.iter()) {
+                    diff |= a ^ b;
+                }
+                diff == 0
+            })
+    }
+
     pub fn open(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(&root)
             .with_context(|| format!("Failed to create vault dir: {}", root.display()))?;
@@ -29,6 +75,9 @@ impl Vault {
                 root,
                 locations: Default::default(),
                 last_markdown: Default::default(),
+                edit_history_cache: Default::default(),
+                session_hmac_key: Self::new_session_hmac_key(),
+                verified_cipher: Default::default(),
                 secure: Some(std::sync::Mutex::new(None)),
             });
         }
@@ -49,6 +98,9 @@ impl Vault {
             secure: None,
             locations: Default::default(),
             last_markdown: Default::default(),
+            edit_history_cache: Default::default(),
+            session_hmac_key: Self::new_session_hmac_key(),
+            verified_cipher: Default::default(),
         })
     }
 
@@ -636,13 +688,26 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
                 "加密笔记已更改，请重新打开"
             );
         }
-        // Verify password against existing stored ciphertext before overwriting
-        let mut plain_body = decrypt_note_body(&note.body, password)?;
-        if input.title.is_some() || input.body.is_some() || input.append.is_some() {
-            let mut original = note.clone();
-            original.body.clone_from(&plain_body);
-            self.remember_revision(&original, "编辑", Some(password))?;
-        }
+        // Verify password against existing stored ciphertext before overwriting.
+        // Fast path: when replacing the full body within the 5-minute edit-history window
+        // and this exact on-disk ciphertext was already verified with this password in-session,
+        // skip redundant PBKDF2 decryption + history decryption without weakening security.
+        let replacing_full_body = input.body.is_some() && input.append.is_none();
+        let skip_decrypt = replacing_full_body
+            && self.is_verified_cipher(&note.id, &note.body, password)
+            && self.can_skip_edit_revision(&note.id);
+        let mut plain_body = if skip_decrypt {
+            String::new()
+        } else {
+            let decrypted = decrypt_note_body(&note.body, password)?;
+            self.remember_verified_cipher(&note.id, &note.body, password);
+            if input.title.is_some() || input.body.is_some() || input.append.is_some() {
+                let mut original = note.clone();
+                original.body.clone_from(&decrypted);
+                self.remember_revision(&original, "编辑", Some(password))?;
+            }
+            decrypted
+        };
         let old_path = PathBuf::from(&note.file_path);
         let old_title = note.title.clone();
         let old_folder = note.folder.clone();
@@ -701,6 +766,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         };
 
         let ciphertext = encrypt_note_body(&plain_body, password)?;
+        self.remember_verified_cipher(&note.id, &ciphertext, password);
         let fm = Frontmatter {
             id: note.id.clone(),
             title: note.title.clone(),

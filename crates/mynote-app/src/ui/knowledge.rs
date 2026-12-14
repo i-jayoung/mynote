@@ -100,13 +100,23 @@ impl Relations {
     }
 }
 
-fn wiki_path(note: &NoteSummary) -> String {
+pub(super) fn wiki_path(note: &NoteSummary) -> String {
     let path = note.rel_path.replace('\\', "/");
     let path = path.strip_suffix(".md").unwrap_or(&path);
     if path.contains('/') {
         path.into()
     } else {
         format!("./{path}")
+    }
+}
+
+pub(super) fn format_wiki_link(path: &str, selected: Option<&str>) -> String {
+    let alias = selected
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '[', ']', '|']) && *s != path);
+    match alias {
+        Some(text) => format!("[[{path}|{text}]]"),
+        None => format!("[[{path}]]"),
     }
 }
 
@@ -175,6 +185,105 @@ impl MyNoteApp {
         }
         cx.notify();
     }
+    pub(super) fn open_link_note_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_note.is_none() || self.is_trash_view() || self.is_active_note_locked() {
+            return;
+        }
+        self.link_picker_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        self.open_overlay(ActiveOverlay::LinkNote, cx);
+    }
+
+    pub(super) fn linkable_notes(&self, q: &str) -> Vec<NoteSummary> {
+        let query = q.trim().to_lowercase();
+        let active_id = self.active_note.as_ref().map(|n| n.id.as_str());
+        let mut matches = self
+            .notes
+            .iter()
+            .filter(|note| {
+                !note.encrypted
+                    && active_id != Some(note.id.as_str())
+                    && (query.is_empty()
+                        || self.search.matches(&note.id, &query)
+                        || note.rel_path.to_lowercase().contains(&query))
+            })
+            .collect::<Vec<_>>();
+        if !query.is_empty() {
+            matches.sort_by_cached_key(|note| {
+                let title = note.title.to_lowercase();
+                (
+                    title != query,
+                    !title.contains(&query),
+                    !note.rel_path.to_lowercase().contains(&query),
+                )
+            });
+        }
+        matches.into_iter().take(80).cloned().collect()
+    }
+
+    pub(super) fn linked_note_ids(&self) -> HashSet<String> {
+        let Some(active) = self.active_note.as_ref() else {
+            return HashSet::new();
+        };
+        let Some(doc) = self.search.knowledge.get(&active.id) else {
+            return HashSet::new();
+        };
+        let map = mynote_core::knowledge::LinkMap::new(&self.notes);
+        doc.links
+            .iter()
+            .filter_map(|key| map.resolve(key).map(str::to_string))
+            .collect()
+    }
+
+    pub(super) fn insert_internal_note_link(
+        &mut self,
+        target: &NoteSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_note.is_none() || self.is_trash_view() || self.is_active_note_locked() {
+            return;
+        }
+        if self.mode == EditorMode::Preview {
+            self.set_editor_mode(EditorMode::Edit, window, cx);
+        } else {
+            self.ensure_body_input_synced(window, cx);
+        }
+        let path = wiki_path(target);
+        let selected = {
+            let input = self.body_input.read(cx);
+            let range = input.selected_range();
+            if !range.is_empty()
+                && range.end <= input.text().len()
+                && input.text().is_char_boundary(range.start)
+                && input.text().is_char_boundary(range.end)
+            {
+                Some(input.text().slice(range).to_string())
+            } else {
+                None
+            }
+        };
+        let snippet = format_wiki_link(&path, selected.as_deref());
+        self.body_input.update(cx, |s, cx| {
+            s.replace(snippet, window, cx);
+            s.focus(window, cx);
+        });
+        self.on_editor_keystroke(false, true, cx);
+        self.pull_editor_draft_into_active(cx);
+        if let Some(ref note) = self.active_note {
+            self.search.update(note);
+        }
+        self.sync_preview_and_stats(false, cx);
+        let title = if target.title.trim().is_empty() {
+            "无标题"
+        } else {
+            target.title.as_str()
+        };
+        self.show_toast(format!("已关联「{title}」"), false, cx);
+    }
+
     pub(super) fn link_prefix(&self, cx: &App) -> Option<String> {
         let input = self.body_input.read(cx);
         let end = input.cursor();
@@ -1019,5 +1128,23 @@ mod tests {
         assert_eq!(updated.references, [3]);
         assert_eq!(updated.links, [1]);
         Ok(())
+    }
+
+    #[test]
+    fn format_wiki_link_supports_plain_and_selected_alias() {
+        assert_eq!(format_wiki_link("工作/计划", None), "[[工作/计划]]");
+        assert_eq!(format_wiki_link("工作/计划", Some("   ")), "[[工作/计划]]");
+        assert_eq!(
+            format_wiki_link("工作/计划", Some("项目排期")),
+            "[[工作/计划|项目排期]]"
+        );
+        assert_eq!(
+            format_wiki_link("工作/计划", Some("工作/计划")),
+            "[[工作/计划]]"
+        );
+        assert_eq!(
+            format_wiki_link("工作/计划", Some("多行\n选区")),
+            "[[工作/计划]]"
+        );
     }
 }

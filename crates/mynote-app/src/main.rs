@@ -159,8 +159,15 @@ fn main() {
             disabled: false,
         }]);
 
-        let bounds = ui::initial_bounds(cx)
-            .unwrap_or_else(|| Bounds::centered(None, size(px(1240.), px(800.)), cx));
+        let bounds = ui::initial_bounds(cx).unwrap_or_else(|| {
+            let mut width = 1340.0_f32;
+            let mut height = 820.0_f32;
+            if let Some(screen) = cx.primary_display().map(|d| d.visible_bounds()) {
+                width = width.min((f32::from(screen.size.width) - 24.).max(780.));
+                height = height.min((f32::from(screen.size.height) - 24.).max(480.));
+            }
+            Bounds::centered(None, size(px(width), px(height)), cx)
+        });
         let mut titlebar = TitleBar::title_bar_options();
         titlebar.title = Some("MyNote".into());
         titlebar.appears_transparent = true;

@@ -15,6 +15,7 @@ use gpui::{
 use gpui_component::input::Textarea;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{FocusTrapElement, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit_assets::IconName as LucideIcon;
 use std::time::Duration;
 
 pub(super) fn library_modal_size(window: &Window) -> gpui::Size<gpui::Pixels> {
@@ -45,6 +46,7 @@ impl MyNoteApp {
             ActiveOverlay::Reviews => self.review_modal(window, cx).into_any_element(),
             ActiveOverlay::History => self.history_modal(window, cx).into_any_element(),
             ActiveOverlay::Palette => self.render_palette_modal(window, cx).into_any_element(),
+            ActiveOverlay::LinkNote => self.render_link_note_modal(window, cx).into_any_element(),
             ActiveOverlay::QuickCapture => self.render_capture_modal(cx).into_any_element(),
             ActiveOverlay::FolderDialog { mode } => {
                 self.render_folder_modal(mode, cx).into_any_element()
@@ -71,7 +73,10 @@ impl MyNoteApp {
         let bg_dur = if closing { 160 } else { 180 };
         // Command Palette stays anchored near the upper third (Spotlight style) so dynamic search
         // results grow downward without jumping; all other dialogs center cleanly in the viewport.
-        let is_palette = matches!(target_overlay, ActiveOverlay::Palette);
+        let is_palette = matches!(
+            target_overlay,
+            ActiveOverlay::Palette | ActiveOverlay::LinkNote
+        );
         let palette_top_pad = (window.viewport_size().height * 0.14).clamp(px(56.), px(110.));
 
         let card = div().id("overlay-card-wrap");
@@ -142,6 +147,166 @@ impl MyNoteApp {
             .with_priority(20)
             .into_any_element(),
         )
+    }
+
+    fn render_link_note_modal(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let q = self.link_picker_input.read(cx).value().trim().to_string();
+        let matches = self.linkable_notes(&q);
+        let linked = self.linked_note_ids();
+        let list_max_h = (window.viewport_size().height * 0.54).clamp(px(180.), px(420.));
+
+        let note_rows: Vec<AnyElement> = matches
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let target = n.clone();
+                let path = super::knowledge::wiki_path(n);
+                let is_linked = linked.contains(&n.id);
+                let title = if n.title.trim().is_empty() {
+                    "无标题".to_string()
+                } else {
+                    n.title.clone()
+                };
+                h_flex()
+                    .id(("link-pick-note", i))
+                    .h(px(38.))
+                    .flex_shrink_0()
+                    .px(px(12.))
+                    .gap(px(10.))
+                    .items_center()
+                    .rounded(px(7.))
+                    .hover(|s| s.bg(t::bg3()))
+                    .active(|a| a.bg(t::bg4()))
+                    .pressable()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.close_overlay(cx);
+                        this.insert_internal_note_link(&target, window, cx);
+                    }))
+                    .child(
+                        Icon::new(LucideIcon::Link)
+                            .xsmall()
+                            .text_color(if is_linked { t::teal() } else { t::amber() }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(13.))
+                            .text_color(t::fg())
+                            .child(title),
+                    )
+                    .when(is_linked, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(t::teal_bg())
+                                .text_size(px(10.5))
+                                .text_color(t::teal())
+                                .child("已关联"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .max_w(px(210.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(11.5))
+                            .text_color(t::fg3())
+                            .child(format!("[[{path}]]")),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        v_flex()
+            .w(px(560.))
+            .rounded(px(12.))
+            .bg(t::bg2())
+            .border_1()
+            .border_color(t::line2())
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .px(px(14.))
+                    .pt(px(12.))
+                    .pb(px(8.))
+                    .gap(px(8.))
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .gap(px(7.))
+                            .items_center()
+                            .child(Icon::new(LucideIcon::Link).xsmall().text_color(t::amber()))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t::fg())
+                                    .child("关联内部笔记"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t::fg3())
+                            .child("选择笔记插入 [[路径]] 双向链接 · Enter 确认"),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(12.))
+                    .pb(px(10.))
+                    .border_b_1()
+                    .border_color(t::line())
+                    .child(self.smooth_input(
+                        &self.link_picker_input,
+                        FormInput::new(&self.link_picker_input),
+                    )),
+            )
+            .child(
+                div()
+                    .id("link-pick-scroll")
+                    .max_h(list_max_h)
+                    .overflow_y_scrollbar()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .pl(px(6.))
+                            .pr(px(14.))
+                            .py(px(6.))
+                            .gap(px(2.))
+                            .when(note_rows.is_empty(), |col| {
+                                col.child(
+                                    v_flex()
+                                        .py(px(28.))
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .text_size(px(12.5))
+                                        .text_color(t::fg3())
+                                        .child(if q.is_empty() {
+                                            "暂无可关联的其他普通笔记"
+                                        } else {
+                                            "没有找到匹配的笔记"
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(t::fg3().opacity(0.75))
+                                                .child("提示：单篇加密笔记不参与双向链接索引"),
+                                        ),
+                                )
+                            })
+                            .when(!note_rows.is_empty(), |col| col.children(note_rows)),
+                    ),
+            )
     }
 
     fn render_palette_modal(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {

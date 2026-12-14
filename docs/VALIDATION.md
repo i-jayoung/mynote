@@ -1,5 +1,12 @@
 # 桌面版验证记录
 
+## V0.4.6 · 2026 年 12 月 15 日
+
+- 桌面卡片改为后台异步自动保存（750ms 防抖、共享读锁、无逐键整卡重绘），并验证 `CardToMainAction::VaultMutated` 走内存增量补丁，不再触发主窗口全库重扫。
+- 新增 `encrypted_saves_skip_noop_reject_wrong_password_and_avoid_false_conflicts` 单元测试，覆盖无变更加密跳过、5 分钟编辑历史窗口缓存、错误密码严格拒绝与异步/前台保存交错无误判冲突。
+- 编辑工具栏「链接」右侧新增「关联」按钮与内部笔记搜索选择弹窗，新增 `format_wiki_link_supports_plain_and_selected_alias` 单元测试；主界面默认窗口尺寸由 `1240 × 800` 加宽至 `1340 × 820` 并按屏幕边界自适应。
+- 全工作区 `cargo fmt --check`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、打包单测及更新单测全部通过。
+
 ## V0.4.5 · 2026 年 12 月 15 日
 
 - 复核加密桌面便签在展开、收起、拖动及后台库刷新过程中的密码面板状态与透明度，避免重复淡入或中断交互。

@@ -4,39 +4,40 @@
 
 MyNote 坚持**本地优先**与**隐私保护**：不登录即可直接管理任意本地 `.md` 目录，登录云端后自动切换到端到端加密的专属云空间；内置多标签工作区、双向链接、悬浮桌面便签、多平台加密备份，以及开箱即用的 **本地 HTTP API**、**MCP Server** 与 **AI Skill**。
 
-- **当前正式版本**：`v0.4.5`（[GitHub Releases](https://github.com/i-jayoung/mynote/releases/latest) · [历次更新](docs/CHANGELOG.md)）
+- **当前正式版本**：`v0.4.6`（[GitHub Releases](https://github.com/i-jayoung/mynote/releases/latest) · [历次更新](docs/CHANGELOG.md)）
 - **云端同步服务**：[mynote.demoo.org](https://mynote.demoo.org/v1/health)
 - **开源协议**：[MIT License](LICENSE)
 
 ---
 
-## 下载与安装（v0.4.5）
+## 下载与安装（v0.4.6）
 
 ### 方式一：应用内一键更新（推荐）
 
-**已有 v0.3.10 或更高版本**，点击左下角版本号或打开 **设置 → 关于与更新 → 检查更新** 即可自动获取并校验 `v0.4.5`。安装版支持自动下载与退出时升级；便携版下载同架构压缩包后手动解压替换。无需安装编译工具或下载源码。
+**已有 v0.3.10 或更高版本**，点击左下角版本号或打开 **设置 → 关于与更新 → 检查更新** 即可自动获取并校验 `v0.4.6`。安装版支持自动下载与退出时升级；便携版下载同架构压缩包后手动解压替换。无需安装编译工具或下载源码。
 
-### 方式二：直接下载 v0.4.5 安装包或便携版
+### 方式二：直接下载 v0.4.6 安装包或便携版
 
 所有官方构建均包含桌面应用 `MyNote` 与同架构 `mynote-mcp`：
 
 | 平台与架构 | 安装向导（推荐） | 免安装便携版 |
 | --- | --- | --- |
-| **Windows x64**（Intel / AMD 64 位） | [MyNote-0.4.5-windows-x64-Setup.exe](https://mynote.demoo.org/v1/updates/0.4.5/MyNote-0.4.5-windows-x64-Setup.exe) | [MyNote-0.4.5-windows-x64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.5/MyNote-0.4.5-windows-x64-portable.zip) |
-| **Windows ARM64** | [MyNote-0.4.5-windows-arm64-Setup.exe](https://mynote.demoo.org/v1/updates/0.4.5/MyNote-0.4.5-windows-arm64-Setup.exe) | [MyNote-0.4.5-windows-arm64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.5/MyNote-0.4.5-windows-arm64-portable.zip) |
-| **macOS Apple Silicon**（M 系列） | [MyNote-0.4.5-macos-arm64.pkg](https://mynote.demoo.org/v1/updates/0.4.5/MyNote-0.4.5-macos-arm64.pkg) | [MyNote-0.4.5-macos-arm64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.5/MyNote-0.4.5-macos-arm64-portable.zip) |
-| **macOS Intel**（x86_64） | [MyNote-0.4.5-macos-x86_64.pkg](https://mynote.demoo.org/v1/updates/0.4.5/MyNote-0.4.5-macos-x86_64.pkg) | [MyNote-0.4.5-macos-x86_64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.5/MyNote-0.4.5-macos-x86_64-portable.zip) |
+| **Windows x64**（Intel / AMD 64 位） | [MyNote-0.4.6-windows-x64-Setup.exe](https://mynote.demoo.org/v1/updates/0.4.6/MyNote-0.4.6-windows-x64-Setup.exe) | [MyNote-0.4.6-windows-x64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.6/MyNote-0.4.6-windows-x64-portable.zip) |
+| **Windows ARM64** | [MyNote-0.4.6-windows-arm64-Setup.exe](https://mynote.demoo.org/v1/updates/0.4.6/MyNote-0.4.6-windows-arm64-Setup.exe) | [MyNote-0.4.6-windows-arm64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.6/MyNote-0.4.6-windows-arm64-portable.zip) |
+| **macOS Apple Silicon**（M 系列） | [MyNote-0.4.6-macos-arm64.pkg](https://mynote.demoo.org/v1/updates/0.4.6/MyNote-0.4.6-macos-arm64.pkg) | [MyNote-0.4.6-macos-arm64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.6/MyNote-0.4.6-macos-arm64-portable.zip) |
+| **macOS Intel**（x86_64） | [MyNote-0.4.6-macos-x86_64.pkg](https://mynote.demoo.org/v1/updates/0.4.6/MyNote-0.4.6-macos-x86_64.pkg) | [MyNote-0.4.6-macos-x86_64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.6/MyNote-0.4.6-macos-x86_64-portable.zip) |
 
 如需含离线自动选架构引导器（`Install-Windows.cmd` / `Install-Mac.command`）与完整 `.sha256` 校验文件的合集包，请前往 [GitHub Releases](https://github.com/i-jayoung/mynote/releases/latest) 下载。
 
 > **签名提示**：更新清单与安装包摘要使用 **Ed25519** 签名校验，但当前安装包尚未配置 Windows Authenticode 代码签名和 Apple Developer ID 签名/公证，操作系统首次运行时可能提示未知发布者。详见[安装步骤](#安装说明)与[更新说明与故障排查](docs/UPDATES.md)。
 
-### v0.4.5 主要更新
+### v0.4.6 主要更新
 
-- **加密桌面卡片更稳定**：修复展开加密悬浮便签时密码面板闪烁与重复淡入问题，后台刷新不再打断卡片收起、展开或拖动。
-- **中文输入法与打字机体验优化**：修复长文滚动后在段落中间输入中文时拼音下划线错位的问题；打字机模式下正文滚动条默认隐藏，指针移至右边缘自动显现并支持拖动。
-- **关联笔记图标完善**：为文内链接、反向链接、相关笔记、重复正文与待修复链接补齐独立图标。
-- **整合 v0.4.x 全部升级**：原生 Windows ARM64 与四平台免安装便携版、正文 `[[笔记路径]]` 单击跳转与并排关联笔记面板、单篇加密删除保护、多标签工作区、版本历史与 MCP 作用域审阅。
+- **全面消除桌面卡片与主编辑器输入卡顿**：将桌面悬浮卡片的自动保存改为后台异步执行，移除每次按键的整卡重绘，并消除卡片保存触发的主窗口全库重扫。
+- **加密笔记输入更流畅**：在 5 分钟历史合并窗口内跳过重复历史加解密与重复密码验证，无变更跳过写盘，后台保存改用共享读锁消除 UI 线程阻塞。
+- **工具栏一键关联内部笔记**：在编辑工具栏「链接」右侧新增「关联」按钮，点击即可搜索并插入内部笔记双向链接（支持选中文本自动作为别名），并同步更新关联面板。
+- **更宽敞的主界面**：默认主窗口适度加宽至 `1340 × 820`（自动适配屏幕尺寸），单行展示完整工具栏并为分栏与关联侧栏提供更充裕空间。
+- **主编辑器交互优化**：预览待办勾选改为异步保存，优化草稿检查点间隔、分栏防抖与列表筛选热路径，并整合 v0.4.x 四平台安装/便携版与全部工作区改进。
 
 完整变更记录见 [docs/CHANGELOG.md](docs/CHANGELOG.md)，工作区升级细节见 [docs/V0.4.0.md](docs/V0.4.0.md)。
 

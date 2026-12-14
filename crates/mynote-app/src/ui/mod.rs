@@ -242,6 +242,7 @@ pub struct MyNoteApp {
     pub(super) body_input: Entity<TextareaState>,
     pub(super) tag_input: Entity<InputState>,
     pub(super) palette_input: Entity<InputState>,
+    pub(super) link_picker_input: Entity<InputState>,
     pub(super) capture_input: Entity<TextareaState>,
     pub(super) folder_input: Entity<InputState>,
     pub(super) tag_modal_input: Entity<InputState>,
@@ -296,6 +297,9 @@ impl MyNoteApp {
         let tag_input = cx.new(|cx| InputState::new(window, cx).placeholder("+ 标签"));
         let palette_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索笔记，或输入命令..."));
+        let link_picker_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索要关联的笔记标题、路径或标签...")
+        });
         let capture_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("第一行将作为标题，支持 Markdown...")
@@ -339,6 +343,7 @@ impl MyNoteApp {
             &title_input,
             &tag_input,
             &palette_input,
+            &link_picker_input,
             &folder_input,
             &tag_modal_input,
             &unlock_input,
@@ -460,6 +465,23 @@ impl MyNoteApp {
                         this.open_search_result(id, false, window, cx);
                     } else if !q.is_empty() {
                         this.create_new_note(Some(q), None, None, window, cx);
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+
+        subs.push(cx.subscribe_in(
+            &link_picker_input,
+            window,
+            |this, entity, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    let q = entity.read(cx).value().trim().to_string();
+                    if let Some(first) = this.linkable_notes(&q).into_iter().next() {
+                        this.close_overlay(cx);
+                        this.insert_internal_note_link(&first, window, cx);
                     }
                     cx.notify();
                 }
@@ -741,15 +763,75 @@ impl MyNoteApp {
                             match act {
                                 CardToMainAction::VaultMutated {
                                     note_id,
+                                    updated,
                                     immediate_sync,
                                 } => {
                                     this.guard.local_change(&this.config, immediate_sync);
-                                    this.refresh_vault_data(cx);
-                                    if !this.saving
-                                        && this.active_note.as_ref().map(|n| n.id.as_str())
-                                            == Some(note_id.as_str())
+                                    let fast_patched = if let Some(note) = updated.as_deref()
+                                        && let Some(entry) =
+                                            this.notes.iter_mut().find(|n| n.id == note.id)
+                                        && entry.folder == note.folder
+                                        && entry.tags == note.tags
                                     {
-                                        this.select_note(Some(note_id), window, cx);
+                                        if this.catalog_job.is_some() {
+                                            this.catalog_edits.insert(note.id.clone());
+                                        }
+                                        this.search.update(note);
+                                        *entry = NoteSummary::from(note);
+                                        this.notes.sort_by(|a, b| {
+                                            b.pinned
+                                                .cmp(&a.pinned)
+                                                .then_with(|| b.updated.cmp(&a.updated))
+                                        });
+                                        if !this.saving
+                                            && this.active_note.as_ref().is_some_and(|cur| {
+                                                cur.id == note.id
+                                                    && (cur.title != note.title
+                                                        || cur.body != note.body
+                                                        || cur.updated != note.updated)
+                                            })
+                                        {
+                                            let unlocked = !note.encrypted
+                                                || this.backend.is_note_unlocked(&note.id);
+                                            let body_for_ui = if unlocked {
+                                                note.body.clone()
+                                            } else {
+                                                String::new()
+                                            };
+                                            this.active_note = Some(note.clone());
+                                            this.active_note_base = Some(note.clone());
+                                            this.suppress_editor_events = true;
+                                            this.title_input.update(cx, |s, cx| {
+                                                s.set_value(note.title.clone(), window, cx)
+                                            });
+                                            if this.mode != EditorMode::Preview {
+                                                this.body_input.update(cx, |s, cx| {
+                                                    s.set_value(body_for_ui.clone(), window, cx)
+                                                });
+                                                this.body_input_synced_hash = compute_content_hash(
+                                                    &note.id,
+                                                    if unlocked { &note.body } else { "" },
+                                                );
+                                            } else {
+                                                this.body_input_synced_hash = 0;
+                                            }
+                                            this.suppress_editor_events = false;
+                                            this.dirty_title = false;
+                                            this.dirty_body = false;
+                                            this.sync_preview_and_stats(false, cx);
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                    if !fast_patched {
+                                        this.refresh_vault_data(cx);
+                                        if !this.saving
+                                            && this.active_note.as_ref().map(|n| n.id.as_str())
+                                                == Some(note_id.as_str())
+                                        {
+                                            this.select_note(Some(note_id), window, cx);
+                                        }
                                     }
                                 }
                                 CardToMainAction::CardRegistryChanged => {
@@ -989,6 +1071,7 @@ impl MyNoteApp {
             body_input,
             tag_input,
             palette_input,
+            link_picker_input,
             capture_input,
             folder_input,
             tag_modal_input,
@@ -1577,7 +1660,7 @@ impl MyNoteApp {
         let target_gen = self.save_gen;
         if self.draft_task.is_none() {
             self.draft_task = Some(cx.spawn(async move |weak, cx| {
-                cx.background_executor().timer(Duration::from_secs(2)).await;
+                cx.background_executor().timer(Duration::from_secs(5)).await;
                 let _ = weak.update(cx, |this, cx| {
                     this.draft_task = None;
                     if !this.saving
@@ -1596,12 +1679,12 @@ impl MyNoteApp {
                     let root = this.config.vault_path.clone();
                     cx.background_executor()
                         .spawn(async move {
+                            let mut guard = draft.lock().unwrap();
                             let vault = backend.vault.read().unwrap();
                             if vault.root() != root || vault.locked() {
                                 return;
                             }
                             let password = backend.unlocked_password(&note.id);
-                            let mut guard = draft.lock().unwrap();
                             if vault.get_note(&note.id).is_ok_and(|disk| {
                                 disk.encrypted || disk.title != note.title || disk.body != note.body
                             }) {
@@ -1632,7 +1715,7 @@ impl MyNoteApp {
         if self.mode == EditorMode::Split || refresh_links {
             self.preview_sync_task = Some(cx.spawn(async move |weak, cx| {
                 cx.background_executor()
-                    .timer(Duration::from_millis(320))
+                    .timer(Duration::from_millis(420))
                     .await;
                 let _ = weak.update(cx, |this, cx| {
                     this.preview_sync_task = None;
@@ -1694,25 +1777,25 @@ impl MyNoteApp {
         // Detached so subsequent keystrokes NEVER drop this task before `active_note.updated`
         // and `active_note_base` are updated on completion.
         cx.spawn(async move |weak, cx| {
-            let bg_res =
-                cx.background_executor()
-                    .spawn(async move {
-                        let vault = backend.vault.write().unwrap();
-                        // A synchronous flush may have already saved a newer revision or
-                        // switched vaults while this worker was waiting for the write lock.
-                        if worker_cancelled.load(Ordering::Acquire) {
-                            return (Err(anyhow::anyhow!("保存已由前台接管")), false, false, pwd);
-                        }
-                        backend.mark_internal_write();
-                        let (res, merged_in_place, created_conflict, _) = draft
-                            .lock()
-                            .unwrap()
-                            .save(&vault, &note, base_opt.as_ref(), pwd.as_deref());
-                        drop(vault);
-                        backend.mark_internal_write();
-                        (res, merged_in_place, created_conflict, pwd)
-                    })
-                    .await;
+            let bg_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut guard = draft.lock().unwrap();
+                    if worker_cancelled.load(Ordering::Acquire) {
+                        return (Err(anyhow::anyhow!("保存已由前台接管")), false, false, pwd);
+                    }
+                    let vault = backend.vault.read().unwrap();
+                    if vault.locked() {
+                        return (Err(anyhow::anyhow!("笔记库已锁定")), false, false, pwd);
+                    }
+                    backend.mark_internal_write();
+                    let (res, merged_in_place, created_conflict, _) =
+                        guard.save(&vault, &note, base_opt.as_ref(), pwd.as_deref());
+                    drop(vault);
+                    backend.mark_internal_write();
+                    (res, merged_in_place, created_conflict, pwd)
+                })
+                .await;
 
             let _ = weak.update(cx, |this, cx| {
                 if cancelled.load(Ordering::Acquire) {
@@ -1900,6 +1983,8 @@ impl MyNoteApp {
                 })
                 .collect();
         }
+        let folder_filter = v.strip_prefix("f:").map(|f| (f, format!("{f}/")));
+        let tag_filter = v.strip_prefix("t:");
         self.notes
             .iter()
             .filter(|n| {
@@ -1909,13 +1994,13 @@ impl MyNoteApp {
                 if v == "api" && n.source != "api" && n.source != "mcp" {
                     return false;
                 }
-                if let Some(f) = v.strip_prefix("f:")
+                if let Some((f, ref prefix)) = folder_filter
                     && n.folder != f
-                    && !n.folder.starts_with(&format!("{}/", f))
+                    && !n.folder.starts_with(prefix)
                 {
                     return false;
                 }
-                if let Some(tag) = v.strip_prefix("t:")
+                if let Some(tag) = tag_filter
                     && !n.tags.iter().any(|x| x.eq_ignore_ascii_case(tag))
                 {
                     return false;
@@ -2186,7 +2271,7 @@ impl MyNoteApp {
                 .timer(Duration::from_millis(360))
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                this.flush_save_sync(cx);
+                this.start_async_save(cx);
             });
         }));
     }
@@ -2212,15 +2297,14 @@ impl MyNoteApp {
         }
         if let Some(ref note) = self.active_note {
             let id = note.id.clone();
-            let vault = self.backend.vault.write().unwrap();
             let pwd = self.backend.unlocked_password(&id);
             self.backend.mark_internal_write();
-            let (res, merged_in_place, created_conflict, same_content) = self
-                .draft
-                .lock()
-                .unwrap()
-                .save(&vault, note, self.active_note_base.as_ref(), pwd.as_deref());
+            let mut draft_guard = self.draft.lock().unwrap();
+            let vault = self.backend.vault.read().unwrap();
+            let (res, merged_in_place, created_conflict, same_content) =
+                draft_guard.save(&vault, note, self.active_note_base.as_ref(), pwd.as_deref());
             drop(vault);
+            drop(draft_guard);
             self.backend.mark_internal_write();
             if let Ok(updated) = res {
                 self.save_failed = false;

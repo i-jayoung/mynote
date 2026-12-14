@@ -15,15 +15,17 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
     Focusable, Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point, px, size,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point, px,
+    size,
 };
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName as LucideIcon;
 use mynote_core::{CreateNoteInput, DesktopCardState, Note, VaultEvent};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const DEFAULT_CARD_W: f32 = 368.0;
@@ -349,6 +351,7 @@ impl DesktopCardManager {
             };
             let _ = backend.card_action_tx.send(CardToMainAction::VaultMutated {
                 note_id: note.id,
+                updated: None,
                 immediate_sync: true,
             });
             false
@@ -861,7 +864,7 @@ pub struct DesktopCardView {
     encrypted: bool,
     note_title_cache: String,
     edit_base: Option<Note>,
-    draft: super::editing::Draft,
+    draft: Arc<Mutex<super::editing::Draft>>,
 
     title_input: Entity<InputState>,
     title_caret: Entity<SmoothCaretOverlay>,
@@ -886,6 +889,9 @@ pub struct DesktopCardView {
     anim_gen: u64,
     blur_gen: u64,
     save_gen: u64,
+    save_task: Option<Task<()>>,
+    save_inflight: Option<Arc<AtomicBool>>,
+    save_pending_rerun: bool,
     dirty: bool,
     is_saving: bool,
     transition: CardTransition,
@@ -1017,10 +1023,13 @@ impl DesktopCardView {
                 }
                 match ev {
                     InputEvent::Change => {
+                        let was_saving = this.is_saving;
                         this.dirty = true;
                         this.note_title_cache = this.title_input.read(cx).value().to_string();
                         this.schedule_save(cx);
-                        cx.notify();
+                        if !was_saving {
+                            cx.notify();
+                        }
                     }
                     InputEvent::PressEnter { .. } if !this.is_locked() => {
                         this.body_input.update(cx, |s, cx| s.focus(window, cx));
@@ -1038,9 +1047,12 @@ impl DesktopCardView {
                 }
                 match ev {
                     InputEvent::Change => {
+                        let was_saving = this.is_saving;
                         this.dirty = true;
                         this.schedule_save(cx);
-                        cx.notify();
+                        if !was_saving {
+                            cx.notify();
+                        }
                     }
                     InputEvent::PressEnter {
                         secondary: true, ..
@@ -1135,7 +1147,7 @@ impl DesktopCardView {
             encrypted,
             note_title_cache: init_title,
             edit_base: initial_note.filter(|note| !note.encrypted || is_unlocked),
-            draft: Default::default(),
+            draft: Arc::new(Mutex::new(Default::default())),
             title_input,
             title_caret,
             body_input,
@@ -1160,6 +1172,9 @@ impl DesktopCardView {
             anim_gen: 0,
             blur_gen: 0,
             save_gen: 0,
+            save_task: None,
+            save_inflight: None,
+            save_pending_rerun: false,
             dirty: false,
             is_saving: false,
             transition: CardTransition::Idle,
@@ -1914,13 +1929,268 @@ impl DesktopCardView {
         let seq = self.save_gen;
         self.is_saving = true;
         self.status_text = "编辑中…".into();
-        cx.spawn(async move |this, cx| {
+        // Debounced (750ms) ASYNC background autosave so PBKDF2 encryption,
+        // history writes, and disk fsync NEVER stall typing in desktop cards.
+        self.save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(450))
+                .timer(Duration::from_millis(750))
                 .await;
             let _ = this.update(cx, |card, cx| {
                 if card.save_gen == seq {
-                    card.flush_save(cx);
+                    card.save_task = None;
+                    card.start_async_save(cx);
+                }
+            });
+        }));
+    }
+
+    fn start_async_save(&mut self, cx: &mut Context<Self>) {
+        if self.is_locked() || !self.dirty {
+            self.is_saving = false;
+            return;
+        }
+        if self.save_inflight.is_some() {
+            self.save_pending_rerun = true;
+            return;
+        }
+        let raw_title = self.title_input.read(cx).value().trim().to_string();
+        let body = self.body_input.read(cx).value().to_string();
+        if self.note_id.is_none() && raw_title.is_empty() && body.trim().is_empty() {
+            self.dirty = false;
+            self.is_saving = false;
+            self.status_text = "待输入".into();
+            cx.notify();
+            return;
+        }
+
+        let creating = self.note_id.is_none();
+        let folder = self.folder.clone();
+        let backend = self.backend.clone();
+        let draft_lock = self.draft.clone();
+        let target_gen = self.save_gen;
+        let encrypted = self.encrypted;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = cancelled.clone();
+        self.save_inflight = Some(cancelled.clone());
+        self.save_pending_rerun = false;
+
+        if creating {
+            let title = if raw_title.is_empty() {
+                derive_display_title("", &body, false)
+            } else {
+                raw_title
+            };
+            cx.spawn(async move |this, cx| {
+                let bg = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut guard = draft_lock.lock().unwrap();
+                        if worker_cancelled.load(Ordering::Acquire) {
+                            return None;
+                        }
+                        let vault = backend.vault.read().unwrap();
+                        if vault.locked() {
+                            return Some(Err(anyhow::anyhow!("笔记库已锁定")));
+                        }
+                        backend.mark_internal_write();
+                        let res = vault.create_note(CreateNoteInput {
+                            title: Some(title),
+                            body: Some(body),
+                            folder: Some(folder),
+                            ..Default::default()
+                        });
+                        drop(vault);
+                        backend.mark_internal_write();
+                        if let Ok(ref created) = res {
+                            guard.record_adopted_created(created.clone());
+                        }
+                        Some(res)
+                    })
+                    .await;
+                let _ = this.update(cx, |card, cx| {
+                    if cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    card.save_inflight = None;
+                    let still_latest = card.save_gen == target_gen && !card.save_pending_rerun;
+                    match bg {
+                        Some(Ok(created)) => {
+                            let _ = card.draft.lock().unwrap().take_adopted_created();
+                            card.note_id = Some(created.id.clone());
+                            card.note_title_cache = created.title.clone();
+                            card.edit_base = Some(created.clone());
+                            card.folder = created.folder.clone();
+                            if still_latest {
+                                card.dirty = false;
+                                card.is_saving = false;
+                                card.save_task = None;
+                                card.status_text = "已保存".into();
+                            }
+                            card.sync_manager_meta(cx);
+                            card.backend.emit_event(VaultEvent {
+                                kind: "created".into(),
+                                note_id: Some(created.id.clone()),
+                                title: Some(created.title.clone()),
+                                source: Some("user".into()),
+                            });
+                            let _ =
+                                card.backend
+                                    .card_action_tx
+                                    .send(CardToMainAction::VaultMutated {
+                                        note_id: created.id.clone(),
+                                        updated: Some(Box::new(created)),
+                                        immediate_sync: true,
+                                    });
+                            cx.notify();
+                        }
+                        Some(Err(_)) if still_latest => {
+                            card.save_failed(cx);
+                        }
+                        Some(Err(_)) | None => {}
+                    }
+                    if card.save_pending_rerun && card.dirty {
+                        card.save_pending_rerun = false;
+                        card.start_async_save(cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let Some(note_id) = self.note_id.clone() else {
+            self.save_inflight = None;
+            return;
+        };
+        let Some(mut draft) = self.edit_base.clone().filter(|base| base.id == note_id) else {
+            self.save_inflight = None;
+            self.save_failed(cx);
+            return;
+        };
+        let title_changed = draft.title
+            != (if raw_title.is_empty() {
+                "无标题"
+            } else {
+                raw_title.as_str()
+            });
+        draft.title = if raw_title.is_empty() {
+            "无标题".to_string()
+        } else {
+            raw_title
+        };
+        draft.body = body;
+        let base_opt = self.edit_base.clone();
+        let password = self.backend.unlocked_password(&note_id);
+        if encrypted && password.is_none() {
+            self.save_inflight = None;
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            let bg = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut guard = draft_lock.lock().unwrap();
+                    if worker_cancelled.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    let vault = backend.vault.read().unwrap();
+                    if vault.locked() {
+                        return Some((
+                            Err(anyhow::anyhow!("笔记库已锁定")),
+                            false,
+                            false,
+                            false,
+                            draft,
+                            password,
+                        ));
+                    }
+                    backend.mark_internal_write();
+                    let (res, merged, conflict, same_content) =
+                        guard.save(&vault, &draft, base_opt.as_ref(), password.as_deref());
+                    drop(vault);
+                    backend.mark_internal_write();
+                    Some((res, merged, conflict, same_content, draft, password))
+                })
+                .await;
+
+            let _ = this.update(cx, |card, cx| {
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                card.save_inflight = None;
+                let still_latest = card.save_gen == target_gen && !card.save_pending_rerun;
+                let Some((res, merged, conflict, same_content, draft, password)) = bg else {
+                    return;
+                };
+                if let Ok(updated) = res {
+                    if conflict {
+                        card.note_id = Some(updated.id.clone());
+                        if let Some(password) = password {
+                            card.backend.set_unlocked_password(&updated.id, password);
+                        }
+                    }
+                    let note_id = updated.id.clone();
+                    card.folder.clone_from(&updated.folder);
+                    if card.encrypted && card.backend.is_note_unlocked(&note_id) {
+                        card.backend.cache_decrypted_body(
+                            &note_id,
+                            updated.updated,
+                            updated.body.clone(),
+                        );
+                    }
+                    card.note_title_cache = updated.title.clone();
+                    if still_latest || (!merged && !conflict) {
+                        card.edit_base = if merged || conflict {
+                            Some(draft)
+                        } else {
+                            Some(updated.clone())
+                        };
+                        if let Some(base) = &mut card.edit_base {
+                            base.id.clone_from(&updated.id);
+                            base.updated = updated.updated;
+                        }
+                    }
+                    if still_latest {
+                        card.dirty = false;
+                        card.is_saving = false;
+                        card.save_task = None;
+                        card.status_text = if conflict {
+                            "已另存为冲突副本".into()
+                        } else if merged {
+                            "已合并外部修改".into()
+                        } else if card.encrypted {
+                            "已加密保存".into()
+                        } else {
+                            "已保存".into()
+                        };
+                    }
+                    if !same_content {
+                        card.backend.emit_event(VaultEvent {
+                            kind: "updated".into(),
+                            note_id: Some(note_id.clone()),
+                            title: Some(updated.title.clone()),
+                            source: Some("user".into()),
+                        });
+                        let _ = card
+                            .backend
+                            .card_action_tx
+                            .send(CardToMainAction::VaultMutated {
+                                note_id,
+                                updated: Some(Box::new(updated)),
+                                immediate_sync: false,
+                            });
+                    }
+                    if title_changed || conflict {
+                        card.sync_manager_meta(cx);
+                    }
+                    cx.notify();
+                } else if still_latest {
+                    card.save_failed(cx);
+                }
+                if card.save_pending_rerun && card.dirty {
+                    card.save_pending_rerun = false;
+                    card.start_async_save(cx);
                 }
             });
         })
@@ -1930,6 +2200,14 @@ impl DesktopCardView {
     fn ensure_note_created(&mut self, cx: &mut Context<Self>) -> Option<String> {
         if let Some(ref id) = self.note_id {
             return Some(id.clone());
+        }
+        if let Some(created) = self.draft.lock().unwrap().take_adopted_created() {
+            self.note_id = Some(created.id.clone());
+            self.note_title_cache = created.title.clone();
+            self.edit_base = Some(created.clone());
+            self.folder = created.folder.clone();
+            self.sync_manager_meta(cx);
+            return Some(created.id);
         }
         let raw_title = self.title_input.read(cx).value().trim().to_string();
         let body = self.body_input.read(cx).value().to_string();
@@ -1968,6 +2246,7 @@ impl DesktopCardView {
             .card_action_tx
             .send(CardToMainAction::VaultMutated {
                 note_id: created.id.clone(),
+                updated: Some(Box::new(created.clone())),
                 immediate_sync: true,
             });
         Some(created.id)
@@ -1978,6 +2257,12 @@ impl DesktopCardView {
     }
 
     fn flush_save_with_notify(&mut self, notify_main_async: bool, cx: &mut Context<Self>) -> bool {
+        self.save_task = None;
+        if let Some(cancelled) = self.save_inflight.take() {
+            cancelled.store(true, Ordering::Release);
+        }
+        self.save_pending_rerun = false;
+        self.save_gen = self.save_gen.wrapping_add(1);
         if self.is_locked() || !self.dirty {
             self.is_saving = false;
             return false;
@@ -1986,6 +2271,15 @@ impl DesktopCardView {
         let body = self.body_input.read(cx).value().to_string();
 
         // Don't create empty junk notes if user opened a brand-new card via shortcut and typed nothing
+        if self.note_id.is_none()
+            && let Some(created) = self.draft.lock().unwrap().take_adopted_created()
+        {
+            self.note_id = Some(created.id.clone());
+            self.note_title_cache = created.title.clone();
+            self.edit_base = Some(created.clone());
+            self.folder = created.folder.clone();
+            self.sync_manager_meta(cx);
+        }
         if self.note_id.is_none() && raw_title.is_empty() && body.trim().is_empty() {
             self.dirty = false;
             self.is_saving = false;
@@ -2019,15 +2313,15 @@ impl DesktopCardView {
             self.save_failed(cx);
             return false;
         };
+        let title_changed = draft.title != title;
         draft.title = title;
         draft.body = body;
         let password = self.backend.unlocked_password(&note_id);
-        let (result, merged, conflict, _) = self.draft.save(
-            &self.backend.vault.write().unwrap(),
-            &draft,
-            self.edit_base.as_ref(),
-            password.as_deref(),
-        );
+        let (result, merged, conflict, same_content) = {
+            let mut draft_guard = self.draft.lock().unwrap();
+            let vault = self.backend.vault.read().unwrap();
+            draft_guard.save(&vault, &draft, self.edit_base.as_ref(), password.as_deref())
+        };
         if let Ok(updated) = result {
             if conflict {
                 self.note_id = Some(updated.id.clone());
@@ -2062,22 +2356,27 @@ impl DesktopCardView {
             } else {
                 "已保存".into()
             };
-            self.backend.emit_event(VaultEvent {
-                kind: "updated".into(),
-                note_id: Some(note_id.clone()),
-                title: Some(updated.title.clone()),
-                source: Some("user".into()),
-            });
-            if notify_main_async {
-                let _ = self
-                    .backend
-                    .card_action_tx
-                    .send(CardToMainAction::VaultMutated {
-                        note_id,
-                        immediate_sync: false,
-                    });
+            if !same_content {
+                self.backend.emit_event(VaultEvent {
+                    kind: "updated".into(),
+                    note_id: Some(note_id.clone()),
+                    title: Some(updated.title.clone()),
+                    source: Some("user".into()),
+                });
+                if notify_main_async {
+                    let _ = self
+                        .backend
+                        .card_action_tx
+                        .send(CardToMainAction::VaultMutated {
+                            note_id,
+                            updated: Some(Box::new(updated)),
+                            immediate_sync: false,
+                        });
+                }
             }
-            self.sync_manager_meta(cx);
+            if title_changed || conflict {
+                self.sync_manager_meta(cx);
+            }
             cx.notify();
             return true;
         }
@@ -2295,6 +2594,7 @@ impl DesktopCardView {
                     .card_action_tx
                     .send(CardToMainAction::VaultMutated {
                         note_id: nid,
+                        updated: None,
                         immediate_sync: true,
                     });
                 cx.notify();
@@ -2354,6 +2654,7 @@ impl DesktopCardView {
                     .card_action_tx
                     .send(CardToMainAction::VaultMutated {
                         note_id: nid,
+                        updated: None,
                         immediate_sync: false,
                     });
                 self.focus_body_at_end(window, cx);
@@ -2398,6 +2699,7 @@ impl DesktopCardView {
             .card_action_tx
             .send(CardToMainAction::VaultMutated {
                 note_id: nid,
+                updated: None,
                 immediate_sync: false,
             });
         cx.notify();
@@ -2470,6 +2772,7 @@ impl DesktopCardView {
                     .card_action_tx
                     .send(CardToMainAction::VaultMutated {
                         note_id: nid,
+                        updated: None,
                         immediate_sync: true,
                     });
                 self.focus_body_at_end(window, cx);

@@ -641,6 +641,22 @@ impl MyNoteApp {
                             .on_click(cx.listener(|this,_,window,cx|this.open_table(window,cx))).child("编辑表格"))
                         .child(fmt_btn("fmt-hr", "分割线", "\n---\n", cx))
                         .child(fmt_btn("fmt-link", "链接", "[链接文字](https://)", cx))
+                        .child(
+                            div()
+                                .id("fmt-wiki-link")
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(5.))
+                                .text_size(px(12.))
+                                .text_color(t::fg2())
+                                .hover(|s| s.bg(t::bg3()).text_color(t::amber()))
+                                .active(|a| a.bg(t::bg4()).text_color(t::amber()))
+                                .pressable()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_link_note_picker(window, cx);
+                                }))
+                                .child("关联"),
+                        )
                         .with_animation(
                             fmt_anim_id,
                             Animation::new(Duration::from_millis(200)).with_easing(ease_out_cubic),

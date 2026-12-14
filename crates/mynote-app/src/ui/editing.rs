@@ -4,9 +4,20 @@ use mynote_core::{CreateNoteInput, Note, UpdateNoteInput, Vault};
 pub(super) struct Draft {
     session: String,
     pending: bool,
+    last_saved: Option<Note>,
+    adopted_created: Option<Note>,
 }
 
 impl Draft {
+    pub fn record_adopted_created(&mut self, note: Note) {
+        self.last_saved = Some(note.clone());
+        self.adopted_created = Some(note);
+    }
+
+    pub fn take_adopted_created(&mut self) -> Option<Note> {
+        self.adopted_created.take()
+    }
+
     pub fn checkpoint(&mut self, vault: &Vault, note: &Note, password: Option<&str>) {
         if self.session.is_empty() {
             self.session = mynote_core::generate_token();
@@ -26,15 +37,33 @@ impl Draft {
         base: Option<&Note>,
         password: Option<&str>,
     ) -> (anyhow::Result<Note>, bool, bool, bool) {
-        let outcome = save(vault, draft, base, password);
+        // If an async save completed just before a foreground flush cancelled its UI callback,
+        // use that newer own-save snapshot as the base so we never create spurious conflicts.
+        let effective_base = match (base, self.last_saved.as_ref()) {
+            (Some(b), Some(last))
+                if b.id == draft.id && last.id == draft.id && last.updated > b.updated =>
+            {
+                Some(last)
+            }
+            (None, Some(last)) if last.id == draft.id => Some(last),
+            _ => base,
+        };
+        let outcome = save(vault, draft, effective_base, password);
         if outcome.0.is_err() {
             self.checkpoint(vault, draft, password);
-        } else if self.pending
-            && vault
-                .finish_draft(&draft.id, password, &self.session)
-                .is_ok()
-        {
-            self.pending = false;
+        } else {
+            if let Ok(ref saved) = outcome.0
+                && !outcome.2
+            {
+                self.last_saved = Some(saved.clone());
+            }
+            if self.pending
+                && vault
+                    .finish_draft(&draft.id, password, &self.session)
+                    .is_ok()
+            {
+                self.pending = false;
+            }
         }
         outcome
     }
@@ -75,6 +104,14 @@ pub(super) fn save(
                 original.body != disk.body
             }
     });
+    if !diverged
+        && draft.encrypted
+        && let Some(original) = base
+        && original.title == draft.title
+        && original.body.replace("\r\n", "\n") == draft.body.replace("\r\n", "\n")
+    {
+        return (Ok(original.clone()), false, false, true);
+    }
     if diverged {
         let merged = base
             .filter(|original| original.id == disk.id && !original.encrypted && !disk.encrypted)
@@ -155,6 +192,65 @@ mod tests {
         assert!(conflict);
         assert_ne!(copy?.id, original.id);
         assert_eq!(vault.get_note(&original.id)?.body, saved.body);
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_saves_skip_noop_reject_wrong_password_and_avoid_false_conflicts()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let vault = Vault::open(root.path().into())?;
+        let created = vault.create_note(CreateNoteInput {
+            title: Some("私密便签".into()),
+            body: Some("初始内容".into()),
+            ..Default::default()
+        })?;
+        vault.encrypt_note(&created.id, "secret-123")?;
+        let unlocked = vault.decrypt_note_content(&created.id, "secret-123", false)?;
+
+        // No-op encrypted save must not rewrite disk or bump timestamp
+        let mut draft_state = Draft::default();
+        let (same, merged, conflict, same_content) =
+            draft_state.save(&vault, &unlocked, Some(&unlocked), Some("secret-123"));
+        let same = same?;
+        assert!(!merged && !conflict && same_content);
+        assert_eq!(same.updated, unlocked.updated);
+
+        // First edit records revision and caches verified cipher + edit window
+        let mut edited1 = unlocked.clone();
+        edited1.body = "第一次修改".into();
+        let (saved1, _, conflict1, same1) =
+            draft_state.save(&vault, &edited1, Some(&unlocked), Some("secret-123"));
+        let saved1 = saved1?;
+        assert!(!conflict1 && !same1);
+        assert_eq!(saved1.id, created.id);
+        assert_eq!(
+            vault
+                .decrypt_note_content(&created.id, "secret-123", false)?
+                .body,
+            "第一次修改"
+        );
+        assert_eq!(vault.revisions(&created.id, Some("secret-123"))?.len(), 1);
+
+        // Second rapid edit (simulating stale UI base after cancelled async save)
+        // must use Draft's last_saved without spurious conflict, and still reject wrong password
+        let mut edited2 = edited1.clone();
+        edited2.body = "第二次快速修改".into();
+        let (wrong_res, _, _, _) =
+            draft_state.save(&vault, &edited2, Some(&unlocked), Some("wrong-pass"));
+        assert!(wrong_res.is_err());
+
+        let (saved2, _, conflict2, same2) =
+            draft_state.save(&vault, &edited2, Some(&unlocked), Some("secret-123"));
+        let saved2 = saved2?;
+        assert!(!conflict2 && !same2);
+        assert_eq!(saved2.id, created.id);
+        assert_eq!(
+            vault
+                .decrypt_note_content(&created.id, "secret-123", false)?
+                .body,
+            "第二次快速修改"
+        );
         Ok(())
     }
 }
