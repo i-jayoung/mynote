@@ -996,11 +996,34 @@ impl MyNoteApp {
             if app.config.secure {
                 app.refresh_vault_data(cx);
             } else {
+                let mut need_catalog = true;
                 if let Some(catalog) = startup.take(&app.backend, &app.config.vault_path) {
                     app.notes = catalog.notes;
                     app.search = catalog.index;
+                    if catalog.full_ready {
+                        app.folders = catalog.folders;
+                        app.trash_notes = catalog.trash;
+                        app.tags = mynote_core::Vault::count_tags(
+                            app.notes.iter().flat_map(|note| note.tags.iter().cloned()),
+                        );
+                        need_catalog = false;
+                        // Persist warm catalog cache quietly in the background without blocking startup.
+                        let cache_root = app.config.vault_path.clone();
+                        let cache_notes = app.notes.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("catalog-cache".into())
+                            .spawn(move || {
+                                if let Ok(vault) =
+                                    mynote_core::Vault::open_existing_plain(cache_root)
+                                {
+                                    let _ = vault.index_catalog(&cache_notes);
+                                }
+                            });
+                    }
                 }
-                app.start_catalog(window, cx);
+                if need_catalog {
+                    app.start_catalog(window, cx);
+                }
             }
             app.restore_workspace(window, cx);
         }
@@ -1044,29 +1067,46 @@ impl MyNoteApp {
         self.catalog_edits.clear();
         let root = self.config.vault_path.clone();
         let scan_root = root.clone();
-        self.catalog_job = Some(cx.spawn_in(window, async move |weak, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
+        // Run directory scan on a dedicated OS thread so GPUI's background_executor pool
+        // can never starve or stall initial note indexing, and write the disposable SQLite
+        // catalog cache AFTER sending the notes to the UI.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let spawned = std::thread::Builder::new()
+            .name("catalog-scan".into())
+            .spawn(move || {
+                let outcome =
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                         let vault = mynote_core::Vault::open_existing_plain(scan_root)?;
                         let mut index = search::Index::default();
                         let notes = vault.list_with_visitor(&SearchFilter::default(), |note| {
                             index.update(note)
                         })?;
-                        let _ = vault.index_catalog(&notes);
-                        Ok::<_, anyhow::Error>((
-                            notes,
-                            index,
-                            vault.list_folders()?,
-                            vault.list_trash()?,
-                        ))
+                        let folders = vault.list_folders()?;
+                        let trash = vault.list_trash()?;
+                        Ok::<_, anyhow::Error>((vault, notes, index, folders, trash))
                     })) {
                         Ok(res) => res,
                         Err(_) => Err(anyhow::anyhow!("索引线程异常中断")),
+                    };
+                match outcome {
+                    Ok((vault, notes, index, folders, trash)) => {
+                        let cache_notes = notes.clone();
+                        let _ = tx.send(Ok((notes, index, folders, trash)));
+                        let _ = vault.index_catalog(&cache_notes);
                     }
-                })
-                .await;
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.show_toast("无法启动索引线程，请重试", false, cx);
+            return;
+        }
+        self.catalog_job = Some(cx.spawn_in(window, async move |weak, cx| {
+            let result = rx
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("索引线程异常中断")));
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.catalog_job = None;
                 if this.guard.locked || this.config.vault_path != root {
@@ -2205,6 +2245,39 @@ impl MyNoteApp {
         }
     }
 
+    /// Ensures the given note is visible in the middle note list and scrolled into the
+    /// visible viewport (clearing a mismatched search/folder/tag filter when jumping via
+    /// wiki link, relation panel, daily note, search palette, or tab switch).
+    pub(super) fn ensure_note_visible_in_list(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_trash_view() || !self.notes.iter().any(|n| n.id == id) {
+            return;
+        }
+        let in_list = self.view != "tasks"
+            && self.view != "recent"
+            && self.filtered_notes(cx).iter().any(|n| n.id == id);
+        if !in_list {
+            if !self.search_input.read(cx).value().trim().is_empty() {
+                self.search_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            let still_missing = self.view == "tasks"
+                || self.view == "recent"
+                || !self.filtered_notes(cx).iter().any(|n| n.id == id);
+            if still_missing {
+                self.view = "all".into();
+                self.view_switch_seq = self.view_switch_seq.wrapping_add(1);
+                self.prev_selected_idx = None;
+                self.note_list_follow.reset();
+            }
+        }
+        self.note_list_follow.reveal(id);
+    }
+
     pub(super) fn select_note(
         &mut self,
         id: Option<String>,
@@ -2293,6 +2366,9 @@ impl MyNoteApp {
                 [self.outline_open_preview, self.outline_open_split] = position.outline;
             }
             self.tab_ui.reveal = true;
+            self.note_list_follow.reveal(&note.id);
+        } else if in_trash && let Some(note) = &self.active_note {
+            self.note_list_follow.reveal(&note.id);
         }
         self.active_note_base = self.active_note.clone();
         self.backend

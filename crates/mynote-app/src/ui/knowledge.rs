@@ -797,6 +797,11 @@ impl MyNoteApp {
                             cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.tab_change(window, cx, |space| space.jump(&middle_id, true));
+                                if this.active_note.as_ref().map(|n| n.id.as_str())
+                                    == Some(middle_id.as_str())
+                                {
+                                    this.ensure_note_visible_in_list(&middle_id, window, cx);
+                                }
                             }),
                         )
                         .on_click(
@@ -808,6 +813,11 @@ impl MyNoteApp {
                                     modifiers.control
                                 };
                                 this.tab_change(window, cx, |space| space.jump(&id, keep));
+                                if this.active_note.as_ref().map(|n| n.id.as_str())
+                                    == Some(id.as_str())
+                                {
+                                    this.ensure_note_visible_in_list(&id, window, cx);
+                                }
                             }),
                         )
                         .child(

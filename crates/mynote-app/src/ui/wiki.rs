@@ -364,9 +364,13 @@ impl MyNoteApp {
         let map = LinkMap::new(&self.notes);
         if let Some(id) = map.resolve(key).map(str::to_owned) {
             if self.workspace.id() == Some(&id) {
+                self.ensure_note_visible_in_list(&id, window, cx);
                 self.show_toast("链接指向当前笔记", false, cx);
             } else {
                 self.tab_change(window, cx, |space| space.jump(&id, keep));
+                if self.active_note.as_ref().map(|n| n.id.as_str()) == Some(id.as_str()) {
+                    self.ensure_note_visible_in_list(&id, window, cx);
+                }
             }
             return;
         }

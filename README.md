@@ -4,39 +4,39 @@
 
 MyNote 坚持**本地优先**与**隐私保护**：不登录即可直接管理任意本地 `.md` 目录，登录云端后自动切换到端到端加密的专属云空间；内置多标签工作区、双向链接、悬浮桌面便签、多平台加密备份，以及开箱即用的 **本地 HTTP API**、**MCP Server** 与 **AI Skill**。
 
-- **当前正式版本**：`v0.4.7`（[GitHub Releases](https://github.com/i-jayoung/mynote/releases/latest) · [历次更新](docs/CHANGELOG.md)）
+- **当前正式版本**：`v0.4.8`（[GitHub Releases](https://github.com/i-jayoung/mynote/releases/latest) · [历次更新](docs/CHANGELOG.md)）
 - **云端同步服务**：[mynote.demoo.org](https://mynote.demoo.org/v1/health)
 - **开源协议**：[MIT License](LICENSE)
 
 ---
 
-## 下载与安装（v0.4.7）
+## 下载与安装（v0.4.8）
 
 ### 方式一：应用内一键更新（推荐）
 
-**已有 v0.3.10 或更高版本**，点击左下角版本号或打开 **设置 → 关于与更新 → 检查更新** 即可自动获取并校验 `v0.4.7`。安装版支持自动下载与退出时升级；便携版下载同架构压缩包后手动解压替换。无需安装编译工具或下载源码。
+**已有 v0.3.10 或更高版本**，点击左下角版本号或打开 **设置 → 关于与更新 → 检查更新** 即可自动获取并校验 `v0.4.8`。安装版支持自动下载与退出时升级；便携版下载同架构压缩包后手动解压替换。无需安装编译工具或下载源码。
 
-### 方式二：直接下载 v0.4.7 安装包或便携版
+### 方式二：直接下载 v0.4.8 安装包或便携版
 
 所有官方构建均包含桌面应用 `MyNote` 与同架构 `mynote-mcp`：
 
 | 平台与架构 | 安装向导（推荐） | 免安装便携版 |
 | --- | --- | --- |
-| **Windows x64**（Intel / AMD 64 位） | [MyNote-0.4.7-windows-x64-Setup.exe](https://mynote.demoo.org/v1/updates/0.4.7/MyNote-0.4.7-windows-x64-Setup.exe) | [MyNote-0.4.7-windows-x64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.7/MyNote-0.4.7-windows-x64-portable.zip) |
-| **Windows ARM64** | [MyNote-0.4.7-windows-arm64-Setup.exe](https://mynote.demoo.org/v1/updates/0.4.7/MyNote-0.4.7-windows-arm64-Setup.exe) | [MyNote-0.4.7-windows-arm64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.7/MyNote-0.4.7-windows-arm64-portable.zip) |
-| **macOS Apple Silicon**（M 系列） | [MyNote-0.4.7-macos-arm64.pkg](https://mynote.demoo.org/v1/updates/0.4.7/MyNote-0.4.7-macos-arm64.pkg) | [MyNote-0.4.7-macos-arm64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.7/MyNote-0.4.7-macos-arm64-portable.zip) |
-| **macOS Intel**（x86_64） | [MyNote-0.4.7-macos-x86_64.pkg](https://mynote.demoo.org/v1/updates/0.4.7/MyNote-0.4.7-macos-x86_64.pkg) | [MyNote-0.4.7-macos-x86_64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.7/MyNote-0.4.7-macos-x86_64-portable.zip) |
+| **Windows x64**（Intel / AMD 64 位） | [MyNote-0.4.8-windows-x64-Setup.exe](https://mynote.demoo.org/v1/updates/0.4.8/MyNote-0.4.8-windows-x64-Setup.exe) | [MyNote-0.4.8-windows-x64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.8/MyNote-0.4.8-windows-x64-portable.zip) |
+| **Windows ARM64** | [MyNote-0.4.8-windows-arm64-Setup.exe](https://mynote.demoo.org/v1/updates/0.4.8/MyNote-0.4.8-windows-arm64-Setup.exe) | [MyNote-0.4.8-windows-arm64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.8/MyNote-0.4.8-windows-arm64-portable.zip) |
+| **macOS Apple Silicon**（M 系列） | [MyNote-0.4.8-macos-arm64.pkg](https://mynote.demoo.org/v1/updates/0.4.8/MyNote-0.4.8-macos-arm64.pkg) | [MyNote-0.4.8-macos-arm64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.8/MyNote-0.4.8-macos-arm64-portable.zip) |
+| **macOS Intel**（x86_64） | [MyNote-0.4.8-macos-x86_64.pkg](https://mynote.demoo.org/v1/updates/0.4.8/MyNote-0.4.8-macos-x86_64.pkg) | [MyNote-0.4.8-macos-x86_64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.8/MyNote-0.4.8-macos-x86_64-portable.zip) |
 
 如需含离线自动选架构引导器（`Install-Windows.cmd` / `Install-Mac.command`）与完整 `.sha256` 校验文件的合集包，请前往 [GitHub Releases](https://github.com/i-jayoung/mynote/releases/latest) 下载。
 
 > **签名提示**：更新清单与安装包摘要使用 **Ed25519** 签名校验，但当前安装包尚未配置 Windows Authenticode 代码签名和 Apple Developer ID 签名/公证，操作系统首次运行时可能提示未知发布者。详见[安装步骤](#安装说明)与[更新说明与故障排查](docs/UPDATES.md)。
 
-### v0.4.7 主要更新
+### v0.4.8 主要更新
 
-- **彻底修复主界面「未响应」与索引卡死**：将周期工作区保存、窗口位置写入、桌面卡片恢复、文件监听刷新与云端同步后的全库重建全部移出主 UI 线程；加固启动索引防卡死并自动跳过构建缓存目录与超大非笔记文件。
-- **全面消除桌面卡片与加密笔记输入卡顿**：桌面悬浮卡片与主编辑器采用后台异步保存与共享读锁，5 分钟编辑窗口内跳过重复历史加解密与密码校验，避免触发主窗口全库重扫。
-- **工具栏一键关联内部笔记**：在编辑工具栏「链接」右侧新增「关联」按钮，点击即可搜索并插入内部笔记双向链接（支持选中文本自动作为别名），并同步更新关联面板。
-- **更宽敞的主界面与精简登录提示**：默认主窗口适度加宽至 `1340 × 820`（自动适配屏幕尺寸），登录过渡文案精简为「正在登录中...」。
+- **秒开启动，消除「正在索引…」卡顿**：启动线程与 GPU / 字体初始化并行完成冷启动扫描，`index.sqlite` 启用 WAL 模式，独立索引线程优先向界面交付笔记，避免首次打开卡在「正在读取笔记…」。
+- **跳转笔记自动滚动定位到可视范围**：点击 `[[关联链接]]`、关联笔记面板、今日笔记/日历、命令面板搜索、切换标签页、前进/后退、恢复关闭标签及快捷键切篇时，左侧笔记列表自动切到可见视图并滚动定位选中卡片。
+- **彻底修复主界面「未响应」与输入卡顿**：周期工作区保存、窗口位置写入、桌面卡片恢复、文件监听刷新与云端同步重建全部移出主 UI 线程，桌面卡片与加密笔记后台异步无卡顿输入。
+- **工具栏一键关联内部笔记与界面打磨**：工具栏「链接」右侧新增「关联」按钮；默认主界面加宽至 `1340 × 820`；登录过渡文案精简为「正在登录中...」。
 
 完整变更记录见 [docs/CHANGELOG.md](docs/CHANGELOG.md)，工作区升级细节见 [docs/V0.4.0.md](docs/V0.4.0.md)。
 

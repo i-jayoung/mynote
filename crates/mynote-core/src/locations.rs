@@ -17,6 +17,7 @@ impl Vault {
         std::fs::create_dir_all(&dir)?;
         let db = Connection::open(dir.join("index.sqlite"))?;
         let _ = db.busy_timeout(std::time::Duration::from_millis(500));
+        let _ = db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS paths(id TEXT PRIMARY KEY, path TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS catalog(id TEXT PRIMARY KEY, summary BLOB NOT NULL);",

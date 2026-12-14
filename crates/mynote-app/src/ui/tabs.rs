@@ -428,6 +428,9 @@ impl MyNoteApp {
             if keep {
                 self.workspace.promote();
             }
+            if let Some(id) = self.active_note.as_ref().map(|n| n.id.clone()) {
+                self.ensure_note_visible_in_list(&id, window, cx);
+            }
             cx.notify();
             return;
         }
@@ -437,6 +440,9 @@ impl MyNoteApp {
                 space.promote();
             }
         });
+        if let Some(id) = self.active_note.as_ref().map(|n| n.id.clone()) {
+            self.ensure_note_visible_in_list(&id, window, cx);
+        }
     }
 
     pub(super) fn navigate(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -450,6 +456,9 @@ impl MyNoteApp {
                 vault.get_note(id).is_ok_and(|note| note.id == id)
             });
         });
+        if let Some(id) = self.active_note.as_ref().map(|n| n.id.clone()) {
+            self.ensure_note_visible_in_list(&id, window, cx);
+        }
     }
 
     pub(super) fn workspace_key(
@@ -518,6 +527,9 @@ impl MyNoteApp {
             2 => {
                 self.tab_change(window, cx, Workspace::reopen);
                 if self.workspace.tabs.len() > len {
+                    if let Some(id) = self.active_note.as_ref().map(|n| n.id.clone()) {
+                        self.ensure_note_visible_in_list(&id, window, cx);
+                    }
                     self.show_toast("已重新打开标签页", false, cx);
                 }
             }
@@ -556,6 +568,9 @@ impl MyNoteApp {
             self.view = "all".into();
         }
         self.tab_change(window, cx, |space| space.jump(&id, keep));
+        if self.active_note.as_ref().map(|n| n.id.as_str()) == Some(id.as_str()) {
+            self.ensure_note_visible_in_list(&id, window, cx);
+        }
         if query.is_empty() || self.saving || self.is_active_note_locked() {
             return;
         }

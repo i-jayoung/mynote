@@ -720,8 +720,12 @@ impl MyNoteApp {
             self.refresh_vault_data(cx);
             desktop_card::DesktopCardManager::sync_note(&note.id, cx);
         }
+        let daily_id = note.id.clone();
         self.select_note(Some(note.id), window, cx);
         self.workspace.promote();
+        if self.active_note.as_ref().map(|n| n.id.as_str()) == Some(daily_id.as_str()) {
+            self.ensure_note_visible_in_list(&daily_id, window, cx);
+        }
         if let Some(offset) = cursor.filter(|offset| note.body.is_char_boundary(*offset)) {
             if self.mode == EditorMode::Preview {
                 self.set_editor_mode(EditorMode::Edit, window, cx);
@@ -943,7 +947,10 @@ impl MyNoteApp {
                     .pressable()
                     .hover(|hover| hover.bg(t::bg3()).text_color(t::fg()))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_from_list(id.clone(), true, window, cx)
+                        this.open_from_list(id.clone(), true, window, cx);
+                        if this.active_note.as_ref().map(|n| n.id.as_str()) == Some(id.as_str()) {
+                            this.ensure_note_visible_in_list(&id, window, cx);
+                        }
                     }))
                     .child(
                         div()

@@ -27,6 +27,7 @@ pub(super) struct ListFollow {
     last: Option<Selection>,
     viewport: (f32, f32),
     motion: Option<Reorder>,
+    pending_reveal: Option<String>,
 }
 
 struct Selection {
@@ -104,6 +105,26 @@ impl Reorder {
     }
 }
 
+fn reveal_scroll_target(
+    top: f32,
+    bottom: f32,
+    scroll: f32,
+    height: f32,
+    max_scroll: f32,
+) -> Option<f32> {
+    if height <= 0. || (top >= scroll && bottom <= scroll + height) {
+        return None;
+    }
+    let raw = if bottom <= scroll || top >= scroll + height {
+        top - (height - CARD_HEIGHT).max(0.) * 0.30
+    } else if top < scroll {
+        top
+    } else {
+        bottom - height
+    };
+    Some(raw.clamp(0., max_scroll.max(0.)))
+}
+
 impl ListFollow {
     pub(super) fn viewport_changed(&self) -> bool {
         self.viewport
@@ -118,12 +139,55 @@ impl ListFollow {
         self.motion = None;
     }
 
-    fn update(&mut self, current: Option<Selection>, reduce_motion: bool) -> Option<Frame> {
+    /// Requests scrolling the middle note list so the card for `id` enters the visible viewport.
+    pub(super) fn reveal(&mut self, id: impl Into<String>) {
+        self.pending_reveal = Some(id.into());
+        self.motion = None;
+    }
+
+    fn update(
+        &mut self,
+        current: Option<Selection>,
+        list_len: usize,
+        recent: bool,
+        reduce_motion: bool,
+    ) -> Option<Frame> {
         let previous = std::mem::replace(&mut self.last, current);
         let now = Instant::now();
         let mut offset = self.scroll.offset();
         let scroll = f32::from(-offset.y);
         let height = f32::from(self.scroll.bounds().size.height);
+        let switched_note = match (&previous, self.last.as_ref()) {
+            (Some(old), Some(new)) => old.id != new.id || old.view != new.view,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if !recent
+            && let Some(new) = self.last.as_ref()
+            && (self.pending_reveal.as_deref() == Some(new.id.as_str()) || switched_note)
+        {
+            self.motion = None;
+            if height > 0. {
+                self.pending_reveal = None;
+                let top = new.index as f32 * STRIDE;
+                let bottom = top + CARD_HEIGHT;
+                let content_h = (list_len as f32 * STRIDE - GAP + 12.).max(0.);
+                let max_scroll =
+                    f32::from(self.scroll.max_offset().y).max((content_h - height).max(0.));
+                if let Some(target) = reveal_scroll_target(top, bottom, scroll, height, max_scroll)
+                {
+                    offset.y = px(-target);
+                    self.scroll.set_offset(offset);
+                }
+            } else {
+                // Viewport height is not measured yet on the first frame; keep pending until layout settles.
+                self.pending_reveal = Some(new.id.clone());
+            }
+            return None;
+        }
+        if recent || (self.last.is_none() && list_len > 0) {
+            self.pending_reveal = None;
+        }
         match (previous, self.last.as_ref()) {
             (Some(old), Some(new)) if old.id == new.id && old.view == new.view => {
                 if old.index != new.index {
@@ -186,6 +250,7 @@ impl MyNoteApp {
             .as_deref()
             .and_then(|aid| list.iter().position(|n| n.id == aid));
 
+        let recent = self.view == "recent";
         let frame = follow.update(
             active_idx.map(|index| Selection {
                 id: list[index].id.clone(),
@@ -193,6 +258,8 @@ impl MyNoteApp {
                 index,
                 updated: list[index].updated,
             }),
+            list.len(),
+            recent,
             cx.reduce_motion(),
         );
         if frame.is_some() {
@@ -212,7 +279,6 @@ impl MyNoteApp {
             })
             .unwrap_or_else(t::amber);
 
-        let recent = self.view == "recent";
         let frame = frame.filter(|_| !recent);
         let sliding_indicator: Option<AnyElement> = active_idx.filter(|_| !recent).map(|curr| {
             let to_y = curr as f32 * STRIDE;
@@ -997,5 +1063,58 @@ mod tests {
             assert_eq!(start.row_shift(row), shift);
             assert_eq!(end.row_shift(row), 0.);
         }
+    }
+
+    #[test]
+    fn reveal_scroll_target_brings_offscreen_and_clipped_cards_into_view() {
+        let height = 480.;
+        let max_scroll = 30. * STRIDE - height;
+
+        // Already completely visible: do not move viewport
+        assert_eq!(
+            reveal_scroll_target(
+                2. * STRIDE,
+                2. * STRIDE + CARD_HEIGHT,
+                0.,
+                height,
+                max_scroll
+            ),
+            None
+        );
+
+        // Far below viewport (e.g. jumping to a linked note or daily note at row 20)
+        let target_below = reveal_scroll_target(
+            20. * STRIDE,
+            20. * STRIDE + CARD_HEIGHT,
+            0.,
+            height,
+            max_scroll,
+        )
+        .expect("must scroll down to reveal row 20");
+        assert!(20. * STRIDE >= target_below);
+        assert!(20. * STRIDE + CARD_HEIGHT <= target_below + height);
+
+        // Far above viewport
+        let target_above = reveal_scroll_target(
+            2. * STRIDE,
+            2. * STRIDE + CARD_HEIGHT,
+            15. * STRIDE,
+            height,
+            max_scroll,
+        )
+        .expect("must scroll up to reveal row 2");
+        assert!(2. * STRIDE >= target_above);
+        assert!(2. * STRIDE + CARD_HEIGHT <= target_above + height);
+
+        // Partially clipped at bottom edge: scroll minimum amount to fit card bottom
+        let target_clip = reveal_scroll_target(
+            5. * STRIDE,
+            5. * STRIDE + CARD_HEIGHT,
+            50.,
+            height,
+            max_scroll,
+        )
+        .expect("must nudge down for clipped card");
+        assert_eq!(target_clip, 5. * STRIDE + CARD_HEIGHT - height);
     }
 }

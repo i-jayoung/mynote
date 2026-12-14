@@ -42,16 +42,16 @@
 - **下载中断**：重跑自动复用已校验通过的本地归档缓存；任意文件缺失、损坏、架构或提交不匹配均不会切换线上版本。
 - **版本保留策略**：线上 `mynote-updates` 桶保留当前版本及最近 3 个历史版本，自动清理更早版本。修复线上问题请升级版本号，禁止降级或替换同名已发布包。
 - **重打包历史标签**：`python -I -X utf8 -u scripts/build_all.py --tag v0.4.3`（仅打包，不发布）。
-- **只读验证线上状态**（无需私钥）：`node scripts/publish-updates.mjs verify 0.4.7`。
+- **只读验证线上状态**（无需私钥）：`node scripts/publish-updates.mjs verify 0.4.8`。
 
 ## 手工发布备用入口
 
 如需在外部环境完成平台代码签名或 Apple 公证，先将最终签名后的八个包和同名 `.sha256` 放入同一目录，再执行：
 
 ```powershell
-./scripts/Release-Desktop.ps1 -Version 0.4.7 -PackageDir dist/verified
-./scripts/Release-Desktop.ps1 -Version 0.4.7 -PackageDir dist/verified -Notes target/notes-0.4.7.txt -Publish
-node scripts/publish-updates.mjs verify 0.4.7
+./scripts/Release-Desktop.ps1 -Version 0.4.8 -PackageDir dist/verified
+./scripts/Release-Desktop.ps1 -Version 0.4.8 -PackageDir dist/verified -Notes target/notes-0.4.8.txt -Publish
+node scripts/publish-updates.mjs verify 0.4.8
 ```
 
 手工模式不替代 GitHub 来源校验，也不会自动创建或公开 GitHub Release。
@@ -67,7 +67,7 @@ node scripts/publish-updates.mjs verify 0.4.7
 
 根目录 `Cargo.toml` 的 `[workspace.package].version` 是唯一版本源。修改后运行 `cargo check --workspace --offline` 同步 `Cargo.lock`（缺依赖时去掉 `--offline`）。
 
-支持 `x.y.z-alpha.N`、`x.y.z-beta.N`、`x.y.z-rc.N` 与正式版 `x.y.z`（主版本 0–98，次版本/修订号 0–99，预发布序号 1–32）。应用左下角与安装向导标题显示三段版本号（如 `V0.4.7`），API、MCP、系统安装记录与产物文件名保留完整版本字符串。
+支持 `x.y.z-alpha.N`、`x.y.z-beta.N`、`x.y.z-rc.N` 与正式版 `x.y.z`（主版本 0–98，次版本/修订号 0–99，预发布序号 1–32）。应用左下角与安装向导标题显示三段版本号（如 `V0.4.8`），API、MCP、系统安装记录与产物文件名保留完整版本字符串。
 
 - **Windows**：文件版本为 `x.y.z.rank`（alpha / beta / rc 分别自 1 / 33 / 65 起算，正式版为 99）。
 - **macOS**：`CFBundleShortVersionString` 为三段版本，`CFBundleVersion` 为 `(100x + y + 1).z.rank`。

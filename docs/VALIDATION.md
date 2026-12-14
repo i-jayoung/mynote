@@ -1,5 +1,11 @@
 # 桌面版验证记录
 
+## V0.4.8 · 2026 年 12 月 15 日
+
+- `StartupCatalog` 新增冷启动并行全量扫描并在 `take()` 中限时等待（≤ 60ms），配合 `index.sqlite` WAL 模式与独立 `catalog-scan` OS 线程先交付 UI 后落盘缓存，彻底消除中小笔记库首次打开时的「正在索引… / 正在读取笔记…」卡顿且不拖慢万篇大库首帧。
+- `ListFollow` 新增 `pending_reveal` 与 `reveal_scroll_target` 逻辑，全链路覆盖 `[[关联链接]]`、关联笔记面板、今日笔记/日历、命令面板搜索、切换标签页、前进/后退、恢复关闭标签、新标签首页与 `select_note` 切篇，新增 `reveal_scroll_target_brings_offscreen_and_clipped_cards_into_view` 单元测试。
+- 全工作区 `cargo fmt --check`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、打包单测及更新单测全部通过。
+
 ## V0.4.7 · 2026 年 12 月 15 日
 
 - 周期性工作区保存（`checkpoint_workspace(false)`）改用后台线程 + `vault.try_read()`，窗口尺寸持久化（`remember_window`）与桌面卡片恢复（`DesktopCardManager::restore_persisted`）移至后台，云端同步与文件监控触发的库刷新统一走 `refresh_vault_async` 并在后台完成搜索索引重建与加密笔记明文缓存复用，避免主 UI 线程因锁竞争或重扫出现「未响应」。

@@ -7,26 +7,70 @@ pub(super) struct Catalog {
     root: std::path::PathBuf,
     pub notes: Vec<mynote_core::NoteSummary>,
     pub index: Index,
+    pub folders: Vec<mynote_core::FolderInfo>,
+    pub trash: Vec<mynote_core::NoteSummary>,
+    /// True when the startup thread already completed a full scan (cold cache fallback),
+    /// allowing `MyNoteApp` to skip the redundant post-window `start_catalog` scan.
+    pub full_ready: bool,
 }
 
 impl Catalog {
-    fn cached(backend: &super::AppBackend) -> Option<Self> {
-        let vault = backend.vault.read().ok()?;
-        if vault.secure() {
+    fn load(backend: &super::AppBackend, allow_cold_scan: bool) -> Option<Self> {
+        let root = {
+            let vault = backend.vault.read().ok()?;
+            if vault.secure() {
+                return None;
+            }
+            vault.root().to_owned()
+        };
+        if let Ok(vault) = backend.vault.read()
+            && vault.root() == root
+            && !vault.secure()
+            && let Ok(notes) = vault.cached_catalog()
+            && !notes.is_empty()
+        {
+            drop(vault);
+            let mut index = Index::default();
+            for note in &notes {
+                index.add_metadata(note);
+            }
+            return Some(Self {
+                root,
+                notes,
+                index,
+                folders: Vec::new(),
+                trash: Vec::new(),
+                full_ready: false,
+            });
+        }
+        if !allow_cold_scan {
             return None;
         }
-        let root = vault.root().to_owned();
-        let notes = vault.cached_catalog().ok()?;
-        drop(vault);
+        // Cold start (first open or empty index.sqlite): scan immediately on the startup thread
+        // while GPUI initializes GPU/fonts so normal vaults display all notes on frame 1 without
+        // ever flashing "正在索引… / 正在读取笔记…".
+        let vault = mynote_core::Vault::open_existing_plain(root.clone()).ok()?;
         let mut index = Index::default();
-        for note in &notes {
-            index.add_metadata(note);
-        }
-        Some(Self { root, notes, index })
+        let notes = vault
+            .list_with_visitor(&mynote_core::SearchFilter::default(), |note| {
+                index.update(note)
+            })
+            .ok()?;
+        let folders = vault.list_folders().unwrap_or_default();
+        let trash = vault.list_trash().unwrap_or_default();
+        Some(Self {
+            root,
+            notes,
+            index,
+            folders,
+            trash,
+            full_ready: true,
+        })
     }
 }
 
-/// Read the disposable catalog while the application initializes the GPU and fonts.
+/// Read the disposable catalog (or complete a cold scan for small/medium vaults)
+/// while the application initializes the GPU and fonts.
 #[derive(Default)]
 pub(crate) struct StartupCatalog(Option<std::thread::JoinHandle<Option<Catalog>>>);
 
@@ -39,7 +83,7 @@ impl StartupCatalog {
         Self(
             std::thread::Builder::new()
                 .name("catalog".into())
-                .spawn(move || Catalog::cached(&backend))
+                .spawn(move || Catalog::load(&backend, true))
                 .ok(),
         )
     }
@@ -50,8 +94,20 @@ impl StartupCatalog {
         root: &std::path::Path,
     ) -> Option<Catalog> {
         let catalog = match self.0 {
-            Some(task) => task.join().ok().flatten(),
-            None => Catalog::cached(backend),
+            Some(task) => {
+                // Wait briefly (up to 60ms) if the startup thread is nearly done;
+                // never block window creation on huge 10k-note cold vaults.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(60);
+                while !task.is_finished() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                if task.is_finished() {
+                    task.join().ok().flatten()
+                } else {
+                    None
+                }
+            }
+            None => Catalog::load(backend, false),
         }?;
         (catalog.root == root && backend.vault.read().ok()?.root() == root).then_some(catalog)
     }
