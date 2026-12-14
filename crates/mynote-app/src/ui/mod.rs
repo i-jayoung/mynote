@@ -187,6 +187,7 @@ pub struct MyNoteApp {
     pub(super) preview_scroll: ScrollHandle,
     pub(super) outline_scroll: ScrollHandle,
     last_preview_scroll_y: gpui::Pixels,
+    last_outline_target: Option<(usize, gpui::Pixels)>,
     outline_jump_lock_until: Option<std::time::Instant>,
     carets: HashMap<gpui::EntityId, Entity<editor::SmoothCaretOverlay>>,
     pub(super) outline_open_preview: bool,
@@ -883,6 +884,7 @@ impl MyNoteApp {
             note_list_follow: Default::default(),
             outline_scroll: ScrollHandle::new(),
             last_preview_scroll_y: px(0.),
+            last_outline_target: None,
             outline_jump_lock_until: None,
             carets,
             outline_open_preview: true,
@@ -1090,7 +1092,7 @@ impl MyNoteApp {
         self.active_outline_idx = Some(idx);
         self.outline_jump_lock_until =
             Some(std::time::Instant::now() + Duration::from_millis(320));
-        self.ensure_outline_item_visible(idx);
+        self.outline_scroll.scroll_to_item(idx);
         // reveal_range can be a no-op when the heading is already partially
         // visible. Align measured headings to the same inset as on_reveal.
         let state = self.preview_state.read(cx);
@@ -1196,37 +1198,22 @@ impl MyNoteApp {
 
         if next_idx != self.active_outline_idx {
             self.active_outline_idx = next_idx;
-            if let Some(i) = next_idx {
-                self.ensure_outline_item_visible(i);
-            }
             cx.notify();
         }
     }
 
-    fn ensure_outline_item_visible(&self, idx: usize) {
-        let vp_h = self.outline_scroll.bounds().size.height;
-        if vp_h <= px(1.) {
-            return;
-        }
-        let max_y = self.outline_scroll.max_offset().y;
-        if max_y <= px(0.) {
-            return;
-        }
-        let item_top = px(10.0 + (idx as f32) * 30.0);
-        let item_bottom = item_top + px(28.0);
-        let cur_top = -self.outline_scroll.offset().y;
-        let pad = px(28.0);
-
-        let mut target_top = cur_top;
-        if item_top < cur_top + pad {
-            target_top = (item_top - pad).max(px(0.));
-        } else if item_bottom > cur_top + vp_h - pad {
-            target_top = (item_bottom - vp_h + pad).min(max_y);
-        }
-        if (target_top - cur_top).abs() > px(1.) {
-            let mut off = self.outline_scroll.offset();
-            off.y = -target_top.clamp(px(0.), max_y);
-            self.outline_scroll.set_offset(off);
+    // Reveal once per selection, panel opening or viewport resize. A redraw from
+    // scrolling the outline itself must not pull the user back to the selection.
+    fn follow_outline(&mut self, height: gpui::Pixels) {
+        let target = self
+            .active_outline_idx
+            .filter(|_| self.is_outline_open())
+            .map(|idx| (idx, height));
+        if target != self.last_outline_target {
+            self.last_outline_target = target;
+            if let Some((idx, _)) = target {
+                self.outline_scroll.scroll_to_item(idx);
+            }
         }
     }
 
@@ -2010,7 +1997,8 @@ impl MyNoteApp {
             c.update(cx, |c, _| c.reset());
         }
         self.preview_scroll.set_offset(gpui::point(px(0.), px(0.)));
-        self.outline_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        self.outline_scroll = ScrollHandle::new();
+        self.last_outline_target = None;
         self.last_preview_scroll_y = px(0.);
         self.outline_jump_lock_until = None;
         // Never force Markdown preview parsing in Edit-only mode!
@@ -3887,6 +3875,7 @@ impl Render for MyNoteApp {
         if self.guard.quitting.is_some() || self.guard.exclusive() {
             return self.render_transition_screen(window, cx);
         }
+        self.follow_outline(window.viewport_size().height);
         if self.backup.blocked() {
             window.focus(&self.focus_handle, cx);
             return v_flex()

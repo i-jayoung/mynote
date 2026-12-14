@@ -1424,100 +1424,98 @@ impl MyNoteApp {
                     .min_h(px(0.))
                     .w_full()
                     .child(
-                        div()
+                        // Each heading is a direct child so GPUI can reveal its measured bounds.
+                        v_flex()
                             .id("outline-scroll")
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.outline_scroll)
-                            .child(
-                                v_flex()
+                            .p(px(10.))
+                            .gap(px(2.))
+                            .when(headings.is_empty(), |col| {
+                                col.child(
+                                    v_flex()
+                                        .py(px(28.))
+                                        .px(px(8.))
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .text_size(px(12.))
+                                        .text_color(t::fg3())
+                                        .child("暂无标题大纲")
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(t::fg3().opacity(0.75))
+                                                .child("使用 # / ## 标题自动生成"),
+                                        ),
+                                )
+                            })
+                            .children(headings.iter().enumerate().map(|(idx, h)| {
+                                let depth = h.level.saturating_sub(min_level).min(4) as f32;
+                                let indent = px(8. + depth * 12.);
+                                let is_active = self.active_outline_idx == Some(idx);
+                                h_flex()
+                                    .id(("outline-item", idx))
                                     .w_full()
-                                    .p(px(10.))
-                                    .gap(px(2.))
-                                    .when(headings.is_empty(), |col| {
-                                        col.child(
-                                            v_flex()
-                                                .py(px(28.))
-                                                .px(px(8.))
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .text_size(px(12.))
-                                                .text_color(t::fg3())
-                                                .child("暂无标题大纲")
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.))
-                                                        .text_color(t::fg3().opacity(0.75))
-                                                        .child("使用 # / ## 标题自动生成"),
-                                                ),
-                                        )
+                                    .min_h(px(28.))
+                                    .flex_shrink_0()
+                                    .pl(indent)
+                                    .pr(px(8.))
+                                    .py(px(5.))
+                                    .gap(px(7.))
+                                    .items_center()
+                                    .rounded(px(6.))
+                                    .when(is_active, |row| {
+                                        row.bg(t::amber_bg())
+                                            .text_color(t::amber())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
                                     })
-                                    .children(headings.iter().enumerate().map(|(idx, h)| {
-                                        let depth = h.level.saturating_sub(min_level).min(4) as f32;
-                                        let indent = px(8. + depth * 12.);
-                                        let is_active = self.active_outline_idx == Some(idx);
-                                        h_flex()
-                                            .id(("outline-item", idx))
-                                            .w_full()
-                                            .min_h(px(28.))
-                                            .pl(indent)
-                                            .pr(px(8.))
-                                            .py(px(5.))
-                                            .gap(px(7.))
-                                            .items_center()
-                                            .rounded(px(6.))
-                                            .when(is_active, |row| {
-                                                row.bg(t::amber_bg())
-                                                    .text_color(t::amber())
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                            })
-                                            .when(!is_active, |row| {
-                                                row.text_color(if h.level <= 2 {
-                                                    t::fg()
-                                                } else {
-                                                    t::fg2()
-                                                })
-                                                .font_weight(if h.level == 1 {
-                                                    gpui::FontWeight::SEMIBOLD
-                                                } else {
-                                                    gpui::FontWeight::NORMAL
-                                                })
-                                                .hover(|s| s.bg(t::bg3()).text_color(t::fg()))
-                                            })
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.jump_to_outline_heading(idx, cx);
+                                    .when(!is_active, |row| {
+                                        row.text_color(if h.level <= 2 {
+                                            t::fg()
+                                        } else {
+                                            t::fg2()
+                                        })
+                                        .font_weight(if h.level == 1 {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .hover(|s| s.bg(t::bg3()).text_color(t::fg()))
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.jump_to_outline_heading(idx, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(2.5))
+                                            .h(px(if is_active { 14. } else { 8. }))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(if is_active {
+                                                t::amber()
+                                            } else if h.level <= 2 {
+                                                t::line2()
+                                            } else {
+                                                t::line()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_size(px(if h.level <= 2 {
+                                                12.5
+                                            } else {
+                                                12.
                                             }))
-                                            .child(
-                                                div()
-                                                    .w(px(2.5))
-                                                    .h(px(if is_active { 14. } else { 8. }))
-                                                    .flex_shrink_0()
-                                                    .rounded_full()
-                                                    .bg(if is_active {
-                                                        t::amber()
-                                                    } else if h.level <= 2 {
-                                                        t::line2()
-                                                    } else {
-                                                        t::line()
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(px(0.))
-                                                    .text_size(px(if h.level <= 2 {
-                                                        12.5
-                                                    } else {
-                                                        12.
-                                                    }))
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .text_ellipsis()
-                                                    .child(h.text.clone()),
-                                            )
-                                    })),
-                            ),
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(h.text.clone()),
+                                    )
+                            })),
                     )
                     .child(Scrollbar::vertical(&self.outline_scroll)),
             )
