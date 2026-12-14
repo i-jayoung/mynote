@@ -698,68 +698,74 @@ impl MyNoteApp {
                     ),
             )
             .child(
+                // Keep the track fixed to the viewport while the note cards scroll.
                 div()
-                    .id("note-list-scroll")
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
                     .w_full()
-                    .overflow_y_scroll()
-                    .lock_scroll_axis()
-                    .track_scroll(&self.note_list_follow.scroll)
-                    .on_scroll(cx.listener(|this, _, _, cx| {
-                        if this.note_list_follow.motion.take().is_some() {
-                            cx.notify();
-                        }
-                    }))
                     .child(
-                        v_flex()
-                            .relative()
-                            .flex_shrink_0()
-                            .w_full()
-                            .gap(px(GAP))
-                            .pl(px(8.))
-                            .pr(px(16.))
-                            .pt(px(visible.start as f32 * STRIDE))
-                            .pb(px(24. + (list.len() - visible.end) as f32 * STRIDE))
-                            .children(background)
-                            .when(items.is_empty(), |s| {
-                                s.child(
-                                    v_flex()
-                                        .flex_shrink_0()
-                                        .py(px(48.))
-                                        .items_center()
-                                        .gap(px(12.))
-                                        .text_color(t::fg3())
-                                        .text_size(px(12.5))
-                                        .child("这里还没有笔记")
-                                        .child(
-                                            div()
-                                                .id("empty-new-btn")
-                                                .px(px(12.))
-                                                .py(px(6.))
-                                                .rounded(px(7.))
-                                                .bg(t::bg3())
-                                                .border_1()
-                                                .border_color(t::line2())
-                                                .text_color(t::fg())
-                                                .hover(|h| h.bg(t::bg4()).border_color(t::fg3()))
-                                                .active(|a| a.bg(t::bg2()))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.create_new_note(None, None, None, window, cx);
-                                                }))
-                                                .child("新建笔记"),
-                                        ),
-                                )
-                            })
-                            .children(items)
-                            .children(foreground)
-                            .children(moving_card)
-                            .with_animation(
-                                list_anim_id,
-                                Animation::new(Duration::from_millis(180))
-                                    .with_easing(ease_out_cubic),
-                                |el, d| el.opacity(0.35 + 0.65 * d),
+                        div()
+                            .id("note-list-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .lock_scroll_axis()
+                            .track_scroll(&self.note_list_follow.scroll)
+                            .on_scroll(cx.listener(|this, _, _, cx| {
+                                if this.note_list_follow.motion.take().is_some() {
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                v_flex()
+                                    .relative()
+                                    .flex_shrink_0()
+                                    .w_full()
+                                    .gap(px(GAP))
+                                    .pl(px(8.))
+                                    .pr(px(16.))
+                                    .pt(px(visible.start as f32 * STRIDE))
+                                    .pb(px(24. + (list.len() - visible.end) as f32 * STRIDE))
+                                    .children(background)
+                                    .when(items.is_empty(), |s| {
+                                        s.child(
+                                            v_flex()
+                                                .flex_shrink_0()
+                                                .py(px(48.))
+                                                .items_center()
+                                                .gap(px(12.))
+                                                .text_color(t::fg3())
+                                                .text_size(px(12.5))
+                                                .child("这里还没有笔记")
+                                                .child(
+                                                    div()
+                                                        .id("empty-new-btn")
+                                                        .px(px(12.))
+                                                        .py(px(6.))
+                                                        .rounded(px(7.))
+                                                        .bg(t::bg3())
+                                                        .border_1()
+                                                        .border_color(t::line2())
+                                                        .text_color(t::fg())
+                                                        .hover(|h| h.bg(t::bg4()).border_color(t::fg3()))
+                                                        .active(|a| a.bg(t::bg2()))
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.create_new_note(None, None, None, window, cx);
+                                                        }))
+                                                        .child("新建笔记"),
+                                                ),
+                                        )
+                                    })
+                                    .children(items)
+                                    .children(foreground)
+                                    .children(moving_card)
+                                    .with_animation(
+                                        list_anim_id,
+                                        Animation::new(Duration::from_millis(180))
+                                            .with_easing(ease_out_cubic),
+                                        |el, d| el.opacity(0.35 + 0.65 * d),
+                                    ),
                             ),
                     )
                     .vertical_scrollbar(&self.note_list_follow.scroll),

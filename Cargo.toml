@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/mynote-core", "crates/mynote-mcp", "crates/mynote-app","crates/mynote-sync","crates/mynote-cloud"]
 
 [workspace.package]
-version = "0.3.12"
+version = "0.3.13"
 edition = "2024"
 license = "MIT"
 

@@ -1281,6 +1281,7 @@ impl MyNoteApp {
                                                             div()
                                                                 .flex_shrink_0()
                                                                 .w_full()
+                                                                .font_family(crate::markdown_font::FAMILY)
                                                                 .text_size(px(14.5))
                                                                 .line_height(px(25.))
                                                                 .text_color(t::fg())

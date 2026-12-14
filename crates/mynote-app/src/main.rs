@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
+mod markdown_font;
 mod theme;
 mod ui;
 
@@ -67,7 +68,7 @@ impl AssetSource for AppAssets {
 fn main() {
     let backend = AppBackend::start().expect("Failed to start MyNote backend");
 
-    let app = gpui_platform::application()
+    let app = markdown_font::application()
         .with_assets(AppAssets)
         .with_http_client(std::sync::Arc::new(
             backend::image_loader::MyNoteHttpClient::new(backend.clone()),
