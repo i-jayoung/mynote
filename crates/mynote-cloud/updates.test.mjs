@@ -17,7 +17,8 @@ test("signed desktop releases and regular health requests share the Worker", asy
     const fetch = (path, options) => mf.dispatchFetch("https://localhost/v1/"+path, options);
     const bucket = await mf.getR2Bucket("UPDATES");
     const {privateKey, publicKey} = generateKeyPairSync("ed25519");
-    const release = prepare("0.3.10","更新说明",name=>Buffer.from(name),privateKey);
+    const release = prepare("0.4.4","更新说明",name=>Buffer.from(name),privateKey);
+    assert.equal(release.packages.size,8);
     assert.equal((await fetch("health")).status,200);
     assert.equal((await fetch("updates/latest.json")).status,404);
     await bucket.put("desktop/latest.json",release.envelope);

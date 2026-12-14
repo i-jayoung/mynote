@@ -40,17 +40,34 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: mynote-macos-${{ matrix.arch }}
+          if-no-files-found: error
           path: |
             dist/MyNote-*-macos-*.pkg
             dist/MyNote-*-macos-*.pkg.sha256
+            dist/MyNote-*-macos-*-portable.zip
+            dist/MyNote-*-macos-*-portable.zip.sha256
 
   windows:
-    name: Windows (x64)
-    runs-on: windows-latest
+    name: Windows (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+          - arch: arm64
+            runner: windows-11-arm
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Select native Windows ARM64 Rust
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-aarch64-pc-windows-msvc --profile minimal
+          "RUSTUP_TOOLCHAIN=stable-aarch64-pc-windows-msvc" >> $env:GITHUB_ENV
       - name: Install Inno Setup
         shell: pwsh
         run: |
@@ -67,10 +84,15 @@ jobs:
           "ISCC_PATH=$dir/ISCC.exe" >> $env:GITHUB_ENV
       - name: Build Windows Setup.exe
         shell: pwsh
-        run: ./scripts/Build-Windows.ps1
+        run: |
+          ./scripts/Build-Windows.ps1
+          if (!(Test-Path 'dist/MyNote-*-windows-${{ matrix.arch }}-Setup.exe') -or !(Test-Path 'dist/MyNote-*-windows-${{ matrix.arch }}-portable.zip')) { throw 'Missing target outputs' }
       - uses: actions/upload-artifact@v4
         with:
-          name: mynote-windows-x64
+          name: mynote-windows-${{ matrix.arch }}
+          if-no-files-found: error
           path: |
-            dist/MyNote-*-windows-x64-Setup.exe
-            dist/MyNote-*-windows-x64-Setup.exe.sha256
+            dist/MyNote-*-windows-*-Setup.exe
+            dist/MyNote-*-windows-*-Setup.exe.sha256
+            dist/MyNote-*-windows-*-portable.zip
+            dist/MyNote-*-windows-*-portable.zip.sha256

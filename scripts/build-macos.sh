@@ -39,7 +39,7 @@ for file in mynote mynote-mcp; do
   lipo "$binaries/$file" -verify_arch "$arch"
   install -m 755 "$binaries/$file" "$contents/MacOS/$file"
 done
-cp docs/{SECURITY,SYNC_PROTOCOL,CLOUD_DEPLOYMENT,VALIDATION,API_AND_MCP,V0.4.0}.md "$contents/Resources/docs/"
+cp docs/{SECURITY,SYNC_PROTOCOL,CLOUD_DEPLOYMENT,VALIDATION,API_AND_MCP,V0.4.0,UPDATES}.md "$contents/Resources/docs/"
 iconutil -c icns "$stage/MyNote.iconset" -o "$contents/Resources/MyNote.icns"
 cat >"$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -141,4 +141,24 @@ for file in mynote mynote-mcp; do
 done
 mv "$stage/MyNote.pkg" "$out"
 (cd dist && shasum -a 256 "${out##*/}" > "${out##*/}.sha256")
+portable="MyNote-$version-macos-$arch-portable.zip"
+printf '%s\n' "$version macos-$arch" > "$contents/Resources/MyNote.portable"
+sign_code "$bundle"
+codesign --verify --deep --strict "$bundle"
+ditto -c -k --keepParent "$bundle" "$stage/$portable"
+if [[ -n "$profile" ]]; then
+  xcrun notarytool submit "$stage/$portable" --keychain-profile "$profile" --wait
+  xcrun stapler staple "$bundle"
+  xcrun stapler validate "$bundle"
+  ditto -c -k --keepParent "$bundle" "$stage/stapled.zip"
+  mv "$stage/stapled.zip" "$stage/$portable"
+fi
+ditto -x -k "$stage/$portable" "$stage/check"
+codesign --verify --deep --strict "$stage/check/MyNote.app"
+cmp "$contents/Resources/MyNote.portable" "$stage/check/MyNote.app/Contents/Resources/MyNote.portable"
+for file in mynote mynote-mcp; do
+  cmp "$contents/MacOS/$file" "$stage/check/MyNote.app/Contents/MacOS/$file"
+done
+mv "$stage/$portable" "dist/$portable"
+(cd dist && shasum -a 256 "$portable" > "$portable.sha256")
 echo "$out"

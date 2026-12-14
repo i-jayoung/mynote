@@ -115,7 +115,10 @@ impl MyNoteApp {
                         ),
                 )
         };
-        let platform = if cfg!(windows) {
+        let portable = crate::backend::updates::portable();
+        let platform = if cfg!(all(windows, target_arch = "aarch64")) {
+            "Windows · ARM64"
+        } else if cfg!(windows) {
             "Windows · x64"
         } else if cfg!(target_arch = "aarch64") {
             "macOS · Apple Silicon"
@@ -209,6 +212,8 @@ impl MyNoteApp {
                         .when(!updates.busy(), |s| {
                             let label = if !updates.ready {
                                 "下载更新"
+                            } else if portable {
+                                "打开便携包所在目录"
                             } else if cfg!(windows) {
                                 "更新并重启"
                             } else {
@@ -216,8 +221,21 @@ impl MyNoteApp {
                             };
                             s.child(h_flex().child(
                                 action_btn("apply-update", label, true).on_click(cx.listener(
-                                    |this, _, _, cx| {
+                                    move |this, _, _, cx| {
                                         if this.backend.updates.lock().unwrap().ready {
+                                            if portable {
+                                                let mut updates =
+                                                    this.backend.updates.lock().unwrap();
+                                                if !updates.available.as_ref().is_some_and(
+                                                    |update| update.reveal_portable().is_ok(),
+                                                ) {
+                                                    updates.ready = false;
+                                                    updates.status =
+                                                        "打开失败，请重新下载便携包".into();
+                                                    cx.notify();
+                                                }
+                                                return;
+                                            }
                                             if this.backup.busy() || this.guard.running.is_some() {
                                                 this.show_toast(
                                                     "正在同步或备份，请完成后再更新",
@@ -255,7 +273,7 @@ impl MyNoteApp {
                         |p| p.download = !p.download,
                         cx,
                     ))
-                    .when(cfg!(windows), |s| {
+                    .when(cfg!(windows) && !portable, |s| {
                         s.child(toggle(
                             "update-exit",
                             "退出应用时自动安装",
@@ -265,7 +283,9 @@ impl MyNoteApp {
                         ))
                     }),
             )
-            .child(section_hint(if cfg!(windows) {
+            .child(section_hint(if portable {
+                "便携版：下载后请退出应用和 MCP，将新版完整解压到新目录。不会自动安装。"
+            } else if cfg!(windows) {
                 "更新前会保存笔记并等待同步和备份。新版启动后自动清理已安装的更新包。"
             } else {
                 "下载后请在系统安装器中确认安装。新版启动后自动清理已安装的更新包。"

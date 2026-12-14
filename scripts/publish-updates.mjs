@@ -7,11 +7,17 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 
-const suffixes = {
+const legacy = {
   "windows-x64": "windows-x64-Setup.exe",
   "macos-arm64": "macos-arm64.pkg",
   "macos-x86_64": "macos-x86_64.pkg",
 };
+const installers = {...legacy, "windows-arm64": "windows-arm64-Setup.exe"};
+const suffixes = {
+  ...installers,
+  ...Object.fromEntries(Object.keys(installers).map(platform => [platform+"-portable", platform+"-portable.zip"])),
+};
+const packagesFor = version => rank(version) < rank("0.4.4") ? legacy : suffixes;
 const latest = "desktop/latest.json";
 const rank = v => {
   assert.equal(typeof v, "string");
@@ -33,7 +39,7 @@ export function prepare(version, notes, read, key) {
   rank(version);
   assert([...notes].length <= 2000);
   const files = {}, packages = new Map();
-  for (const [platform, suffix] of Object.entries(suffixes)) {
+  for (const [platform, suffix] of Object.entries(packagesFor(version))) {
     const file = name(version, suffix);
     const bytes = read(file);
     assert(bytes.length > 0 && bytes.length <= 256 * 1024 * 1024);
@@ -61,7 +67,7 @@ export function pruneKeys(keys, current) {
     }).sort((a,b) => rank(b)-rank(a));
   return versions.slice(3).flatMap(v => {
     const prefix = "desktop/" + v + "/";
-    return [...Object.values(suffixes).map(s => prefix + name(v,s)), prefix+"manifest.json"];
+    return [...Object.values(packagesFor(v)).map(s => prefix + name(v,s)), prefix+"manifest.json"];
   });
 }
 
@@ -132,7 +138,7 @@ export function verifyLive(version, pinned, read = download) {
   assert(verify(null, Buffer.from(payload), key, Buffer.from(signature, "base64")), "Bad update signature");
   const info = JSON.parse(payload);
   assert.equal(info.version, version, "Unexpected production version");
-  for (const [platform, suffix] of Object.entries(suffixes)) {
+  for (const [platform, suffix] of Object.entries(packagesFor(version))) {
     const file = info.files[platform];
     assert(file?.size > 0 && file.size <= 256*1024*1024, "Invalid package size");
     const bytes = read(version + "/" + name(version, suffix));
@@ -168,7 +174,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const pinned = readFileSync(new URL("../crates/mynote-app/update-public-key.txt", import.meta.url),"utf8").trim();
   if (mode === "verify") {
     verifyLive(version, pinned);
-    console.log("Production signature and all three installers verified", version);
+    console.log("Production signature and all packages verified", version);
     process.exit(0);
   }
   assert(["prepare","production","production-cf","staging"].includes(mode), "Invalid mode");

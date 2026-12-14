@@ -1,5 +1,7 @@
 # MyNote 本地 HTTP API、MCP 与 AI Skill 文档
 
+四种架构均自带同架构 MCP。Windows 位于主程序旁的 `mynote-mcp.exe`；Mac 位于 `MyNote.app/Contents/MacOS/mynote-mcp`。安装版和便携版使用相同协议。移动免安装目录或切换架构后，请检查客户端启动路径，在设置中重新生成配置。不要将令牌打进分发包。
+
 MyNote 提供三种自动化与 AI 接入方式，访问当前已授权的本地笔记库。安全库锁定时返回 HTTP 423 或 VAULT_LOCKED，解锁后沿用原有授权。独立 MCP 对安全库使用桌面端的回环接口，需同时启动桌面应用并启用 API。
 
 ---

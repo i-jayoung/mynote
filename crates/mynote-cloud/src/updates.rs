@@ -19,6 +19,11 @@ pub(super) fn allowed(path: &str) -> bool {
     parts.next().is_none()
         && [
             "windows-x64-Setup.exe",
+            "windows-arm64-Setup.exe",
+            "windows-arm64-portable.zip",
+            "windows-x64-portable.zip",
+            "macos-arm64-portable.zip",
+            "macos-x86_64-portable.zip",
             "macos-arm64.pkg",
             "macos-x86_64.pkg",
         ]
@@ -33,6 +38,11 @@ mod tests {
         for path in [
             "latest.json",
             "1.2.3/MyNote-1.2.3-windows-x64-Setup.exe",
+            "0.4.4/MyNote-0.4.4-windows-arm64-Setup.exe",
+            "0.4.4/MyNote-0.4.4-windows-x64-portable.zip",
+            "0.4.4/MyNote-0.4.4-windows-arm64-portable.zip",
+            "0.4.4/MyNote-0.4.4-macos-arm64-portable.zip",
+            "0.4.4/MyNote-0.4.4-macos-x86_64-portable.zip",
             "0.3.10/MyNote-0.3.10-macos-arm64.pkg",
             "0.3.10/MyNote-0.3.10-macos-x86_64.pkg",
         ] {
@@ -42,6 +52,8 @@ mod tests {
             "",
             "../sync",
             "1.2.3/manifest.json",
+            "0.4.4/MyNote-0.4.4-windows-arm64-portable.exe",
+            "0.4.4/MyNote-0.4.4-windows-arm64-portable.zip/other",
             "1.2.3/MyNote-1.2.4-macos-arm64.pkg",
             "1.2.3/MyNote-1.2.3-macos-arm64.pkg/other",
             "latest.json.bak",

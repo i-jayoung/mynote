@@ -6,6 +6,23 @@ import { prepare, publicKey, publish, pruneKeys, verifyLive } from "./publish-up
 const {privateKey:key}=generateKeyPairSync("ed25519");
 const make=v=>prepare(v,"更新说明",file=>Buffer.from(file),key);
 
+test("four native installers and four portable ZIPs must all verify before rollout",()=>{
+  const store=memoryStore();
+  publish(store,make("0.4.0"),key);
+  const release=make("0.4.4");
+  const previous=store.get("desktop/latest.json");
+  assert.equal(release.packages.size,8);
+  const bad="desktop/0.4.4/MyNote-0.4.4-windows-arm64-portable.zip";
+  assert.throws(()=>publish({...store,get:path=>path===bad?Buffer.from("corrupt"):store.get(path)},release,key));
+  assert.equal(store.get("desktop/latest.json"),previous);
+  publish(store,release,key);
+  verifyLive("0.4.4",publicKey(key),path=>store.get("desktop/"+path));
+  const files=JSON.parse(JSON.parse(release.envelope).payload).files;
+  for (const platform of ["windows-x64","windows-arm64","macos-x86_64","macos-arm64"]) {
+    assert.notEqual(files[platform].sha256,files[platform+"-portable"].sha256);
+  }
+});
+
 function memoryStore() {
   const objects=new Map();
   return {

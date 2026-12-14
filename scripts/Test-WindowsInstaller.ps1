@@ -25,19 +25,20 @@ function New-IsolatedPackage([string]$binaryDir, [string]$release, [string]$nume
     $source = (Resolve-Path -LiteralPath $binaryDir).Path
     $script = Get-Content -Raw -Encoding utf8 -LiteralPath 'scripts/windows.iss'
     $script = $script.Replace($productId, $testId).Replace('CloseApplications=yes', 'CloseApplications=no')
-    $script = $script.Replace('..\target\release\', "$source\").Replace('..\target\', "$root\target\").Replace('..\docs\', "$root\docs\")
+    $script = $script.Replace('..\target\', "$root\target\").Replace('..\docs\', "$root\docs\")
     $script = $script.Replace('DefaultDirName={localappdata}\Programs\MyNote', "DefaultDirName=$dir")
     if (!$script.Contains("AppId={$testId") -or !$script.Contains("\Uninstall\$($testId)_is1") -or $script.Contains($productId)) {
         throw 'Could not isolate all installer identifiers'
     }
     $fixture = Join-Path $base "$release.iss"
     Set-Content -LiteralPath $fixture -Value $script -Encoding utf8BOM
-    & $IsccPath "/Q" "/O$base" "/DReleaseVersion=$release" "/DFileVersion=$numeric" $fixture | Out-Host
+    & $IsccPath "/Q" "/O$base" "/DBinDir=$source" "/DReleaseVersion=$release" "/DFileVersion=$numeric" $fixture | Out-Host
     if ($LASTEXITCODE) { throw 'Isolated installer compilation failed' }
     return Get-Item -LiteralPath "$base/MyNote-$release-windows-x64-Setup.exe"
 }
+$bin = if ($env:CARGO_TARGET_DIR) { Join-Path $env:CARGO_TARGET_DIR 'release' } else { 'target/release' }
 if ($Isolated) {
-    $setup = New-IsolatedPackage 'target/release' $version $setup.VersionInfo.FileVersion.TrimEnd()
+    $setup = New-IsolatedPackage $bin $version $setup.VersionInfo.FileVersion.TrimEnd()
     if ($PreviousBinaries) {
         $old = (Get-Item -LiteralPath (Join-Path $PreviousBinaries 'mynote.exe')).VersionInfo
         $UpgradeFrom = (New-IsolatedPackage $PreviousBinaries $old.ProductVersion.TrimEnd() $old.FileVersion.TrimEnd()).FullName
@@ -62,15 +63,15 @@ try {
         $record = Get-ItemProperty -LiteralPath $reg
         if ($record.DisplayVersion -ne $version -or $record.InstallLocation.TrimEnd('\') -ne $dir) {throw "Registration mismatch"}
         foreach ($file in "mynote.exe","mynote-mcp.exe") {
-            if ((Get-FileHash "$dir/$file").Hash -ne (Get-FileHash "target/release/$file").Hash) {throw "Binary mismatch"}
+            if ((Get-FileHash "$dir/$file").Hash -ne (Get-FileHash "$bin/$file").Hash) {throw "Binary mismatch"}
         }
         if ($label -eq 'install' -and !$UpgradeFrom) {Set-Content "$dir/user.md" "keep this file"}
         if ((Get-Content "$dir/user.md") -ne 'keep this file') {throw 'User data not preserved'}
     }
     if ($Isolated) {
-        $null = New-IsolatedPackage 'target/release' '0.0.1' '0.0.1.0'
+        $null = New-IsolatedPackage $bin '0.0.1' '0.0.1.0'
     } else {
-        & $IsccPath "/Q" "/O$base" "/DReleaseVersion=0.0.1" "/DFileVersion=0.0.1.0" "scripts/windows.iss"
+        & $IsccPath "/Q" "/O$base" "/DBinDir=$((Resolve-Path $bin).Path)" "/DReleaseVersion=0.0.1" "/DFileVersion=0.0.1.0" "scripts/windows.iss"
         if ($LASTEXITCODE) {throw 'Test compilation failed'}
     }
     $code = Invoke-TestSetup "$base/MyNote-0.0.1-windows-x64-Setup.exe" "downgrade"

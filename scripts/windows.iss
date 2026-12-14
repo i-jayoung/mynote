@@ -1,4 +1,10 @@
 ﻿#define DisplayVersion "V" + Copy(ReleaseVersion, 1, Pos("-", ReleaseVersion + "-") - 1)
+#ifndef BinDir
+#define BinDir "..\target\release"
+#endif
+#ifndef TargetArch
+#define TargetArch "x64"
+#endif
 [Setup]
 AppId={{3C0D946E-A413-48A4-884E-6D68D080FA68}
 AppName=MyNote
@@ -12,8 +18,13 @@ VersionInfoDescription=MyNote 安装向导
 DefaultDirName={localappdata}\Programs\MyNote
 DefaultGroupName=MyNote
 PrivilegesRequired=lowest
+#if TargetArch == "arm64"
+ArchitecturesAllowed=arm64
+ArchitecturesInstallIn64BitMode=arm64
+#else
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+#endif
 DisableWelcomePage=no
 DisableDirPage=auto
 DisableProgramGroupPage=yes
@@ -24,7 +35,7 @@ SetupIconFile=..\target\installer-tools\MyNote.ico
 UninstallDisplayIcon={app}\mynote.exe
 UninstallDisplayName=MyNote
 OutputDir=..\dist
-OutputBaseFilename=MyNote-{#ReleaseVersion}-windows-x64-Setup
+OutputBaseFilename=MyNote-{#ReleaseVersion}-windows-{#TargetArch}-Setup
 Compression=lzma2
 SolidCompression=yes
 CloseApplications=yes
@@ -43,13 +54,14 @@ FinishedLabel=MyNote 已安装完成。%n%n你可以从开始菜单打开 MyNote
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "..\target\release\mynote.exe"; DestDir: "{app}"
-Source: "..\target\release\mynote-mcp.exe"; DestDir: "{app}"
+Source: "{#BinDir}\mynote.exe"; DestDir: "{app}"
+Source: "{#BinDir}\mynote-mcp.exe"; DestDir: "{app}"
 Source: "..\docs\SECURITY.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\docs\API_AND_MCP.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\docs\SYNC_PROTOCOL.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\docs\CLOUD_DEPLOYMENT.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\docs\VALIDATION.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\docs\UPDATES.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\docs\V0.4.0.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 
 [Icons]

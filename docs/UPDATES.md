@@ -2,9 +2,12 @@
 
 ## 怎样更新
 
+**先区分版本。** 安装版使用系统向导，便携版下载 ZIP。四种架构分别为 Windows x64、Windows ARM64、Intel Mac、Apple Silicon Mac。老版 Windows x64 在 ARM 电脑上仍接收 x64 更新；如需原生 ARM64，请退出旧版，手动选择 ARM64 包。
+
 1. 点击左下角版本号，或打开「设置 → 关于与更新」，点击「检查更新」。
 2. 有新版时查看说明。启用自动下载后等待「已下载并通过校验」，关闭自动下载时手动下载。
-3. Windows 可选择「更新并重启」，也可开启退出时安装并从托盘完全退出。macOS 打开系统安装器后按提示确认。安装后可在同一页面核对版本。
+3. Windows 安装版可选择「更新并重启」，也可开启退出时安装并从托盘完全退出。macOS 安装版打开系统安装器后按提示确认。
+4. 便携版选择「打开便携包所在目录」，退出应用和 MCP 后将 ZIP 完整解压到新目录，保留 MyNote.portable。Mac 请保留整个 MyNote.app。便携版不执行退出安装，也不自动迁移个人数据。
 
 v0.3.9 及更早版本首次升级需要[手动安装](../README.md#安装与更新)。安装版用户后续直接使用应用内更新，无需运行源码、重新构建或注册 GitHub 账号。
 
@@ -48,7 +51,7 @@ node --input-type=module -e "import {readFileSync} from 'node:fs'; import {creat
 
 ## S3 条件写入发布方式
 
-GitHub Actions 构建三个平台的包。正式发布单独执行，避免测试构建触达用户。将已签名的 Windows x64、macOS arm64、macOS x86_64 安装包放在同一目录，版本应与 Cargo.toml 一致。更新说明为 UTF-8 纯文本，最多 2000 个字符。以下以 0.3.14 为示例。预发布环境和正式环境分开执行，使用各自的密钥和桶。
+将四种架构的安装包和便携包放在同一目录，版本应与 Cargo.toml 一致。更新说明为 UTF-8 纯文本，最多 2000 个字符。预发布环境和正式环境分开执行，使用各自的密钥和桶。
 
 ```sh
 node scripts/publish-updates.mjs prepare 0.3.14 notes.txt dist
@@ -66,7 +69,7 @@ $key = Get-Content -LiteralPath "$env:LOCALAPPDATA/MyNote-Release/desktop-ed2551
 
 prepare 仅生成本地 latest.json。staging 和 production 分别向对应环境写入数据，使用各自的密钥和凭据。正式客户端始终请求 https://mynote.demoo.org/v1/updates/ 。现有 v0.3.9 没有更新入口，首次启用需手动安装含公钥的新版本。
 
-S3 发布脚本按数值比较版本，禁止降级和覆盖同版本不同内容。三个安装包写入后逐个回读核对 SHA-256，再写入版本清单并按旧 ETag 条件切换 latest.json。完成后在 desktop/ 下保留当前版和最近三个历史版。只删除更早版本的三种指定安装包和 manifest.json，其他对象不参与清理。发布失败时用完全相同的产物重试。该策略不删除 Git 标签、GitHub 发布、构建机 dist 或用户手动下载的文件。
+S3 脚本按数值比较版本，禁止降级和同版替换。八个包逐一回读核对 SHA-256，再写版本清单并按旧 ETag 条件切换 latest.json。保留当前及之前三个版本，只清理更早版本明确命名的包及 manifest.json。失败时用相同产物重试。不会删除 Git 标签、GitHub 发布或用户文件。
 
 客户端只接受签名有效、版本更新、平台匹配的正式包。下载写入临时文件，校验长度和 SHA-256 后原子替换。启动安装前再次校验。新版启动时清理系统缓存目录 mynote/updates 中本平台不高于当前版本的安装包，不扫描笔记目录。
 
@@ -80,4 +83,4 @@ node package-worker.mjs staging
 node --test updates.test.mjs
 ```
 
-最后两步使用本地 Wasm 构建及 Miniflare，不会部署。正式启用前，在干净的 Windows 和两种 Mac 系统上分别验证已签名安装包的首次安装、升级和失败处理。
+最后两步使用本地 Wasm 构建及 Miniflare，不会部署。发布前应分别在 Windows x64、Windows ARM64、Intel Mac 和 Apple Silicon Mac 上验证首次安装、升级、便携运行和失败处理。脚本验证不能替代这些真机检查。
