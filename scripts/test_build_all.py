@@ -1,9 +1,10 @@
 import hashlib
+import io
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from zipfile import ZipFile
+from zipfile import ZipFile, ZipInfo
 
 import build_all
 
@@ -18,20 +19,42 @@ class PackagingTests(unittest.TestCase):
         for platform, (suffix, _) in build_all.PLATFORMS.items():
             archive = self.root / (platform + '.zip')
             self.archives[platform] = archive
-            name = 'MyNote-0.4.3-' + suffix
+            name = 'MyNote-0.4.4-' + suffix
             with ZipFile(archive, 'w') as package:
                 package.writestr(name, platform)
                 package.writestr(name + '.sha256', hashlib.sha256(platform.encode()).hexdigest() + '  ' + name)
                 package.writestr('../outside', 'ignored')
+                portable = f'MyNote-0.4.4-{platform}-portable.zip'
+                data = self.portable(platform)
+                package.writestr(portable, data)
+                package.writestr(portable + '.sha256', hashlib.sha256(data).hexdigest() + '  ' + portable)
+
+    @staticmethod
+    def portable(platform):
+        buffer = io.BytesIO()
+        windows = platform.startswith('windows')
+        arm = platform.endswith('arm64')
+        with ZipFile(buffer, 'w') as package:
+            marker = '' if windows else 'MyNote.app/Contents/Resources/'
+            package.writestr(marker + 'MyNote.portable', '0.4.4 ' + platform)
+            for name in ('mynote', 'mynote-mcp'):
+                if windows:
+                    header = b'MZ' + bytes(58) + (64).to_bytes(4,'little') + b'PE\0\0'
+                    package.writestr(name + '.exe', header + (b'\x64\xaa' if arm else b'\x64\x86'))
+                else:
+                    entry = ZipInfo('MyNote.app/Contents/MacOS/' + name)
+                    entry.external_attr = 0o100755 << 16
+                    package.writestr(entry, b'\xcf\xfa\xed\xfe' + (b'\x0c' if arm else b'\x07') + b'\0\0\x01')
+        return buffer.getvalue()
 
     def bundle(self):
-        return build_all.bundle('0.4.3', 'b' * 40, 555, self.archives, self.dist)
+        return build_all.bundle('0.4.4', 'b' * 40, 555, self.archives, self.dist)
 
     def test_complete_offline_kit(self):
         kit = self.bundle()
         self.assertTrue(kit.with_suffix('.zip.sha256').read_text().startswith(build_all.digest(kit)))
         with ZipFile(kit) as package:
-            self.assertEqual(len(package.namelist()), 9)
+            self.assertEqual(len(package.namelist()), 19)
             self.assertFalse((self.dist / 'outside').exists())
             mac = kit.stem + '/Install-Mac.command'
             windows = kit.stem + '/Install-Windows.cmd'
@@ -41,13 +64,31 @@ class PackagingTests(unittest.TestCase):
             for platform in build_all.PLATFORMS:
                 launcher = windows if platform.startswith('windows') else mac
                 self.assertIn(hashlib.sha256(platform.encode()).hexdigest().encode(), package.read(launcher))
-                self.assertIn(b'0.4.3', package.read(launcher))
+                self.assertIn(b'0.4.4', package.read(launcher))
+        self.assertEqual(len(list(self.dist.iterdir())), 18)
+        original = build_all.digest(kit)
+        self.assertEqual(build_all.digest(self.bundle()), original)
+
+    def test_wrong_machine_rejected(self):
+        for platform in build_all.PLATFORMS:
+            path = self.root / 'invalid.zip'
+            arm = platform.endswith('arm64')
+            if platform.startswith('windows'):
+                correct, wrong = (b'\x64\xaa', b'\x64\x86') if arm else (b'\x64\x86', b'\x64\xaa')
+            else:
+                correct, wrong = (b'\x0c\0\0\x01', b'\x07\0\0\x01') if arm else (b'\x07\0\0\x01', b'\x0c\0\0\x01')
+            with ZipFile(io.BytesIO(self.portable(platform))) as original, ZipFile(path, 'w') as changed:
+                for item in original.infolist():
+                    data = original.read(item)
+                    changed.writestr(item, data.replace(correct, wrong) if 'mynote-mcp' in item.filename else data)
+            with self.assertRaisesRegex(ValueError, 'mynote-mcp'):
+                build_all.verify_portable(path, platform, '0.4.4')
 
     def test_missing_or_corrupt_package_preserves_previous_zip(self):
         kit = self.bundle()
         original = build_all.digest(kit)
         for corrupt in (False, True):
-            name = 'MyNote-0.4.3-macos-arm64.pkg'
+            name = 'MyNote-0.4.4-macos-arm64.pkg'
             with ZipFile(self.archives['macos-arm64'], 'w') as package:
                 package.writestr(name, 'damaged')
                 if corrupt:
@@ -61,7 +102,7 @@ class PackagingTests(unittest.TestCase):
         api.return_value = {'artifacts': [{'name': 'mynote-windows-x64', 'expired': False,
                                          'workflow_run': {'head_sha': 'other', 'id': 555}}]}
         with self.assertRaises(ValueError):
-            build_all.artifacts(555, 'expected')
+            build_all.artifacts(555, 'expected', build_all.PLATFORMS)
 
 
 if __name__ == '__main__':

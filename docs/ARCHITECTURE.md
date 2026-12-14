@@ -90,3 +90,9 @@ MCP (HTTP / Stdio) ┘            │
 - **防挤压滚动**：所有滚动区域统一采用「外层 `overflow_y_scrollbar()` + 内层 `v_flex().w_full()` + 子项 `flex_shrink_0()`」，确保列表条目、侧边栏与弹窗在任意内容量下都不会挤压裁切。
 - **独立拖拽区**：自定义标题栏将交互控件（路径按钮、搜索框）与 `WindowControlArea::Drag` 隔离，避免 Windows 拖拽热区吞掉点击事件。
 - **删除与恢复**　删除笔记时移入库内回收站。批量删除需确认，清理最近访问只修改本地访问记录。
+
+## 桌面构建与分发
+
+Cargo 工作区版本是唯一版本源。GitHub Actions 在 Windows x64、Windows ARM64 和两类 Mac 上生成四份归档；每份有原生向导、免安装包及对应摘要。桌面和 MCP 保持 Rust 原生实现。Python 仅在维护者电脑编排任务，不随应用安装。
+
+`scripts/build_all.py` 核对 Git SHA、归档、程序架构和文件摘要。发布机使用 `scripts/Release-Desktop.ps1` 和 `scripts/publish-updates.mjs` 签发清单，Worker 只允许下载匹配版本的八类文件。安装版沿用旧平台键；便携版在其后追加 `-portable`。详见[发布指南](RELEASE.md)。

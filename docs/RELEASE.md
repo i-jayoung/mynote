@@ -1,81 +1,52 @@
 # 桌面发布指南
 
-已安装 MyNote 的用户请看[检查更新](UPDATES.md)。以下步骤供维护者在仓库根目录执行。以 `0.3.14` 为示例，请换成实际版本。
+用户安装和更新见[下载页](../README.md#安装与更新)和[更新说明](UPDATES.md)。以下步骤面向维护者。所有命令均在仓库根目录执行。
 
-## 一键生成离线合集
+## 两个入口
 
-安装 Python 3.11+、Git 和 GitHub CLI，执行一次 `gh auth login`，确保对本仓库有 Actions 写权限。把改动提交并推送至 `main`，保持工作区干净。在 Windows 双击仓库根目录 `Build-All.cmd`，或在任意开发机运行 `python -I -u scripts/build_all.py`。无需在 Windows 安装 Xcode，也不会上传本机未提交文件、创建标签、读取发布私钥或切换生产。
+| 任务 | Windows 双击 | 命令行 |
+| --- | --- | --- |
+| 只打包，不上传生产 | `Build-All.cmd` | `python -I -X utf8 -u scripts/build_all.py` |
+| 构建并正式分发 | `Publish-All.cmd`，确认 Y | `python -I -X utf8 -u scripts/build_all.py --publish` |
 
-程序按提交 SHA 查找同一工作流的成功构建，或接续进行中的任务。没有可复用构建时，调用 GitHub Actions 在 Windows 上生成安装向导，并在 Intel Mac 构建 Intel 和 Apple Silicon 两套包。后一套使用 `aarch64-apple-darwin` 目标；通过 `lipo` 检查架构和解包比较，并不代表已在 Apple Silicon 上运行。新任务加 `--native` 可改用两台不同架构的 Mac。标签自动构建始终优先使用原生架构。`python -I -u scripts/build_all.py --tag v0.4.3` 可复用历史版本，旧版工作流沿用当时的主机配置。网络中断后重跑可复用已校验的下载。
+安装 Python 3.11+、Git 和 GitHub CLI，执行一次 `gh auth login`，核对仓库及 Actions 写权限。发布还需下方的 Windows 发布机配置和 GitHub Release 写权限。构建脚本不自动提交任何文件，也不会把本地未提交内容上传。
 
-产物位于 `dist/MyNote-版本-All-提交前八位-构建编号.zip`，旁边有整包 `.sha256`。先核对来源并完整解压。Windows 用户双击 `Install-Windows.cmd`；Mac 用户双击 `Install-Mac.command`，由其选择芯片架构并校验后打开原生安装向导。也可直接使用对应的 `Setup.exe` 或 `.pkg`。所有安装包都包含桌面应用和 MCP。合集内的校验值只能发现文件损坏，不能替代可信发布者签名。合集不是更新清单，不用于自动更新。
+1. 更新根目录 Cargo.toml 的工作区版本、Cargo.lock 及 [CHANGELOG.md](CHANGELOG.md) 的 `## VX.Y.Z` 小节。版本说明使用 UTF-8，最多 2000 个字符。
+2. 提交并推送到 main，确保工作区干净。首次分发 v0.4.4 要先按[部署指南](CLOUD_DEPLOYMENT.md)更新 Worker 的下载白名单；普通桌面发布不要重部署同步服务。
+3. 选择一个入口。打包模式复用相同提交的已验证产物；没有产物时触发手动构建。发布模式只在本地 main 与远端一致时推送版本标签，并且只接受该标签触发的构建。提交仅改动本指南等打包工具时可复用原标签，不允许把不同桌面代码当成同一正式版本。
+4. 发布机先核对归档与成品，上传 18 个文件到 GitHub 草稿，核对远端摘要，再签名上传。八个文件均通过客户端域名回读后才切换最新版。再次核对签名和全部下载后公开 GitHub Release。只有 ZIP 合集、合集校验文件及各单包的校验文件不进入更新桶。
 
-## 从修改代码到用户收到更新
+## 产物清单
 
-### 1. 提交版本并触发打包
+每次构建独立存放于 `dist/v版本/构建编号/`。下表省略 `MyNote-版本-` 前缀。两种 Windows 的主程序、MCP 分别按 PE 架构校验，Inno Setup 使用兼容加载器。两个 Mac 包用 lipo 检查架构。
 
-先将需要发布的代码提交到 main。把根目录 `Cargo.toml` 中 `[workspace.package]` 的 `version` 改为新版本，更新 README 中的下载地址和版本说明，再执行以下命令。
+| 系统 | 安装向导 | 便携版 |
+| --- | --- | --- |
+| Windows Intel / AMD 64 位 | windows-x64-Setup.exe | windows-x64-portable.zip |
+| Windows ARM64 | windows-arm64-Setup.exe | windows-arm64-portable.zip |
+| Mac Intel | macos-x86_64.pkg | macos-x86_64-portable.zip |
+| Mac Apple Silicon | macos-arm64.pkg | macos-arm64-portable.zip |
 
-```powershell
-$v = '0.3.14'
-if ((git branch --show-current) -ne 'main') { throw '请先切到 main' }
-cargo metadata --format-version 1 > $null
-if ($LASTEXITCODE -or (cargo pkgid --locked -p mynote) -notlike "*mynote@$v") { throw '版本不匹配' }
-git add Cargo.toml Cargo.lock README.md
-git diff --cached --stat
-git commit -m "Release v$v"
-if ($LASTEXITCODE) { throw '请核对版本提交' }
-git tag "v$v"
-if ($LASTEXITCODE) { throw '标签已存在或创建失败' }
-git push --atomic origin main "refs/tags/v$v"
-```
+每个包附有 `.sha256`。额外生成 `MyNote-版本-All-提交前八位-构建编号.zip` 和摘要。完整解压后双击 `Install-Windows.cmd` 或 `Install-Mac.command` 自动选择并校验安装包。需要便携版时不要运行安装引导，另行解压对应 ZIP。安装与便携版均含 MyNote、MCP 和文档，不包含个人配置。
 
-在 [Build Desktop Installers](https://github.com/i-jayoung/mynote/actions/workflows/build-desktop.yml) 等待这个标签的三个任务全部成功。Windows x64 和两种 Mac 安装包由 GitHub 自动生成，无需在自己的电脑重复编译。只推送 main、上传 GitHub Release 或重新部署 Worker 都不会切换客户端看见的版本。
+## 重试与恢复
 
-### 2. 在发布机执行一次发布
+- GitHub 排队：可关闭终端再打开同一入口。遇到明确的构建机容量取消，脚本只重试失败任务，最多五轮。其他异常检查 Actions 日志，修正源码后使用新版本。不得重打已发布标签。
+- 手动构建默认可用 Intel Mac 交叉构建 ARM64；新任务可加 `--native`。交叉构建的测试运行在主机，不代替 ARM64 真机验证。版本标签默认使用原生主机。
+- 下载断开：重跑会复用摘要正确的归档。文件缺失、损坏、架构错误、提交不匹配时不会切换线上版本。已发布的同名包不覆盖。若生产已切换但 GitHub 仍为草稿，使用相同产物重试，先核对线上清单。
+- 生产保留当前版及最近三个历史版本。修复已发布问题时升版本号，不把旧版本号改回最新版。勿删除用户笔记、配置、历史库、签名密钥和兼容性样本。
+- 打包旧版：`python -I -X utf8 -u scripts/build_all.py --tag v0.4.3`。v0.4.3 及以前的三个安装包沿用旧清单格式，不伪造缺失的便携版。
+- 只验证生产：`node scripts/publish-updates.mjs verify 0.4.4`。此命令不需要私钥。
 
-使用当前 Windows 发布账户和 PowerShell 7.4 以上版本。首次配置见下文。发布说明会展示给用户，请用 UTF-8 纯文本，最多 2000 个字符。确认本次分发的安装包符合签名要求后执行。
+## 手工发布备用入口
 
-```powershell
-$v = '0.3.14'
-New-Item -ItemType Directory -Force target | Out-Null
-'修复笔记列表滚动问题。' | Set-Content -Encoding utf8NoBOM "target/notes-$v.txt"
-./scripts/Release-Desktop.ps1 -Version $v -Notes "target/notes-$v.txt" -Publish
-```
-
-脚本核对 Git 标签、提交、Actions 任务结果、归档摘要、文件名和安装包校验值。随后在本地签名，向生产桶上传三个安装包，逐个从客户端使用的域名下载并检查 SHA-256。全部通过后才写入该版本的记录和 `desktop/latest.json`。最后回读最新清单，保留当前版本和最近三个历史版本。全过程无需启动 MyNote。
-
-省略 `-Publish` 仅下载并校验，文件保存在 `target/desktop-release/v<版本>/`。重试会复用摘要匹配的归档。下载或上传中断后，请用相同文件和说明重新执行。已经上线的版本不能更换安装包或更新说明。要修正内容，请发布更高版本。
-
-### 3. 确认用户能查到
+若需外部平台签名和公证，先在可信原生环境完成，重新生成最终文件摘要。将八个包和同名 `.sha256` 放在一个目录中。以下手工模式不代替 GitHub 来源校验，也不会自动发布 GitHub Release。
 
 ```powershell
-node scripts/publish-updates.mjs verify 0.3.14
+./scripts/Release-Desktop.ps1 -Version 0.4.4 -PackageDir dist/verified
+./scripts/Release-Desktop.ps1 -Version 0.4.4 -PackageDir dist/verified -Notes target/notes-0.4.4.txt -Publish
+node scripts/publish-updates.mjs verify 0.4.4
 ```
-
-这个命令只读取生产服务，使用仓库里的公钥验签并核对三个安装包的大小与 SHA-256。它不需要私钥或云端登录。旧客户端点击「设置 → 关于与更新 → 检查更新」应能看到新版本，同版本应显示「当前已是最新版本」。
-
-## 已有打包文件时怎样上传
-
-将同一版本的下列六个文件放在一个可信目录中，例如 `dist`。用 `-PackageDir` 跳过 GitHub 下载。若平台签名或公证改变了包内容，请先为最终文件重新生成校验值。
-
-```text
-MyNote-0.3.14-windows-x64-Setup.exe
-MyNote-0.3.14-windows-x64-Setup.exe.sha256
-MyNote-0.3.14-macos-arm64.pkg
-MyNote-0.3.14-macos-arm64.pkg.sha256
-MyNote-0.3.14-macos-x86_64.pkg
-MyNote-0.3.14-macos-x86_64.pkg.sha256
-```
-
-每个校验文件写一行 SHA-256 十六进制值、两个空格和对应的安装包文件名。请在可信构建机生成，勿为未知来源的文件补填校验值。
-
-```powershell
-./scripts/Release-Desktop.ps1 -Version 0.3.14 -PackageDir dist
-./scripts/Release-Desktop.ps1 -Version 0.3.14 -PackageDir dist -Notes target/notes-0.3.14.txt -Publish
-```
-
-手工模式由发布者确认文件来源和架构，跳过了 Git 标签和 Actions 归档校验。不要将裸 `mynote.exe`、测试安装器或调试包作为更新上传。Windows 安装向导已包含 MyNote 与 MCP。GitHub Release 可另作存档，草稿状态不影响客户端检查。
 
 ## 发布机配置
 
@@ -95,7 +66,7 @@ MyNote-0.3.14-macos-x86_64.pkg.sha256
 - macOS 的 CFBundleShortVersionString 使用三段产品版本。CFBundleVersion 和安装组件内部版本使用 `(100x + y + 1).z.rank`。系统安装器标题和应用左下角使用相同的三段版本号。
 - 两个平台都从同一份 Rust 函数取得数值版本，使用应用内现有的图标渲染器生成多尺寸图标。产品 ID 和 Windows AppId 在常规更新中保持固定。
 
-## Windows x64
+## Windows x64 与 ARM64
 
 在安装 Rust MSVC、Windows SDK、PowerShell 7.2+ 和 [Inno Setup 7](https://jrsoftware.org/isdl.php) 的 Windows 电脑执行以下命令。Inno 需包含 ChineseSimplified.isl。开发机可使用仓库 target 下的本地编译器，也可以设置 `ISCC_PATH` 指向 ISCC.exe。
 
@@ -103,7 +74,7 @@ MyNote-0.3.14-macos-x86_64.pkg.sha256
 ./scripts/Build-Windows.ps1
 ```
 
-脚本校验版本顺序，执行工作区测试、Release 编译，检查两个 PE 和安装器的版本并写入 SHA-256。默认产物未使用代码签名证书。公开分发前请使用可信发布者证书签名，重新生成最终文件的校验值。
+脚本校验版本顺序，执行工作区测试、Release 编译，检查两个 PE 和安装器的版本并写入 SHA-256。使用与目标相同的 MSVC Rust 工具链，检测主程序和 MCP 的机器码。建议在同步目录以外设置 CARGO_TARGET_DIR，避免同步软件干扰链接。当前发布渠道仅签署更新清单。
 
 在未安装 MyNote 的干净测试账号中可运行回归脚本。它在 target 下生成独立测试目录和低版本测试包，检验注册记录、程序摘要、重装、降级拦截和保留用户文件。不会启动桌面应用。请勿分发测试目录里的产物。
 
@@ -114,9 +85,9 @@ $version = (cargo pkgid --locked -p mynote).Split('@')[-1]
 
 ## macOS
 
-在安装 Rust、Xcode 及其命令行工具的 Mac 运行 `bash scripts/build-macos.sh`。脚本按本机架构构建，Apple Silicon 和 Intel 分开打包。请使用与当前架构一致的原生工具链。脚本执行版本测试和工作区测试，在临时目录准备应用、图标与 MCP，运行 pkgbuild 和 productbuild，展开成品对比两个程序。只把通过检查的 .pkg 和 .sha256 放入 dist。
+在安装 Rust、Xcode 及其命令行工具的 Mac 运行 `bash scripts/build-macos.sh`。脚本按本机架构构建，Apple Silicon 和 Intel 分开打包。请使用与当前架构一致的原生工具链。脚本执行版本测试和工作区测试，在临时目录准备应用、图标与 MCP，运行 pkgbuild 和 productbuild，展开成品对比两个程序。将通过检查的 .pkg、便携 ZIP 和对应摘要放入 dist。
 
-未配置证书时只生成本机测试用安装器。公开分发时，配置以下环境变量并重新打包。签名身份和公证凭据需预先保存在构建机钥匙串，勿把密钥写入仓库。
+未配置证书时只有本地临时签名，用户可能看到系统警告。启用开发者签名与公证时，配置以下环境变量并重新打包。签名身份和公证凭据需预先保存在构建机钥匙串，勿把密钥写入仓库。
 
 | 环境变量 | 用途 |
 | --- | --- |
