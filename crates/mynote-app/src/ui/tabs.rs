@@ -235,6 +235,7 @@ impl MyNoteApp {
                 self.show_toast("无法读取工作区，已保留原文件", false, cx);
             }
         }
+        self.sync_typing_scrollbar(cx);
         if initial.is_some() || self.workspace.id().is_none() {
             self.passive_select(initial, window, cx);
         }

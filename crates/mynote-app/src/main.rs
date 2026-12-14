@@ -29,6 +29,11 @@ gpui_kit_assets::icon_assets!(
         Pin,
         PinOff,
         ArrowRightToLine,
+        ArrowUpRight,
+        ArrowDownLeft,
+        Files,
+        Link,
+        Unlink,
         GripVertical,
         ExternalLink,
         Clock,
@@ -188,7 +193,7 @@ mod tests {
     use gpui_kit_assets::IconName;
 
     #[test]
-    fn test_lock_icons_loaded() {
+    fn app_icons_are_bundled() {
         for icon in [
             IconName::Lock,
             IconName::LockOpen,
@@ -196,6 +201,12 @@ mod tests {
             IconName::Pin,
             IconName::PinOff,
             IconName::ArrowRightToLine,
+            IconName::ArrowUpRight,
+            IconName::ArrowDownLeft,
+            IconName::Files,
+            IconName::Network,
+            IconName::Link,
+            IconName::Unlink,
             IconName::GripVertical,
             IconName::ExternalLink,
             IconName::Clock,

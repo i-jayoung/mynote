@@ -688,10 +688,72 @@ fn run_window(
                                         assert!(!app.tab_ui.typing.pending);
                                         assert_eq!(app.tab_ui.typing.inset, 0.);
                                     });
-                                    check_wiki_links(&view, window, cx);
+                                    let prefix = "长文滚动和中文换行\n".repeat(42) + "中间";
+                                    let offset = prefix.len();
+                                    let text = prefix + "继续输入\n" + &"后续正文\n".repeat(40);
+                                    view.read(cx).body_input.clone().update(cx, |input, cx| {
+                                        input.set_value(text, window, cx);
+                                        input.set_selected_range(offset..offset, cx);
+                                        input.focus(window, cx);
+                                    });
+                                    window.draw(cx).clear(cx);
                                 })
                                 .unwrap();
                             });
+                            for step in 0..5 {
+                                cx.update(|cx| {
+                                    cx.update_window(handle.into(), |_, window, cx| {
+                                        use gpui::EntityInputHandler as _;
+                                        let body = view.read(cx).body_input.clone();
+                                        window.draw(cx).clear(cx);
+                                        let input = body.read(cx);
+                                        assert!(input.scroll_y_f64() < 0.);
+                                        if matches!(step, 1 | 2) {
+                                            assert!(input.is_composing());
+                                            assert_eq!(
+                                                input.decorations()[0].range,
+                                                0..input.text().len()
+                                            );
+                                            let cursor = input.cursor();
+                                            let row =
+                                                input.range_to_bounds(&(cursor..cursor)).unwrap();
+                                            let caret = input.prepaint_caret_geometry().unwrap();
+                                            assert!(
+                                                (row.center().y - caret.cursor_bounds().center().y)
+                                                    .abs()
+                                                    < caret.line_height() * 0.5
+                                            );
+                                        }
+                                        if step == 4 {
+                                            assert!(!input.is_composing());
+                                            assert!(input.decorations().is_empty());
+                                            assert!(input.value().contains("中间拼音继续输入"));
+                                            check_wiki_links(&view, window, cx);
+                                            return;
+                                        }
+                                        body.update(cx, |input, cx| match step {
+                                            0 => input.replace_and_mark_text_in_range(
+                                                None, "pin", None, window, cx,
+                                            ),
+                                            1 => input.replace_and_mark_text_in_range(
+                                                None, "pinyin", None, window, cx,
+                                            ),
+                                            2 => input
+                                                .replace_text_in_range(None, "拼音", window, cx),
+                                            _ => {
+                                                assert!(input.decorations().is_empty());
+                                                input.replace_and_mark_text_in_range(
+                                                    None, "qu", None, window, cx,
+                                                );
+                                                input.replace_and_mark_text_in_range(
+                                                    None, "", None, window, cx,
+                                                );
+                                            }
+                                        });
+                                    })
+                                    .unwrap();
+                                });
+                            }
                         }
                         reached.store(samples + 10, Ordering::Release);
                         times.sort();

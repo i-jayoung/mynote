@@ -626,7 +626,7 @@ impl MyNoteApp {
             ("文内链接", Symbol::ArrowUpRight, &data.links),
             ("反向链接", Symbol::ArrowDownLeft, &data.references),
             ("相关笔记", Symbol::Network, &data.related),
-            ("重复正文", Symbol::Copy, &data.duplicates),
+            ("重复正文", Symbol::Files, &data.duplicates),
         ];
         if self.catalog_job.is_none()
             && data.missing.is_empty()

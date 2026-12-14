@@ -1677,10 +1677,27 @@ fn build_markdown_style(highlight_theme: std::sync::Arc<HighlightTheme>) -> Text
     style
 }
 
+// GPUI Base 0.13 indexes plain text runs from the first visible line, but
+// supplies the IME range in document bytes. A neutral decoration makes it
+// intersect the marked range with the visible document range before shaping.
+pub(super) fn sync_ime_runs(input: &mut TextareaState, cx: &mut Context<TextareaState>) {
+    use gpui_component::input::TextDecoration;
+    let length = input.text().len();
+    if input.is_composing() && length > 0 {
+        let range = 0..length;
+        if input.decorations().is_empty() || input.decorations()[0].range != range {
+            input.set_decorations(vec![TextDecoration::new(range, Default::default())], cx);
+        }
+    } else if !input.decorations().is_empty() {
+        input.set_decorations(Vec::new(), cx);
+    }
+}
+
 /// Snapshot of an input's live caret geometry (all O(1), zero text allocation).
 #[derive(Clone, Copy)]
 struct CaretSample {
     focused: bool,
+    composing: bool,
     has_selection: bool,
     text_len: usize,
     scroll_x: Pixels,
@@ -1704,6 +1721,7 @@ impl CaretTarget {
                 let scroll = st.scroll_offset();
                 Some(CaretSample {
                     focused,
+                    composing: st.is_composing(),
                     has_selection: !st.selected_range().is_empty(),
                     text_len: st.text().len(),
                     scroll_x: scroll.x,
@@ -1719,6 +1737,7 @@ impl CaretTarget {
                 let scroll = st.scroll_offset();
                 Some(CaretSample {
                     focused,
+                    composing: st.is_composing(),
                     has_selection: !st.selected_range().is_empty(),
                     text_len: st.text().len(),
                     scroll_x: scroll.x,
@@ -1815,7 +1834,7 @@ impl Render for SmoothCaretOverlay {
                             return;
                         };
                         let mut st = anim.borrow_mut();
-                        if !sample.focused || sample.has_selection {
+                        if !sample.focused || sample.has_selection || sample.composing {
                             st.initialized = false;
                             st.ink_fades.clear();
                             st.last_frame = None;

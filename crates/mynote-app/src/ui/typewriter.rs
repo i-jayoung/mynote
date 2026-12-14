@@ -41,6 +41,35 @@ fn targets(height: f32, line: f32, content: f32, caret: f32) -> (f32, f32) {
 }
 
 impl MyNoteApp {
+    pub(super) fn sync_typing_scrollbar(&self, cx: &mut Context<Self>) {
+        use gpui_component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
+        self.body_input.update(cx, |input, _| {
+            if self.workspace.typewriter {
+                input.set_scrollbar_renderer(Some(std::rc::Rc::new(|viewport, window, _| {
+                    let bounds = viewport.viewport_bounds();
+                    let pointer = window.mouse_position();
+                    // Hover mode also wakes on programmatic scrolling. Animate only
+                    // the painted width, leaving the native hit target intact.
+                    let near = bounds.contains(&pointer)
+                        && bounds.right() - pointer.x <= Scrollbar::width();
+                    Scrollbar::vertical(&viewport)
+                        .id("typewriter-scrollbar")
+                        .placement(viewport.placement())
+                        .mode(ScrollbarMode::Hover)
+                        .styles(|styles| {
+                            styles
+                                .thumb(|s| s.width(px(if near { 4. } else { 0. })))
+                                .thumb_hover(|s| s.width(px(6.)))
+                                .thumb_active(|s| s.width(px(6.)))
+                        })
+                        .into_any_element()
+                })));
+            } else {
+                input.set_scrollbar_renderer(None);
+            }
+        });
+    }
+
     pub(super) fn manual_scroll(&mut self, cx: &mut Context<Self>) {
         let follow = &mut self.tab_ui.typing;
         follow.interrupt();
@@ -101,6 +130,7 @@ impl MyNoteApp {
     pub(super) fn toggle_typewriter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let enabled = !self.workspace.typewriter;
         self.workspace.typewriter = enabled;
+        self.sync_typing_scrollbar(cx);
         self.tab_ui.typing.reset();
         if enabled {
             self.body_input

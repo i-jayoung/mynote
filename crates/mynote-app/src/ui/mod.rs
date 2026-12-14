@@ -360,6 +360,16 @@ impl MyNoteApp {
 
         let mut subs = Vec::new();
 
+        for textarea in [&body_input, &capture_input] {
+            subs.push(cx.observe(textarea, |_, entity, cx| {
+                let input = entity.read(cx);
+                let composing = input.is_composing();
+                if composing || !input.decorations().is_empty() {
+                    entity.update(cx, editor::sync_ime_runs);
+                }
+            }));
+        }
+
         subs.push(cx.subscribe_in(
             &search_input,
             window,
