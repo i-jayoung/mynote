@@ -2,14 +2,21 @@
 
 用户安装和更新见[下载页](../README.md#安装与更新)和[更新说明](UPDATES.md)。以下步骤面向维护者。所有命令均在仓库根目录执行。
 
-## 两个入口
+## 选择构建范围
 
 | 任务 | Windows 双击 | 命令行 |
 | --- | --- | --- |
+| 日常使用，只打 Windows x64 和 Mac ARM64 | `Build-Daily.cmd` | `python -I -X utf8 -u scripts/build_all.py --daily` |
 | 只打包，不上传生产 | `Build-All.cmd` | `python -I -X utf8 -u scripts/build_all.py` |
 | 构建并正式分发 | `Publish-All.cmd`，确认 Y | `python -I -X utf8 -u scripts/build_all.py --publish` |
 
 安装 Python 3.11+、Git 和 GitHub CLI，执行一次 `gh auth login`，核对仓库及 Actions 写权限。发布还需下方的 Windows 发布机配置和 GitHub Release 写权限。构建脚本不自动提交任何文件，也不会把本地未提交内容上传。
+
+### 日常构建
+
+提交并推送 main 后双击 `Build-Daily.cmd`。输出到 `dist/daily/v版本/构建编号/`，包含两个安装向导、两个便携包、校验文件和双平台离线合集。默认在 Intel Mac 交叉编译 Apple Silicon，命令行追加 `--native` 可请求原生机器。日常构建不打版本标签、不签署更新清单、不修改生产下载。只需补建一个平台时，在 Actions 的 Daily desktop packages 里选择对应的 platform，下载该任务的归档。
+
+### 正式发布
 
 1. 更新根目录 Cargo.toml 的工作区版本、Cargo.lock 及 [CHANGELOG.md](CHANGELOG.md) 的 `## VX.Y.Z` 小节。版本说明使用 UTF-8，最多 2000 个字符。
 2. 提交并推送到 main，确保工作区干净。首次分发 v0.4.4 要先按[部署指南](CLOUD_DEPLOYMENT.md)更新 Worker 的下载白名单；普通桌面发布不要重部署同步服务。

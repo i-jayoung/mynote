@@ -94,6 +94,7 @@
 
 | 入口 | 作用 |
 | --- | --- |
+| [Build-Daily.cmd](Build-Daily.cmd) | 日常构建 Windows x64 和 Mac Apple Silicon 的安装版、便携版与离线合集，不发布 |
 | [Build-All.cmd](Build-All.cmd) | 只构建、校验并生成四平台八个独立包及离线合集，不发布 |
 | [Publish-All.cmd](Publish-All.cmd) | 可信发布机确认后推送版本标签、构建、上传草稿、签署清单、分发并回读，最后公开 GitHub Release |
 

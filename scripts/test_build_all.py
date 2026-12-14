@@ -69,6 +69,21 @@ class PackagingTests(unittest.TestCase):
         original = build_all.digest(kit)
         self.assertEqual(build_all.digest(self.bundle()), original)
 
+    def test_daily_kit_contains_only_the_two_requested_platforms(self):
+        names = ('macos-arm64', 'windows-x64')
+        archives = {key: self.archives[key] for key in names}
+        kit = build_all.bundle('0.4.4', 'b' * 40, 555, archives, self.dist, daily=True)
+        self.assertIn('-Daily-', kit.name)
+        with ZipFile(kit) as package:
+            self.assertEqual(len(package.namelist()), 11)
+            self.assertFalse(any('windows-arm64' in p or 'macos-x86_64' in p for p in package.namelist()))
+            for name in ('Install-Mac.command', 'Install-Windows.cmd'):
+                launcher = package.read(kit.stem + '/' + name)
+                self.assertNotIn(b'@INTEL@', launcher)
+                self.assertNotIn(b'@WINARM@', launcher)
+            for key in names:
+                self.assertIn(kit.stem + '/MyNote-0.4.4-' + key + '-portable.zip', package.namelist())
+
     def test_wrong_machine_rejected(self):
         for platform in build_all.PLATFORMS:
             path = self.root / 'invalid.zip'

@@ -4,11 +4,11 @@ cd "$(dirname "$0")"
 if [[ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]]; then
   arch=arm64
   digest='@ARM@'
-elif [[ "$(/usr/bin/uname -m)" == x86_64 ]]; then
+elif [[ "$(/usr/bin/uname -m)" == x86_64 && -n '@INTEL@' ]]; then
   arch=x86_64
   digest='@INTEL@'
 else
-  echo '无法识别 Mac 架构，请检查系统版本。' >&2
+  echo '此合集不支持当前 Mac，请下载对应架构的安装包。' >&2
   exit 1
 fi
 package="MyNote-@VERSION@-macos-$arch.pkg"

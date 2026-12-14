@@ -1,4 +1,5 @@
 name: Daily desktop packages
+run-name: Daily desktop packages (${{ inputs.platform }})
 on:
   workflow_dispatch:
     inputs:

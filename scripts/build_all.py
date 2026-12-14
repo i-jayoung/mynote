@@ -18,6 +18,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 REPO = 'i-jayoung/mynote'
 WORKFLOW = 'build-desktop.yml'
+DAILY_WORKFLOW = 'build-daily.yml'
 PLATFORMS = {
     'windows-x64': ('windows-x64-Setup.exe', '@WINDOWS@'),
     'windows-arm64': ('windows-arm64-Setup.exe', '@WINARM@'),
@@ -62,8 +63,9 @@ def artifacts(run_id, sha, targets):
     return result
 
 
-def build(sha, ref, native, targets, release=False):
-    workflow = f'actions/workflows/{WORKFLOW}'
+def build(sha, ref, native, targets, release=False, daily=False):
+    filename = DAILY_WORKFLOW if daily else WORKFLOW
+    workflow = f'actions/workflows/{filename}'
     runs = api(f'{workflow}/runs?head_sha={sha}')['workflow_runs']
     pending = None
     for run in runs:
@@ -76,7 +78,8 @@ def build(sha, ref, native, targets, release=False):
             if files:
                 print('复用已完成的构建：', run['html_url'])
                 return run['id'], files
-        elif run['status'] != 'completed' and pending is None:
+        elif run['status'] != 'completed' and pending is None and (
+                not daily or run['display_title'] == 'Daily desktop packages (both)'):
             pending = run['id']
         elif release and pending is None:
             pending = run['id']
@@ -86,7 +89,9 @@ def build(sha, ref, native, targets, release=False):
         if api(f'commits/{ref}')['sha'] != sha:
             raise ValueError('远端与本地提交不一致。请先同步 main，再重新打包。')
         args = ['-f', f'ref={ref}']
-        if 'intel_host:' in output('git', 'show', f'{sha}:.github/workflows/{WORKFLOW}'):
+        if daily:
+            args += ['-f', 'inputs[platform]=both']
+        if 'intel_host:' in output('git', 'show', f'{sha}:.github/workflows/{filename}'):
             args += ['-F', f'inputs[intel_host]={str(not native).lower()}']
         pending = api(f'{workflow}/dispatches', *args)['workflow_run_id']
     print(f'等待构建：https://github.com/{REPO}/actions/runs/{pending}')
@@ -94,7 +99,7 @@ def build(sha, ref, native, targets, release=False):
     previous = None
     while time.monotonic() < deadline:
         run = api(f'actions/runs/{pending}')
-        if run['head_sha'] != sha or run['path'] != f'.github/workflows/{WORKFLOW}':
+        if run['head_sha'] != sha or run['path'] != f'.github/workflows/{filename}':
             raise ValueError('构建提交或工作流发生变化，已停止。')
         if run['status'] == 'completed':
             if run['conclusion'] == 'success':
@@ -189,8 +194,9 @@ def verify_portable(path, platform, version):
                 raise ValueError(f'程序架构或执行权限不匹配：{platform} {name}')
 
 
-def bundle(version, sha, run_id, archives, dist):
-    label = f'MyNote-{version}-All-{sha[:8]}-{run_id}'
+def bundle(version, sha, run_id, archives, dist, daily=False):
+    kind = 'Daily' if daily else 'All'
+    label = f'MyNote-{version}-{kind}-{sha[:8]}-{run_id}'
     dist.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dist) as temp:
         stage = Path(temp)
@@ -198,12 +204,18 @@ def bundle(version, sha, run_id, archives, dist):
         folder.mkdir()
         replacements = {'@VERSION@': version}
         targets = platforms(version)
+        modern = 'windows-arm64' in targets
+        if daily:
+            if not modern:
+                raise ValueError('日常构建需要 v0.4.4 或更新版本')
+            targets = {key: targets[key] for key in ('windows-x64', 'macos-arm64')}
+            replacements['@INTEL@'] = ''
         replacements['@WINARM@'] = ''
         for platform, (suffix, token) in targets.items():
             name = f'MyNote-{version}-{suffix}'
             replacements[token] = extract(archives[platform], name, folder)
             print('SHA-256 OK ', name)
-            if 'windows-arm64' in targets:
+            if modern:
                 portable = f'MyNote-{version}-{platform}-portable.zip'
                 extract(archives[platform], portable, folder)
                 verify_portable(folder / portable, platform, version)
@@ -217,7 +229,8 @@ def bundle(version, sha, run_id, archives, dist):
         (folder / '安装说明.txt').write_text(
             f'MyNote {version}（含桌面应用与 MCP）\n请先完整解压，保存笔记并退出旧版。\n'
             '安装版：双击 Install-Windows.cmd 或 Install-Mac.command，自动选择架构。\n'
-            + ('免安装：解压对应的 portable.zip，保留整个目录，直接运行 mynote.exe 或 MyNote.app。配置保存在用户目录。\n' if 'windows-arm64' in targets else '') +
+            + ('仅适用于 Windows x64 和 Mac Apple Silicon。\n' if daily else '')
+            + ('免安装：解压对应的 portable.zip，保留整个目录，直接运行 mynote.exe 或 MyNote.app。配置保存在用户目录。\n' if modern else '') +
             '也可直接选择对应的 Setup.exe 或 .pkg。校验值用于检查完整性，不代表操作系统签名或公证。\n'
             f'提交：{sha}\n构建：https://github.com/{REPO}/actions/runs/{run_id}\n', encoding='utf-8-sig')
         archive = stage / (label + '.zip')
@@ -294,9 +307,12 @@ def main():
     parser.add_argument('--tag', help='打包已有版本标签，例如 v0.4.3')
     parser.add_argument('--native', action='store_true', help='新构建使用原生 Apple Silicon 主机')
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--daily', action='store_true', help='只打包 main 的 Windows x64 和 Mac ARM64，不发布')
     mode.add_argument('--publish', action='store_true', help='仅在可信 Windows 发布机执行：发布当前版本标签')
     mode.add_argument('--release-only', action='store_true', help='只接受推送标签触发的构建')
     args = parser.parse_args()
+    if args.daily and args.tag:
+        parser.error('日常构建使用 main，不指定标签')
     if args.publish and args.tag:
         parser.error('发布只能使用当前版本，不能指定历史标签')
     if args.tag and not re.fullmatch(r'v\d+\.\d+\.\d+', args.tag):
@@ -308,7 +324,7 @@ def main():
     tag = args.tag or f'v{current}'
     if not re.fullmatch(r'v\d+\.\d+\.\d+', tag):
         raise ValueError('只支持正式版本')
-    tagged = bool(output('git', 'tag', '--list', tag))
+    tagged = not args.daily and bool(output('git', 'tag', '--list', tag))
     if args.tag and not tagged:
         raise ValueError('找不到指定的本地标签')
     if args.publish:
@@ -328,6 +344,7 @@ def main():
     if tagged and sha != head and not args.tag:
         changed = output('git', 'diff', '--name-only', sha, head).splitlines()
         tooling = {'README.md', 'docs/RELEASE.md', 'docs/ARCHITECTURE.md', 'Build-All.cmd', 'Publish-All.cmd',
+                   '.github/workflows/build-daily.yml', 'Build-Daily.cmd',
                    'scripts/build_all.py', 'scripts/test_build_all.py', 'scripts/Release-Desktop.ps1',
                    'scripts/Install-Windows.cmd', 'scripts/Install-Mac.command'}
         if not set(changed).issubset(tooling):
@@ -345,7 +362,8 @@ def main():
     if not re.fullmatch(r'\d+\.\d+\.\d+', version) or (args.tag and args.tag != f'v{version}'):
         raise ValueError('版本号或标签不匹配')
     print(f'MyNote {version} · {sha[:8]} ·', '生产分发' if args.publish else '仅打包，不发布')
-    run_id, files = build(sha, ref, args.native, platforms(version), args.publish or args.release_only)
+    targets = ('windows-x64', 'macos-arm64') if args.daily else platforms(version)
+    run_id, files = build(sha, ref, args.native, targets, args.publish or args.release_only, args.daily)
     cache = ROOT / 'target' / 'desktop-builds' / str(run_id)
     cache.mkdir(parents=True, exist_ok=True)
     archives = {}
@@ -357,7 +375,8 @@ def main():
             shutil.copyfile(release, archive)
         download(item, archive)
         archives[platform] = archive
-    result = bundle(version, sha, run_id, archives, ROOT / 'dist' / f'v{version}' / str(run_id))
+    dest = ROOT / 'dist' / 'daily' if args.daily else ROOT / 'dist'
+    result = bundle(version, sha, run_id, archives, dest / f'v{version}' / str(run_id), args.daily)
     print('打包完成，请完整解压：', result)
     if args.publish:
         publish(version, sha, result, powershell)
