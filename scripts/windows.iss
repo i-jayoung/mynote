@@ -58,7 +58,20 @@ Name: "{autodesktop}\MyNote"; Filename: "{app}\mynote.exe"; WorkingDir: "{app}";
 [Run]
 Filename: "{app}\mynote.exe"; Description: "{cm:LaunchProgram,MyNote}"; Flags: nowait postinstall skipifsilent
 
+Filename: "{app}\mynote.exe"; Description: "重新启动 MyNote"; Flags: nowait runasoriginaluser; Check: ShouldRestartMyNote
+
 [Code]
+function ShouldRestartMyNote: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:MYNOTERESTART|0}') = '1');
+end;
+
+function InitializeSetup: Boolean;
+begin
+  if ExpandConstant('{param:MYNOTEUPDATE|0}') = '1' then Sleep(1500);
+  Result := True;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Installed, Candidate: Int64;

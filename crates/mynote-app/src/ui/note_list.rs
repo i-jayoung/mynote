@@ -396,7 +396,7 @@ impl MyNoteApp {
                                         if is_unlocked {
                                             "已临时解锁 · 编辑将自动加密保存".to_string()
                                         } else {
-                                            "已加密笔记".to_string()
+                                            "已加密笔记 · 点击输入密码解锁".to_string()
                                         }
                                     } else if n.snippet.is_empty() {
                                         "空白笔记".to_string()
@@ -604,7 +604,8 @@ impl MyNoteApp {
                         h_flex()
                             .id("note-search-box")
                             .w_full()
-                            .h(px(34.))
+                            .h(px(super::helpers::FIELD_HEIGHT))
+                            .flex_shrink_0()
                             .px(px(10.))
                             .gap(px(7.))
                             .items_center()

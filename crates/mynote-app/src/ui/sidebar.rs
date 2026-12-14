@@ -6,13 +6,74 @@ use super::state::{ContextMenuKind, SettingsTab};
 use crate::theme as t;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt, AnyElement, AppContext as _, Context, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Render, SharedString, SpringAnimation,
-    SpringConfig, StatefulInteractiveElement, Styled, Window, div, px,
+    AnimationExt, AnyElement, AppContext as _, Context, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, Render, SpringAnimation, SpringConfig,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, IconName, Sizable as _, h_flex, v_flex};
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+const FOLDER_DURATION: Duration = Duration::from_millis(220);
+
+struct FolderMotion {
+    started: Instant,
+    from: f32,
+}
+
+#[derive(Default)]
+pub(super) struct FolderTree {
+    collapsed: HashSet<String>,
+    motions: HashMap<String, FolderMotion>,
+}
+
+impl FolderTree {
+    pub(super) fn toggle(&mut self, path: &str, now: Instant) {
+        let from = self.openness(path, now);
+        if !self.collapsed.remove(path) {
+            self.collapsed.insert(path.to_owned());
+        }
+        self.motions
+            .insert(path.to_owned(), FolderMotion { started: now, from });
+    }
+
+    fn openness(&self, path: &str, now: Instant) -> f32 {
+        let target = if self.collapsed.contains(path) {
+            0.0
+        } else {
+            1.0
+        };
+        let Some(motion) = self.motions.get(path) else {
+            return target;
+        };
+        let progress = now
+            .duration_since(motion.started)
+            .div_duration_f32(FOLDER_DURATION);
+        motion.from + (target - motion.from) * ease_out_cubic(progress.min(1.0))
+    }
+
+    // A folder's own toggle only affects its descendants, never its own row.
+    fn row_fraction(&self, mut parent: Option<&str>, now: Instant) -> Option<f32> {
+        let mut fraction = 1.0;
+        while let Some(path) = parent {
+            if self.motions.contains_key(path) {
+                fraction *= self.openness(path, now);
+            } else if self.collapsed.contains(path) {
+                return None;
+            }
+            parent = path.rsplit_once('/').map(|(ancestor, _)| ancestor);
+        }
+        Some(fraction)
+    }
+
+    fn advance(&mut self, now: Instant, reduce_motion: bool) -> bool {
+        self.motions.retain(|_, motion| {
+            !reduce_motion && now.duration_since(motion.started) < FOLDER_DURATION
+        });
+        !self.motions.is_empty()
+    }
+}
 
 #[derive(Clone)]
 struct DragFolder {
@@ -43,7 +104,15 @@ impl Render for DragFolderBadge {
 }
 
 impl MyNoteApp {
-    pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_sidebar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let now = cx.background_executor().now();
+        if self.folder_tree.advance(now, cx.reduce_motion()) {
+            window.request_animation_frame();
+        }
         let total = self.notes.len();
         let pinned = self.notes.iter().filter(|n| n.pinned).count();
         let api_cnt = self
@@ -113,16 +182,10 @@ impl MyNoteApp {
         let ordered_folders = self.ordered_folders();
         let visible_folders: Vec<_> = ordered_folders
             .iter()
-            .filter(|f| {
-                // Hide if any ancestor folder is collapsed
-                let mut cur = f.parent.as_deref();
-                while let Some(p) = cur {
-                    if self.collapsed_folders.contains(p) {
-                        return false;
-                    }
-                    cur = p.rfind('/').map(|i| &p[..i]);
-                }
-                true
+            .filter_map(|f| {
+                self.folder_tree
+                    .row_fraction(f.parent.as_deref(), now)
+                    .map(|fraction| (f, fraction))
             })
             .collect();
 
@@ -138,7 +201,7 @@ impl MyNoteApp {
                 let target_path = &v[2..];
                 visible_folders
                     .iter()
-                    .position(|f| f.path == target_path)
+                    .position(|(f, _)| f.path == target_path)
                     .map(|vis_idx| (178.0 + (vis_idx as f32) * 34.0, false))
             }
             _ => None,
@@ -171,7 +234,7 @@ impl MyNoteApp {
         let folder_rows: Vec<AnyElement> = visible_folders
             .iter()
             .enumerate()
-            .map(|(idx, f)| {
+            .map(|(idx, &(f, fraction))| {
                 let f_path = f.path.clone();
                 let f_toggle = f.path.clone();
                 let f_drop = f.path.clone();
@@ -180,37 +243,17 @@ impl MyNoteApp {
                 let has_children = ordered_folders
                     .iter()
                     .any(|other| other.parent.as_deref() == Some(f.path.as_str()));
-                let is_collapsed = self.collapsed_folders.contains(&f.path);
-                let is_collapsing_self = self.collapsing_folders.contains(&f.path);
-                let chevron_collapsed = is_collapsed || is_collapsing_self;
+                let chevron_collapsed = self.folder_tree.collapsed.contains(&f.path);
                 let indent = px(11. + (f.depth as f32) * 14.);
                 let can_del = f.path != "收件箱";
 
-                // Check if any ancestor is currently playing its collapse animation
-                let is_collapsing_child = {
-                    let mut cur = f.parent.as_deref();
-                    let mut found = false;
-                    while let Some(p) = cur {
-                        if self.collapsing_folders.contains(p) {
-                            found = true;
-                            break;
-                        }
-                        cur = p.rfind('/').map(|i| &p[..i]);
-                    }
-                    found
-                };
-
-                let is_newly_expanded_child = !is_collapsing_child
-                    && self
-                        .last_expanded_folder
-                        .as_deref()
-                        .map(|p| f.path.starts_with(&format!("{}/", p)))
-                        .unwrap_or(false);
-
-                let row = h_flex()
+                h_flex()
                     .id(("folder-row", idx))
                     .group("folder-item")
-                    .h(px(32.))
+                    .h(px(32. * fraction))
+                    .when(fraction < 1., |row| {
+                        row.opacity(fraction).mt(px(-2. * (1. - fraction)))
+                    })
                     .flex_shrink_0()
                     .overflow_hidden()
                     .pl(indent)
@@ -339,32 +382,8 @@ impl MyNoteApp {
                                 .text_color(t::fg3())
                                 .child(f.note_count.to_string()),
                         )
-                    });
-
-                if is_collapsing_child {
-                    let anim_id: SharedString =
-                        format!("f-col-{}-{}", self.folder_anim_seq, idx).into();
-                    row.with_animation(
-                        anim_id,
-                        Animation::new(Duration::from_millis(220)).with_easing(ease_out_cubic),
-                        |el, d| {
-                            let k = 1.0 - d;
-                            el.h(px(32.0 * k)).opacity(k).mt(px(-2.0 * d))
-                        },
-                    )
+                    })
                     .into_any_element()
-                } else if is_newly_expanded_child {
-                    let anim_id: SharedString =
-                        format!("f-exp-{}-{}", self.folder_anim_seq, idx).into();
-                    row.with_animation(
-                        anim_id,
-                        Animation::new(Duration::from_millis(220)).with_easing(ease_out_cubic),
-                        |el, d| el.h(px(32.0 * d)).opacity(d).mt(px(-2.0 * (1.0 - d))),
-                    )
-                    .into_any_element()
-                } else {
-                    row.into_any_element()
-                }
             })
             .collect();
 
@@ -642,12 +661,25 @@ impl MyNoteApp {
                     .items_center()
                     .child(
                         h_flex()
+                            .id("about-updates")
+                            .cursor_pointer()
+                            .rounded(px(7.))
+                            .hover(|s| s.bg(t::hover_subtle()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_settings(SettingsTab::Updates, cx);
+                            }))
                             .flex_1()
                             .h(px(30.))
                             .px(px(8.))
                             .gap(px(8.))
                             .items_center()
-                            .child(div().w(px(7.)).h(px(7.)).rounded(px(99.)).bg(t::teal()))
+                            .child(div().w(px(7.)).h(px(7.)).rounded(px(99.)).bg(
+                                if self.backend.updates.lock().unwrap().available.is_some() {
+                                    t::amber()
+                                } else {
+                                    t::teal()
+                                },
+                            ))
                             .child(
                                 div()
                                     .text_size(px(11.5))
@@ -711,5 +743,63 @@ impl MyNoteApp {
                             .child(Icon::new(IconName::Settings).xsmall()),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collapse_after_reopening_inbox_only_shrinks_grandchildren() {
+        let mut tree = FolderTree::default();
+        let inbox = "收件箱";
+        let test = "收件箱/test";
+        let mut now = Instant::now();
+        tree.toggle(inbox, now);
+        now += FOLDER_DURATION;
+        assert!(!tree.advance(now, false));
+        assert_eq!(tree.row_fraction(Some(test), now), None);
+        tree.toggle(inbox, now);
+        now += FOLDER_DURATION;
+        assert!(!tree.advance(now, false));
+        assert_eq!(tree.row_fraction(Some(test), now), Some(1.0));
+
+        tree.toggle(test, now);
+        let mut previous = 1.0;
+        for step in 1..5 {
+            let frame = now + FOLDER_DURATION * step / 5;
+            assert!(tree.advance(frame, false));
+            assert_eq!(tree.row_fraction(Some(inbox), frame), Some(1.0));
+            let child = tree.row_fraction(Some(test), frame).unwrap();
+            assert!(child > 0.0 && child < previous);
+            previous = child;
+        }
+        now += FOLDER_DURATION;
+        assert!(!tree.advance(now, false));
+        assert_eq!(tree.row_fraction(Some(inbox), now), Some(1.0));
+        assert_eq!(tree.row_fraction(Some(test), now), None);
+    }
+
+    #[test]
+    fn reversing_and_overlapping_toggles_preserve_progress() {
+        let mut tree = FolderTree::default();
+        let mut now = Instant::now();
+        tree.toggle("a", now);
+        now += FOLDER_DURATION / 4;
+        let partial = tree.row_fraction(Some("a"), now).unwrap();
+        assert!(partial > 0.0 && partial < 1.0);
+        tree.toggle("a", now);
+        assert_eq!(tree.row_fraction(Some("a"), now), Some(partial));
+        now += FOLDER_DURATION / 4;
+        let reopening = tree.row_fraction(Some("a"), now).unwrap();
+        tree.toggle("a/b", now);
+        assert!(reopening > partial && reopening < 1.0);
+        assert_eq!(tree.row_fraction(Some("a"), now), Some(reopening));
+        assert_eq!(tree.row_fraction(Some("a/b"), now), Some(reopening));
+        assert_eq!(tree.row_fraction(Some("another"), now), Some(1.0));
+        assert!(!tree.advance(now, true));
+        assert_eq!(tree.row_fraction(Some("a"), now), Some(1.0));
+        assert_eq!(tree.row_fraction(Some("a/b"), now), None);
     }
 }

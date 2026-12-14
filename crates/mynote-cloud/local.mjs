@@ -5,6 +5,6 @@ const mf = new Miniflare({
   modulesRules: [{type: "ESModule",include:["**/*.js"]},{ type: "CompiledWasm", include: ["**/*.wasm"] }],
   bindings: { BOOTSTRAP: "local-only-fixture-for-integration-tests" },
   durableObjects: {COORDINATOR:{className:"Coordinator",useSQLite:true}},
-  r2Buckets:["SYNC","BACKUPS"],
+  r2Buckets:["SYNC","BACKUPS","UPDATES"],
 });
 console.log(String(await mf.ready));

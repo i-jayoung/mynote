@@ -18,6 +18,32 @@ async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             &json!({"service":"mynote-sync","version":env!("CARGO_PKG_VERSION")}),
         );
     }
+    if let Some(path) = req.path().strip_prefix("/v1/updates/") {
+        if req.method() != Method::Get || !crate::updates::allowed(path) {
+            return Response::error("Not found", 404);
+        }
+        let Ok(bucket) = env.bucket("UPDATES") else {
+            return Response::error("Updates unavailable", 503);
+        };
+        let Some(obj) = bucket.get(format!("desktop/{path}")).execute().await? else {
+            return Response::error("Not found", 404);
+        };
+        let Some(body) = obj.body() else {
+            return Response::error("Missing object", 503);
+        };
+        let mut res = Response::from_stream(body.stream()?)?;
+        let headers = res.headers_mut();
+        headers.set("X-Content-Type-Options", "nosniff")?;
+        if path == "latest.json" {
+            headers.set("Content-Type", "application/json")?;
+            headers.set("Cache-Control", "no-store")?;
+        } else {
+            headers.set("Content-Type", "application/octet-stream")?;
+            headers.set("Content-Disposition", "attachment")?;
+            headers.set("Cache-Control", "public, max-age=3600, immutable")?;
+        }
+        return Ok(res);
+    }
     env.durable_object("COORDINATOR")?
         .get_by_name("owner-v1")?
         .fetch_with_request(req)

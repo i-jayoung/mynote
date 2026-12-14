@@ -362,6 +362,10 @@ impl MyNoteApp {
         {
             let backend = self.backend.clone();
             let (tx, rx) = mpsc::channel();
+            // Match normal sync dispatch so only edits made during the final sync keep it dirty.
+            self.guard.dirty_during_sync = false;
+            self.guard.next = None;
+            self.guard.status = "正在同步…".into();
             self.guard.running = Some((Cmd::Sync(false), rx));
             std::thread::spawn(move || {
                 let _ = tx.send(backend.execute(Cmd::Sync(false), Default::default()));

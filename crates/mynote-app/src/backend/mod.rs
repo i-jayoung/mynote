@@ -10,6 +10,7 @@ pub mod image_loader;
 pub mod mac;
 pub mod sync;
 pub mod tray;
+pub mod updates;
 pub mod watcher;
 
 use chrono::Utc;
@@ -171,6 +172,7 @@ pub struct McpInfo {
 
 /// Shared application state accessed by the GPUI frontend and background services.
 pub struct AppBackend {
+    pub updates: Mutex<updates::Updater>,
     pub config: RwLock<AppConfig>,
     pub vault: RwLock<Vault>,
     pub events: broadcast::Sender<VaultEvent>,
@@ -215,6 +217,9 @@ impl AppBackend {
         {
             let _ = vault.unlock(&secret);
         }
+        if let Err(error) = updates::startup() {
+            eprintln!("无法清理更新缓存：{error}");
+        }
         let backend = Arc::new(Self::new(config, vault));
         api::spawn_api_server(backend.clone());
         watcher::spawn_vault_watcher(backend.clone());
@@ -230,6 +235,7 @@ impl AppBackend {
         let (tx, _) = broadcast::channel(128);
         let (card_tx, card_rx) = mpsc::channel::<CardToMainAction>();
         Self {
+            updates: Mutex::new(updates::Updater::new()),
             config: RwLock::new(config),
             vault: RwLock::new(vault),
             events: tx,

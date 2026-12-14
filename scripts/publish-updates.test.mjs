@@ -1,0 +1,52 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { generateKeyPairSync, createPublicKey, verify } from "node:crypto";
+import { prepare, publicKey, publish, pruneKeys } from "./publish-updates.mjs";
+
+const {privateKey:key}=generateKeyPairSync("ed25519");
+const make=v=>prepare(v,"更新说明",file=>Buffer.from(file),key);
+
+function memoryStore() {
+  const objects=new Map();
+  return {
+    objects,
+    list:()=>[...objects.keys()].map(Key=>({Key,ETag:"test"})),
+    get:k=>objects.get(k),
+    put(k,data,etag) {
+      assert.equal(etag,objects.has(k)?"test":null);
+      objects.set(k,data);
+    },
+    remove:k=>objects.delete(k),
+  };
+}
+
+test("packages precede the signed pointer, three previous releases survive numeric ordering",()=>{
+  const store=memoryStore();
+  for(const v of ["0.3.7","0.3.8","0.3.9","0.3.10","0.3.11","0.4.0"]) publish(store,make(v),key);
+  const expected=["0.3.9","0.3.10","0.3.11","0.4.0"];
+  assert.equal(store.objects.size,17);
+  for(const v of expected) assert(store.objects.has("desktop/"+v+"/manifest.json"));
+  const {payload,signature}=JSON.parse(store.get("desktop/latest.json"));
+  assert.equal(JSON.parse(payload).version,"0.4.0");
+  assert.equal(Buffer.from(publicKey(key),"base64").length,32);
+  assert(verify(null,Buffer.from(payload),createPublicKey(key),Buffer.from(signature,"base64")));
+  assert.throws(()=>publish(store,make("0.3.10"),key));
+  assert.throws(()=>publish(store,prepare("0.4.0","changed",()=>Buffer.from("changed"),key),key));
+  publish(store,make("0.4.0"),key);
+  assert.equal(store.objects.size,17);
+});
+test("failed upload leaves the old release and its history intact",()=>{
+  const store=memoryStore();
+  for(const v of ["1.0.0","1.0.1","1.0.2","1.0.3"]) publish(store,make(v),key);
+  const old=store.get("desktop/latest.json");
+  const broken={...store,get:k=>k.endsWith(".exe") ? Buffer.from("partial") : store.get(k)};
+  assert.throws(()=>publish(broken,make("1.0.4"),key));
+  assert.equal(store.get("desktop/latest.json"),old);
+  assert(store.objects.has("desktop/1.0.0/manifest.json"));
+  publish(store,make("1.0.4"),key);
+  assert(!store.objects.has("desktop/1.0.0/manifest.json"));
+});
+test("retention ignores unrelated and future objects",()=>{
+  assert.deepEqual(pruneKeys(["backup/0.1.0/manifest.json","desktop/../manifest.json","desktop/1.0.5/manifest.json","desktop/0.1.0/other.md"],"1.0.1"),[]);
+  for(const v of ["0.01.0","v1.0.0","1.0.0-rc.1","99.0.0","../test"]) assert.throws(()=>make(v));
+});

@@ -260,7 +260,7 @@ impl MyNoteApp {
         let enabled = self.config.backup.backup_on_close && !self.guard.locked;
         if !enabled && !self.backup.busy() {
             if quit {
-                cx.quit();
+                self.finish_quit(cx);
             }
             return;
         }
@@ -278,7 +278,8 @@ impl MyNoteApp {
             self.backup.closing = false;
             self.start_backup_job(Job::Backup { manual: false }, cx);
         } else if self.backup.quitting {
-            cx.quit();
+            self.backup.quitting = false;
+            self.finish_quit(cx);
         }
     }
 

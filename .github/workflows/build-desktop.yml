@@ -6,6 +6,9 @@ on:
     tags:
       - "v*"
 
+env:
+  MYNOTE_UPDATE_PUBLIC_KEY: ${{ vars.MYNOTE_UPDATE_PUBLIC_KEY }}
+
 jobs:
   macos:
     name: macOS (${{ matrix.arch }})

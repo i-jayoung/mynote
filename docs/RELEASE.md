@@ -1,5 +1,7 @@
 # 桌面版本与安装包
 
+更新公钥设置、安装包发布及历史版本清理见[关于与更新](UPDATES.md)。
+
 ## 版本管理
 
 根目录 Cargo.toml 的 `[workspace.package].version` 是产品版本的唯一来源。修改后在仓库根目录执行 `cargo check --workspace --offline` 更新锁文件，缺少依赖时去掉离线参数。随版本一并保存 Cargo.lock。各 crate 继承版本。应用左下角和安装向导标题只显示三段版本号，例如 V0.3.0。API、MCP、安装记录和产物文件名保留预发布序号，便于区分不同构建。更新由用户运行新安装器完成。

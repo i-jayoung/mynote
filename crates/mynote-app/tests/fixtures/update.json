@@ -1,0 +1,5 @@
+{
+  "key": "uWu64FEseHXM26KouJnEc4FN1Tkb3JSRY+GH7lTQ9FM=",
+  "payload": "{\"version\":\"0.3.10\",\"notes\":\"测试发布\",\"files\":{\"windows-x64\":{\"size\":14,\"sha256\":\"6b9fdebf5b00e422a7d3cc227559c4682b8ef3a23ec2b1a65d0dc90860131f87\"},\"macos-arm64\":{\"size\":14,\"sha256\":\"6b9fdebf5b00e422a7d3cc227559c4682b8ef3a23ec2b1a65d0dc90860131f87\"},\"macos-x86_64\":{\"size\":14,\"sha256\":\"6b9fdebf5b00e422a7d3cc227559c4682b8ef3a23ec2b1a65d0dc90860131f87\"}}}",
+  "signature": "e595RYwV034Ivyc/YqLg+xzFriikzwt4jxZF48dMwifWPyffbtakaiTWKG/MxxtxGK/ObloJQPymZKkjKwvAAw=="
+}

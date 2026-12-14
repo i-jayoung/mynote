@@ -115,6 +115,7 @@ pub enum SettingsTab {
     Mcp,
     Backup,
     Account,
+    Updates,
 }
 
 #[derive(Debug, Clone)]

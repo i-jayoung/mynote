@@ -14,6 +14,7 @@ mod settings;
 mod sidebar;
 pub mod state;
 mod titlebar;
+mod updates;
 
 fn show_local_storage(config: &mynote_core::AppConfig) -> bool {
     config.local_path.is_none() && config.username.is_empty()
@@ -149,8 +150,7 @@ pub struct MyNoteApp {
     pub(super) overlay: ActiveOverlay,
     pub(super) closing_overlay: Option<ActiveOverlay>,
     pub(super) recording_shortcut: Option<ShortcutField>,
-    pub(super) collapsed_folders: HashSet<String>,
-    pub(super) collapsing_folders: HashSet<String>,
+    folder_tree: sidebar::FolderTree,
     pub(super) context_menu: Option<ContextMenuState>,
     pub(super) closing_context_menu: Option<ContextMenuState>,
     pub(super) context_menu_seq: usize,
@@ -168,8 +168,6 @@ pub struct MyNoteApp {
     pub(super) switch_dir: f32, // 1.0 = down, -1.0 = up
     pub(super) view_switch_seq: usize,
     pub(super) mode_switch_seq: usize,
-    pub(super) folder_anim_seq: usize,
-    pub(super) last_expanded_folder: Option<String>,
     pub(super) settings_tab_seq: usize,
     pub(super) focus_anim_seq: usize,
     pub(super) pin_anim_seq: usize,
@@ -232,7 +230,6 @@ pub struct MyNoteApp {
     folder_dropdown_close_task: Option<Task<()>>,
     context_menu_close_task: Option<Task<()>>,
     focus_anim_task: Option<Task<()>>,
-    folder_collapse_tasks: HashMap<String, Task<()>>,
     _poll_task: Task<()>,
 }
 
@@ -601,6 +598,7 @@ impl MyNoteApp {
 
                 {
                     let ok = weak.update_in(cx, |this, window, cx| {
+                        this.poll_updates(cx);
                         this.poll_backup(window, cx);
                         if this.poll_security(window, cx) {
                             return;
@@ -850,8 +848,7 @@ impl MyNoteApp {
             overlay: ActiveOverlay::None,
             closing_overlay: None,
             recording_shortcut: None,
-            collapsed_folders: HashSet::new(),
-            collapsing_folders: HashSet::new(),
+            folder_tree: sidebar::FolderTree::default(),
             context_menu: None,
             closing_context_menu: None,
             context_menu_seq: 0,
@@ -869,8 +866,6 @@ impl MyNoteApp {
             switch_dir: 1.0,
             view_switch_seq: 0,
             mode_switch_seq: 0,
-            folder_anim_seq: 0,
-            last_expanded_folder: None,
             settings_tab_seq: 0,
             focus_anim_seq: 0,
             pin_anim_seq: 0,
@@ -927,7 +922,6 @@ impl MyNoteApp {
             folder_dropdown_close_task: None,
             context_menu_close_task: None,
             focus_anim_task: None,
-            folder_collapse_tasks: HashMap::new(),
             _poll_task: poll_task,
         };
 
@@ -1025,38 +1019,8 @@ impl MyNoteApp {
     }
 
     pub(super) fn toggle_folder_collapse(&mut self, path: &str, cx: &mut Context<Self>) {
-        let was_collapsed = self.collapsed_folders.remove(path);
-        let was_collapsing = self.collapsing_folders.remove(path);
-        self.folder_collapse_tasks.remove(path);
-
-        if was_collapsed || was_collapsing {
-            // Expand smoothly (0 -> 32px)
-            self.last_expanded_folder = Some(path.to_string());
-            self.folder_anim_seq = self.folder_anim_seq.wrapping_add(1);
-            cx.notify();
-        } else {
-            // Collapse smoothly (32px -> 0), then commit to `collapsed_folders`
-            self.collapsing_folders.insert(path.to_string());
-            if self.last_expanded_folder.as_deref() == Some(path) {
-                self.last_expanded_folder = None;
-            }
-            self.folder_anim_seq = self.folder_anim_seq.wrapping_add(1);
-            let p_owned = path.to_string();
-            let task = cx.spawn(async move |weak, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(220))
-                    .await;
-                let _ = weak.update(cx, |this, cx| {
-                    if this.collapsing_folders.remove(&p_owned) {
-                        this.collapsed_folders.insert(p_owned.clone());
-                        this.folder_collapse_tasks.remove(&p_owned);
-                        cx.notify();
-                    }
-                });
-            });
-            self.folder_collapse_tasks.insert(path.to_string(), task);
-            cx.notify();
-        }
+        self.folder_tree.toggle(path, cx.background_executor().now());
+        cx.notify();
     }
 
     pub(super) fn set_editor_mode(
@@ -3566,6 +3530,10 @@ impl MyNoteApp {
     }
 
     pub(super) fn quit_app(&mut self, cx: &mut Context<Self>) {
+        self.quit_for_update(false, cx);
+    }
+
+    fn quit_for_update(&mut self, restart: bool, cx: &mut Context<Self>) {
         if desktop_card::DesktopCardManager::drafts_pending(&self.backend, cx) {
             self.show_toast("卡片草稿仍在内存中，请解锁原笔记库并检查写入权限后重试", true, cx);
             return;
@@ -3576,6 +3544,7 @@ impl MyNoteApp {
         }
         desktop_card::DesktopCardManager::close_all(&self.backend, false, cx);
         self.folder_dropdown = None;
+        self.backend.updates.lock().unwrap().restart = restart;
         self.start_exit_sync(cx);
     }
 
@@ -4149,7 +4118,7 @@ impl Render for MyNoteApp {
                             .h_full()
                             .flex_shrink_0()
                             .overflow_hidden()
-                            .child(self.render_sidebar(cx))
+                            .child(self.render_sidebar(window, cx))
                             .child(self.render_note_list(window, cx));
                         let total_w = 536.0_f32; // 232px sidebar + 304px note list
                         if self.focus_collapsing {

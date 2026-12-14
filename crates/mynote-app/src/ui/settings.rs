@@ -23,6 +23,7 @@ const LOCAL_TABS: &[TabItem] = &[
     (SettingsTab::Mcp, "st-mcp", "AI 与 MCP"),
     (SettingsTab::Backup, "st-backup", "备份与恢复"),
     (SettingsTab::Account, "st-account", "账号与同步"),
+    (SettingsTab::Updates, "st-updates", "关于与更新"),
 ];
 const CLOUD_TABS: &[TabItem] = &[
     (SettingsTab::Shortcuts, "st-keys", "快捷键"),
@@ -30,6 +31,7 @@ const CLOUD_TABS: &[TabItem] = &[
     (SettingsTab::Mcp, "st-mcp", "AI 与 MCP"),
     (SettingsTab::Backup, "st-backup", "备份与恢复"),
     (SettingsTab::Account, "st-account", "账号与同步"),
+    (SettingsTab::Updates, "st-updates", "关于与更新"),
 ];
 
 fn visible_tabs(local: bool) -> &'static [TabItem] {
@@ -91,6 +93,7 @@ impl MyNoteApp {
             };
 
         let body: AnyElement = match tab {
+            SettingsTab::Updates => self.updates_panel(cx).into_any_element(),
             SettingsTab::Account => self.account_panel(cx).into_any_element(),
             SettingsTab::Backup => self.render_backup(cx).into_any_element(),
             SettingsTab::Storage => {
@@ -713,6 +716,8 @@ impl MyNoteApp {
                     .child(
                         v_flex()
                             .relative()
+                            .id("settings-nav")
+                            .overflow_y_scrollbar()
                             .w(px(172.))
                             .h_full()
                             .flex_shrink_0()
@@ -791,6 +796,9 @@ mod tests {
     fn storage_disappears_from_navigation_and_default_selection_in_cloud_mode() {
         let local = visible_tabs(true);
         let cloud = visible_tabs(false);
+        for tabs in [local, cloud] {
+            assert_eq!(tabs.last().unwrap().0, SettingsTab::Updates);
+        }
         assert_eq!(local[0].0, SettingsTab::Shortcuts);
         assert_eq!(local[1].0, SettingsTab::Storage);
         assert_eq!(cloud.len() + 1, local.len());

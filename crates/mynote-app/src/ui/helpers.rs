@@ -12,6 +12,8 @@ use gpui_component::{
     input::{Input, InputState},
 };
 
+pub(super) const FIELD_HEIGHT: f32 = 34.;
+
 /// Shared by the search box and form fields. Keep the border width constant
 /// so changing focus never moves the text, the caret, or the password toggle.
 pub(super) fn input_focus<S: Styled>(field: S) -> S {
@@ -58,7 +60,9 @@ impl Sizable for FormInput {
 
 impl RenderOnce for FormInput {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        self.input
+        // Input::h is multiline-only. Set the single-line frame height through Styled.
+        Styled::h(self.input, px(FIELD_HEIGHT))
+            .min_h(px(FIELD_HEIGHT))
             .when(self.state.focus_handle(cx).is_focused(window), input_focus)
     }
 }
