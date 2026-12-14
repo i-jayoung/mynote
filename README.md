@@ -12,12 +12,16 @@
 
 更新清单使用 Ed25519 签名。本版安装包尚无 Windows 代码签名和 Apple 签名、公证。详见[安装步骤](#安装桌面版)和[更新说明与故障排查](docs/UPDATES.md)。
 
-## v0.4.5 更新内容
+## v0.4.5 日常构建
 
+[在 GitHub Actions 下载日常包](https://github.com/i-jayoung/mynote/actions/runs/49364451567) · [查看全部日常构建](https://github.com/i-jayoung/mynote/actions/workflows/build-daily.yml)
+
+登录 GitHub 后，在任务页的 **Artifacts** 区域选择 `mynote-windows-x64` 或 `mynote-macos-arm64`。解压外层归档后，可选安装向导或单独解压便携 ZIP。日常包有保留期限，应用内更新渠道仍为 v0.4.0。
+
+- 修复加密桌面卡片展开时密码面板重复淡入的问题，避免后台刷新打断展开和拖动。
 - 中文组词下划线对齐当前输入位置。打字机模式下移到正文右边缘可显示和拖动滚动条。
 - 关联笔记各分组使用独立图标，区分文内链接、反向链接、相关笔记和重复正文。
-
-- 新增 Windows ARM64 原生主程序和 MCP。Windows 与 Mac 各两种架构，均可选择安装版或免安装 ZIP。
+- 完整构建支持 Windows x64、Windows ARM64、Mac Intel 和 Mac Apple Silicon 四种目标，日常构建只打包上述两种常用版本。
 - 正文 `[[收件箱/zerotier]]` 可单击跳转；Alt / Option 单击编辑，Ctrl / ⌘ 单击或中键保留目标标签。失效链接可在右侧修复。
 - 关联笔记与正文并排，附件和版本历史弹窗同尺寸。修复打字机模式滚动闪退，完善滚动条与加密笔记删除保护。
 
