@@ -2,11 +2,11 @@
 
 ## 本次部署
 
-| 环境 | Worker | 两个私有 R2 桶 |
+| 环境 | Worker | 私有 R2 桶 |
 |---|---|---|
-| 正式 | https://mynote.demoo.org | mynote-sync、mynote-backups |
+| 正式 | https://mynote.demoo.org | mynote-sync、mynote-backups、mynote-updates |
 
-正式同步服务于 2026 年 12 月 14 日更新到 V0.3.8。打开 [健康检查](https://mynote.demoo.org/v1/health) 可以查看服务名称和版本。根地址只提供 API。已有账号直接登录，原所有者可以创建独立账号。保留正式 Coordinator 的 SQLite 数据和两只私有 R2 桶。
+正式同步服务于 2026 年 12 月 14 日更新到 V0.3.11。打开 [健康检查](https://mynote.demoo.org/v1/health) 可以查看服务名称和版本。根地址只提供 API。已有账号直接登录，原所有者可以创建独立账号。保留正式 Coordinator 的 SQLite 数据和同步、备份桶。更新服务从独立的 mynote-updates 桶提供签名清单及安装包，详见[部署说明](UPDATES.md)。
 
 路由为 `mynote.demoo.org/*`，目标 Worker 为 `mynote-sync`。正式客户端仅使用 `https://mynote.demoo.org`。更新前请确认笔记已同步，更新后重新登录。新域名不读取其他地址的凭据或缓存。自建服务请在编译前修改 `crates/mynote-app/src/backend/sync.rs` 中的 `SERVICE`。
 
@@ -15,7 +15,7 @@
 桌面端日常运行不需要 Node、Git、Rust 或常驻外部服务。以下命令供部署维护使用。
 
 1. 安装 Rust 稳定版、Node 22.23 或更新兼容版本、PowerShell 7 和编译工具。切换到 `crates/mynote-cloud`。
-2. 在自己的账号启用 R2。创建两个正式私有桶 `mynote-sync` 和 `mynote-backups`。如需临时测试环境，再创建两个带 `-staging` 后缀的独立私有桶。关闭存储桶的公开访问和公共域名。核对账号、资源名和用量费用。构建时生成的 Build Output Specification 将 WASM 作为私有模块上传。
+2. 在自己的账号启用 R2。创建正式更新桶 `mynote-updates`，再创建两个正式私有桶 `mynote-sync` 和 `mynote-backups`。如需临时测试环境，再创建两个带 `-staging` 后缀的独立私有桶。关闭存储桶的公开访问和公共域名。核对账号、资源名和用量费用。构建时生成的 Build Output Specification 将 WASM 作为私有模块上传。
 3. 首次部署前先跑本地测试和预演。脚本使用当前账号，需有 Worker、Durable Object 和 R2 权限。
 
 ```powershell

@@ -2,6 +2,10 @@
 
 一个 **100% 纯 Rust** 编写的暗色系桌面端 Markdown 笔记应用 —— 基于 Zed 的 **GPUI** 原生 GPU 渲染引擎（零 WebView、无 Node/Electron），支持本地 `.md` 自定义存储位置、多级文件夹与标签管理、全局快捷键、原生 GPU 交互动画，以及开箱即用的 **本地 HTTP API**、**MCP Server** 与 **AI Skill**。
 
+## V0.3.11
+
+「关于与更新」的开关增加滑动和颜色过渡，连续点击时从当前位置反向。v0.3.10 可直接检查更新，v0.3.9 及更早版本请先手动安装。Windows 安装包为 `MyNote-0.3.11-windows-x64-Setup.exe`。本次更新使用 MyNote 的 Ed25519 签名清单，未使用 Windows 代码签名或 Apple 签名、公证。
+
 ## V0.3.10
 
 Windows x64 使用 `MyNote-0.3.10-windows-x64-Setup.exe` 安装。点击左下角版本号或打开「设置 → 关于与更新」可调整检查及下载偏好。首次升级需要手动安装，自动检查依赖已配置的更新服务。见[发布和清理规则](docs/UPDATES.md)。

@@ -10,7 +10,7 @@ Windows 使用原安装目录中的 MyNote 启动更新。应用走原来的保�
 
 1. 在可信发布机上为正式和测试环境分别生成 Ed25519 密钥对，私钥使用 PKCS#8 PEM。使用系统凭据保护的目录保存并做好离线备份。私钥不得写入源码、Worker、安装包、日志或普通构建任务。
 2. 发布时将 MYNOTE_UPDATE_KEY_FILE 指向私钥文件。下面的命令只输出对应的公钥。将它设为仓库 Actions 变量 MYNOTE_UPDATE_PUBLIC_KEY，本机编译也要设置同名环境变量。构建时默认使用 crates/mynote-app/update-public-key.txt 内的公钥。非空的 MYNOTE_UPDATE_PUBLIC_KEY 会覆盖默认值，必须与发布机一致。正式发布密钥不得用于测试环境。密钥更换需要先向旧客户端分发受旧密钥信任的新客户端。
-3. 创建专用私有 R2 桶 mynote-updates，测试环境使用 mynote-updates-staging。部署 Worker 时设置 MYNOTE_ENABLE_UPDATES=1 并保留该设置。未启用时，普通同步和备份照旧，更新端点返回 503。该路由允许匿名下载指定安装包及最新清单，不能访问源代码、私有笔记、备份或任意 R2 对象。
+3. 创建专用私有 R2 桶 mynote-updates，测试环境使用 mynote-updates-staging。正式部署默认绑定更新桶。测试环境可设置 MYNOTE_ENABLE_UPDATES=1，显式设置为 0 可禁用。未启用时，普通同步和备份照旧，更新端点返回 503。该路由允许匿名下载指定安装包及最新清单，不能访问源代码、私有笔记、备份或任意 R2 对象。
 4. 发布机安装支持条件写入的 AWS CLI v2，配置 CLOUDFLARE_ACCOUNT_ID 以及仅授权对应更新桶的 R2 S3 凭据。正式安装包须先按 [桌面发布说明](RELEASE.md) 完成平台签名和公证。更新清单签名与操作系统签名各自独立。
 
 ```sh

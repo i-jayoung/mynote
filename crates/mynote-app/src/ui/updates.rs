@@ -5,8 +5,8 @@ use super::{
 };
 use crate::{backend::updates::Preferences, theme as t};
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
-    div, img, prelude::FluentBuilder as _, px,
+    AnimationExt, Context, InteractiveElement, IntoElement, ParentElement, SpringAnimation,
+    SpringConfig, StatefulInteractiveElement, Styled, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{h_flex, v_flex};
 
@@ -89,15 +89,29 @@ impl MyNoteApp {
                         .w(px(32.))
                         .h(px(18.))
                         .rounded(px(10.))
-                        .px(px(3.))
+                        .flex_shrink_0()
                         .items_center()
-                        .when(enabled, |s| s.justify_end())
-                        .bg(if enabled { t::amber() } else { t::bg4() })
-                        .child(div().size(px(12.)).rounded(px(6.)).bg(if enabled {
-                            t::bg0()
-                        } else {
-                            t::fg2()
-                        })),
+                        // The row ID scopes each spring. Reversing a toggle keeps its velocity.
+                        .with_spring(
+                            "switch-motion",
+                            SpringAnimation::new(SpringConfig::new(520., 43., 1.))
+                                .to(px(if enabled { 14. } else { 0. }))
+                                .with_epsilon(0.04),
+                            |track, offset| {
+                                let x = f32::from(offset).clamp(0., 14.);
+                                let fraction = x / 14.;
+                                track
+                                    .bg(t::bg4().blend(t::amber().opacity(fraction)))
+                                    .pl(px(3. + x))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .size(px(12.))
+                                            .rounded(px(6.))
+                                            .bg(t::fg2().blend(t::bg0().opacity(fraction))),
+                                    )
+                            },
+                        ),
                 )
         };
         let platform = if cfg!(windows) {
