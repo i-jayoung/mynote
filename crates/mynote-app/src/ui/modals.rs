@@ -17,6 +17,14 @@ use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{FocusTrapElement, h_flex, v_flex, Icon, IconName, Sizable as _};
 use std::time::Duration;
 
+pub(super) fn library_modal_size(window: &Window) -> gpui::Size<gpui::Pixels> {
+    let viewport = window.viewport_size();
+    gpui::size(
+        (viewport.width - px(40.)).clamp(px(0.), px(850.)),
+        (viewport.height - px(70.)).clamp(px(0.), px(540.)),
+    )
+}
+
 impl MyNoteApp {
     pub(super) fn render_overlay(
         &self,
@@ -66,6 +74,9 @@ impl MyNoteApp {
         let is_palette = matches!(target_overlay, ActiveOverlay::Palette);
         let palette_top_pad = (window.viewport_size().height * 0.14).clamp(px(56.), px(110.));
 
+        let card = div().id("overlay-card-wrap");
+        #[cfg(all(test, windows))]
+        let card = card.track_scroll(&self.tab_ui.modal_bounds);
         Some(
             deferred(
                 div()
@@ -88,8 +99,7 @@ impl MyNoteApp {
                             .on_mouse_move(|_, _, cx| cx.stop_propagation())
                     })
                     .child(
-                        div()
-                            .id("overlay-card-wrap")
+                        card
                             .when(!closing, |s| {
                                 s.occlude()
                                     .cursor_default()

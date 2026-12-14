@@ -19,9 +19,30 @@ pub struct Document {
     pub links: HashSet<String>,
 }
 
+#[derive(Debug, PartialEq)]
+pub struct WikiLink {
+    pub range: Range<usize>,
+    pub row: usize,
+    pub key: String,
+}
+
 impl Document {
     pub fn parse(note: &Note) -> Self {
-        Self::scan(note, |_, _| {})
+        Self::scan(note, |_, _, _, _| {})
+    }
+
+    pub fn wiki_links(note: &Note) -> Vec<WikiLink> {
+        let mut links = Vec::new();
+        if !note.encrypted && note.body.contains("[[") {
+            Self::scan(note, |key, _, range, row| {
+                links.push(WikiLink {
+                    range,
+                    row,
+                    key: key.to_owned(),
+                });
+            });
+        }
+        links
     }
 
     pub fn retarget(note: &Note, old: &str, new: &str) -> Option<String> {
@@ -30,8 +51,8 @@ impl Document {
         }
         let mut spans = Vec::new();
         let old = link_key(old);
-        Self::scan(note, |name, span| {
-            if link_key(name) == old {
+        Self::scan(note, |key, span, _, _| {
+            if key == old {
                 spans.push(span);
             }
         });
@@ -45,7 +66,7 @@ impl Document {
         Some(body)
     }
 
-    fn scan(note: &Note, mut visit: impl FnMut(&str, Range<usize>)) -> Self {
+    fn scan(note: &Note, mut visit: impl FnMut(&str, Range<usize>, Range<usize>, usize)) -> Self {
         let mut result = Self::default();
         if note.encrypted {
             return result;
@@ -101,8 +122,15 @@ impl Document {
                     let target = raw.split(['|', '#']).next().unwrap_or_default().trim();
                     if !target.is_empty() {
                         let index = target.as_ptr() as usize - note.body.as_ptr() as usize;
-                        visit(target, index..index + target.len());
-                        result.links.insert(link_key(target));
+                        let open = remaining.as_ptr() as usize - note.body.as_ptr() as usize;
+                        let key = link_key(target);
+                        visit(
+                            &key,
+                            index..index + target.len(),
+                            open..open + raw.len() + 4,
+                            line_number,
+                        );
+                        result.links.insert(key);
                     }
                     remaining = after;
                 } else {
@@ -342,6 +370,29 @@ pub fn template(raw: &str, title: &str, now: DateTime<Local>) -> (String, Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wiki_hits_use_source_bytes_and_keep_repeated_links() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let vault = Vault::open(temp.path().into())?;
+        let mut note = vault.create_note(Default::default())?;
+        note.body = "中文 `[[code]]` \\[[escaped]]\r\n  [[ 收件箱/ZeroTier.md#标题|别名 ]] 与 [[收件箱/zerotier]]\n```\n[[skip]]\n```\n[[未完成".into();
+        let hits = Document::wiki_links(&note);
+        assert_eq!(hits.len(), 2);
+        assert!(
+            hits.iter()
+                .all(|hit| hit.row == 1 && hit.key == "收件箱/zerotier")
+        );
+        assert_eq!(
+            &note.body[hits[0].range.clone()],
+            "[[ 收件箱/ZeroTier.md#标题|别名 ]]"
+        );
+        assert_eq!(&note.body[hits[1].range.clone()], "[[收件箱/zerotier]]");
+        note.encrypted = true;
+        assert!(Document::wiki_links(&note).is_empty());
+        Ok(())
+    }
+
     #[test]
     fn checked_task_revalidates_original_line_and_ignores_code() -> Result<()> {
         let temp = tempfile::tempdir()?;

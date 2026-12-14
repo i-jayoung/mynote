@@ -2,8 +2,34 @@ use super::helpers::Pressable as _;
 use super::*;
 use chrono::Local;
 use gpui::{AnyElement, StatefulInteractiveElement};
+use gpui_component::Icon;
 use gpui_component::scroll::ScrollableElement as _;
+use gpui_kit_assets::IconName as Symbol;
 use mynote_core::knowledge::{TaskLine, template};
+use std::time::Instant;
+
+pub(super) struct Dock {
+    pub width: f32,
+    pub content_width: f32,
+    pub relations: bool,
+    pub stack: bool,
+}
+
+fn dock_layout(available: f32, split: bool, height: f32, outline: bool, progress: f32) -> Dock {
+    let available = available.max(0.);
+    let limit = (available * 0.45).min((available - 220.).max(available * 0.38));
+    let content_width = (available * 0.32).clamp(213., 310.).min(limit).floor();
+    let base = if outline { 224_f32.min(limit) } else { 0. };
+    let width = (base + (content_width - base) * progress).round();
+    Dock {
+        width,
+        content_width,
+        relations: progress > 0.,
+        stack: split
+            && height >= 690.
+            && available - (if progress > 0. { content_width } else { base }) < 460.,
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Relations {
@@ -85,10 +111,68 @@ fn wiki_path(note: &NoteSummary) -> String {
 }
 
 impl MyNoteApp {
+    pub(super) fn show_knowledge(&self) -> bool {
+        !self.focus_mode
+            && !self.is_trash_view()
+            && self
+                .active_note
+                .as_ref()
+                .is_some_and(|note| !note.encrypted)
+    }
+
+    fn relation_progress(&self, now: Instant) -> f32 {
+        let target = if self.tab_ui.knowledge { 1. } else { 0. };
+        let Some((start, from)) = self.tab_ui.knowledge_motion else {
+            return target;
+        };
+        let elapsed = now.saturating_duration_since(start).as_secs_f32();
+        let fraction = (elapsed / 0.18).min(1.);
+        if fraction >= 1. {
+            target
+        } else {
+            from + (target - from) * ease_out_cubic(fraction)
+        }
+    }
+
+    pub(super) fn relation_dock(&mut self, window: &Window, cx: &App) -> Dock {
+        let size = window.viewport_size();
+        let sidebar = if self.focus_mode {
+            0.
+        } else {
+            self.widths().iter().sum::<f32>() + 4.
+        };
+        let progress = if self.show_knowledge() {
+            if cx.reduce_motion() {
+                self.tab_ui.knowledge_motion = None;
+            }
+            let value = self.relation_progress(cx.background_executor().now());
+            if value == if self.tab_ui.knowledge { 1. } else { 0. } {
+                self.tab_ui.knowledge_motion = None;
+            } else {
+                window.request_animation_frame();
+            }
+            value
+        } else {
+            0.
+        };
+        dock_layout(
+            f32::from(size.width) - sidebar,
+            self.mode == EditorMode::Split,
+            size.height.into(),
+            self.outline_enabled(),
+            progress,
+        )
+    }
+
     pub(super) fn toggle_knowledge(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let from = self.relation_progress(now);
+        self.tab_ui.knowledge_motion = (!cx.reduce_motion()).then_some((now, from));
         self.tab_ui.knowledge = !self.tab_ui.knowledge;
-        self.tab_ui.repair = None;
-        self.tab_ui.knowledge_scroll.set_offset(Default::default());
+        if self.tab_ui.knowledge {
+            self.tab_ui.repair = None;
+            self.tab_ui.knowledge_scroll.set_offset(Default::default());
+        }
         cx.notify();
     }
     pub(super) fn link_prefix(&self, cx: &App) -> Option<String> {
@@ -117,7 +201,7 @@ impl MyNoteApp {
             .absolute()
             .left_0()
             .right_0()
-            .bottom(px(28.))
+            .bottom_0()
             .occlude()
             .gap(px(6.))
             .w_full()
@@ -507,7 +591,7 @@ impl MyNoteApp {
         }
     }
 
-    pub(super) fn knowledge_panel(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn knowledge_panel(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let Some(target) = self
             .active_note
             .as_ref()
@@ -521,22 +605,15 @@ impl MyNoteApp {
             *cache = Some(Relations::build(&self.notes, &self.search, target));
         }
         let data = cache.as_ref().unwrap();
-        let available =
-            f32::from(window.viewport_size().width) - self.widths().iter().sum::<f32>() - 4.;
-        let overlay = available
-            < if self.mode == EditorMode::Split {
-                940.
-            } else {
-                750.
-            };
-        let width = (available * 0.31).clamp(238., 320.).min(available.max(1.));
         let mut panel = v_flex()
             .id("knowledge-panel")
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.tab_ui.knowledge_scroll)
-            .p(px(12.))
-            .gap(px(6.));
+            .pl(px(8.))
+            .pr(px(13.))
+            .py(px(8.))
+            .gap(px(3.));
         if self.catalog_job.is_some() {
             panel = panel.child(
                 div()
@@ -545,20 +622,41 @@ impl MyNoteApp {
                     .child("正在整理链接…"),
             );
         }
-        for (section, items) in [
-            ("文内链接", &data.links),
-            ("反向链接", &data.references),
-            ("重复正文", &data.duplicates),
-            ("相关笔记", &data.related),
-        ] {
+        let sections = [
+            ("文内链接", Symbol::ArrowUpRight, &data.links),
+            ("反向链接", Symbol::ArrowDownLeft, &data.references),
+            ("相关笔记", Symbol::Network, &data.related),
+            ("重复正文", Symbol::Copy, &data.duplicates),
+        ];
+        if self.catalog_job.is_none()
+            && data.missing.is_empty()
+            && sections.iter().all(|(_, _, items)| items.is_empty())
+        {
             panel = panel.child(
-                div()
-                    .py(px(8.))
+                v_flex()
+                    .px(px(10.))
+                    .py(px(24.))
+                    .gap(px(9.))
                     .text_size(px(12.))
-                    .text_color(t::amber())
-                    .flex_shrink_0()
-                    .child(format!("{section} · {}", items.len())),
+                    .text_color(t::fg3())
+                    .child(Icon::new(Symbol::Link).size(px(20.)).text_color(t::amber()))
+                    .child(div().text_color(t::fg()).child("还没有关联笔记"))
+                    .child("在正文输入 [[，选择一篇笔记建立链接。"),
             );
+        }
+        let mut groups = Vec::new();
+        for (section, icon, items) in sections {
+            if items.is_empty() {
+                continue;
+            }
+            groups.push(
+                self.relation_header(section, icon, items.len(), cx)
+                    .into_any_element(),
+            );
+            if self.tab_ui.collapsed_relations.contains(section) {
+                continue;
+            }
+            let mut group = v_flex().flex_shrink_0().w_full().gap(px(2.));
             for (index, &position) in items.iter().enumerate() {
                 let Some(note) = self.notes.get(position) else {
                     continue;
@@ -567,9 +665,10 @@ impl MyNoteApp {
                 let hint = if note.snippet.is_empty() {
                     note.rel_path.clone()
                 } else {
-                    note.snippet.clone()
+                    format!("{}\n{}", note.rel_path, note.snippet)
                 };
-                panel = panel.child(
+                let middle_id = id.clone();
+                group = group.child(
                     v_flex()
                         .id((section, index))
                         .tooltip(move |_, cx| {
@@ -579,15 +678,29 @@ impl MyNoteApp {
                         .pressable()
                         .flex_shrink_0()
                         .rounded(px(6.))
-                        .p(px(7.))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .overflow_hidden()
                         .gap(px(3.))
                         .hover(|hover| hover.bg(t::bg3()))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.tab_change(window, cx, |space| space.jump(&id, false));
-                            if overlay && this.workspace.id() == Some(&id) && !this.saving {
-                                this.toggle_knowledge(cx);
-                            }
-                        }))
+                        .on_mouse_down(
+                            gpui::MouseButton::Middle,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.tab_change(window, cx, |space| space.jump(&middle_id, true));
+                            }),
+                        )
+                        .on_click(
+                            cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                                let modifiers = event.modifiers();
+                                let keep = if cfg!(target_os = "macos") {
+                                    modifiers.platform
+                                } else {
+                                    modifiers.control
+                                };
+                                this.tab_change(window, cx, |space| space.jump(&id, keep));
+                            }),
+                        )
                         .child(
                             div()
                                 .text_size(px(13.))
@@ -616,23 +729,59 @@ impl MyNoteApp {
                         ),
                 );
             }
+            let animation: SharedString =
+                format!("relation-rows-{section}-{}", self.note_switch_seq).into();
+            groups.push(
+                group
+                    .with_animation(
+                        animation,
+                        Animation::new(Duration::from_millis(140)).with_easing(ease_out_cubic),
+                        |rows, progress| {
+                            rows.opacity(progress)
+                                .relative()
+                                .top(px((1. - progress) * 4.))
+                        },
+                    )
+                    .into_any_element(),
+            );
+        }
+        let repairing = self
+            .tab_ui
+            .repair
+            .as_ref()
+            .filter(|key| data.missing.iter().any(|(link, _)| link == *key));
+        if repairing.is_none() {
+            panel = panel.children(groups.drain(..));
         }
         if !data.missing.is_empty() {
+            panel = panel.child(self.relation_header(
+                "待修复链接",
+                Symbol::Unlink,
+                data.missing.len(),
+                cx,
+            ));
+        }
+        if !self.tab_ui.collapsed_relations.contains("待修复链接") {
             let broken = &data.missing;
-            panel = panel.child(
-                div()
-                    .py(px(8.))
-                    .text_size(px(12.))
-                    .text_color(t::amber())
-                    .flex_shrink_0()
-                    .child(format!("待修复链接 · {}", broken.len())),
-            );
-            for (i, (link, ambiguous)) in broken.iter().enumerate() {
+            let selected = broken
+                .iter()
+                .enumerate()
+                .filter(|(_, (link, _))| repairing == Some(link));
+            let others = broken
+                .iter()
+                .enumerate()
+                .filter(|(_, (link, _))| repairing != Some(link));
+            for (i, (link, ambiguous)) in selected.chain(others) {
                 let key = link.clone();
                 panel = panel.child(
                     div()
                         .id(("repair", i))
                         .flex_shrink_0()
+                        .p(px(7.))
+                        .rounded(px(6.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
                         .text_size(px(12.))
                         .text_color(t::fg2())
                         .pressable()
@@ -640,6 +789,7 @@ impl MyNoteApp {
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.tab_ui.repair =
                                 (app.tab_ui.repair.as_ref() != Some(&key)).then(|| key.clone());
+                            app.tab_ui.knowledge_scroll.set_offset(Default::default());
                             cx.notify();
                         }))
                         .child(format!(
@@ -677,6 +827,12 @@ impl MyNoteApp {
                             div()
                                 .id(("repair-destination", i * 8 + j))
                                 .flex_shrink_0()
+                                .p(px(6.))
+                                .rounded(px(6.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .hover(|row| row.bg(t::bg3()))
                                 .pressable()
                                 .text_size(px(12.))
                                 .text_color(t::amber())
@@ -689,14 +845,13 @@ impl MyNoteApp {
                 }
             }
         }
+        panel = panel.children(groups);
         v_flex()
             .id("relations-drawer")
             .flex_shrink_0()
             .h_full()
             .w(px(width))
-            .when(overlay, |col| {
-                col.absolute().right_0().top_0().occlude().shadow_md()
-            })
+            .overflow_hidden()
             .bg(t::bg1())
             .border_l_1()
             .border_color(t::line())
@@ -705,15 +860,26 @@ impl MyNoteApp {
                     .h(px(42.))
                     .flex_shrink_0()
                     .px(px(12.))
-                    .justify_between()
+                    .gap(px(7.))
                     .border_b_1()
                     .border_color(t::line())
                     .text_size(px(13.))
                     .text_color(t::fg())
-                    .child("关联笔记")
+                    .child(Icon::new(Symbol::Link).size(px(15.)).text_color(t::amber()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("关联笔记"),
+                    )
                     .child(
                         div()
                             .id("close-relations")
+                            .flex_shrink_0()
                             .size(px(24.))
                             .rounded(px(5.))
                             .flex()
@@ -740,15 +906,84 @@ impl MyNoteApp {
             .with_animation(
                 "relations-enter",
                 Animation::new(Duration::from_millis(155)).with_easing(ease_out_cubic),
-                |panel, p| panel.opacity(p).right(px(-10. * (1. - p))),
+                |panel, progress| panel.opacity(progress),
             )
             .into_any_element()
+    }
+
+    fn relation_header(
+        &self,
+        section: &'static str,
+        icon: Symbol,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let collapsed = self.tab_ui.collapsed_relations.contains(section);
+        h_flex()
+            .id(section)
+            .pressable()
+            .flex_shrink_0()
+            .h(px(32.))
+            .rounded(px(6.))
+            .px(px(7.))
+            .gap(px(6.))
+            .text_size(px(12.))
+            .text_color(t::fg2())
+            .hover(|row| row.bg(t::bg3()).text_color(t::fg()))
+            .child(Icon::new(icon).size(px(14.)).text_color(t::amber()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(section),
+            )
+            .child(
+                div()
+                    .px(px(6.))
+                    .rounded_full()
+                    .bg(t::bg3())
+                    .text_size(px(11.))
+                    .child(count.to_string()),
+            )
+            .child(
+                Icon::new(if collapsed {
+                    Symbol::ChevronRight
+                } else {
+                    Symbol::ChevronDown
+                })
+                .size(px(13.)),
+            )
+            .on_click(cx.listener(move |app, _, _, cx| {
+                if !app.tab_ui.collapsed_relations.remove(section) {
+                    app.tab_ui.collapsed_relations.insert(section);
+                }
+                cx.notify();
+            }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_reserves_body_space_and_replaces_outline() {
+        for available in [320., 460., 640., 700., 960., 1500.] {
+            let mut previous = 0.;
+            for step in 0..=20 {
+                let dock = dock_layout(available, false, 800., false, step as f32 / 20.);
+                assert!(dock.width >= previous && dock.width <= available * 0.46);
+                previous = dock.width;
+            }
+            assert!(previous > 0.);
+            let both = dock_layout(available, true, 800., true, 1.);
+            assert_eq!(both.width, previous);
+            assert_eq!(both.stack, available - previous < 460.);
+        }
+    }
 
     #[test]
     fn relations_are_directional_and_invalidated_on_edit() -> anyhow::Result<()> {

@@ -77,7 +77,7 @@ pub(super) fn copy_code_button(
 }
 
 impl MyNoteApp {
-    pub(super) fn render_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_editor(&self, dock: super::knowledge::Dock, cx: &mut Context<Self>) -> impl IntoElement {
         let note = self.active_note.as_ref();
         let has_note = note.is_some();
         let in_trash = self.is_trash_view();
@@ -150,7 +150,8 @@ impl MyNoteApp {
         v_flex()
             .flex_1()
             .min_w(px(0.))
-            .h_full()
+            .min_h(px(0.))
+            .w_full()
             .bg(t::bg2())
             .child(
                 h_flex()
@@ -882,15 +883,21 @@ impl MyNoteApp {
 
                         s.child(
                             h_flex()
+                                .relative()
                                 .flex_1()
                                 .min_h(px(0.))
-                                .w_full()
+                                .min_w(px(0.))
+                                .h_full()
+                                .overflow_hidden()
+                                .when(dock.stack, |row| row.flex_col())
                                 .when(self.mode != EditorMode::Preview, |p| {
                                     p.child(
                                         v_flex()
                                             .flex_1()
                                             .min_w(px(0.))
-                                            .h_full()
+                                            .min_h(px(0.))
+                                            .when(dock.stack, |pane| pane.w_full())
+                                            .when(!dock.stack, |pane| pane.h_full())
                                             .child(
                                                 v_flex()
                                                     .flex_shrink_0()
@@ -1099,6 +1106,7 @@ impl MyNoteApp {
                                                             }
                                                         }))
                                                     ))
+                                                    .children(self.wiki_layer(false, cx))
                                                     .children(self.caret_for(&self.body_input)),
                                             ),
                                     )
@@ -1241,9 +1249,11 @@ impl MyNoteApp {
                                         .relative()
                                         .flex_1()
                                         .min_w(px(0.))
-                                        .h_full()
+                                        .min_h(px(0.))
+                                        .when(dock.stack, |pane| pane.w_full().border_t_1())
+                                        .when(!dock.stack, |pane| pane.h_full())
                                         .when(!is_full_preview, |s| {
-                                            s.border_l_1().border_color(t::line()).bg(t::bg2())
+                                            s.when(!dock.stack, |pane| pane.border_l_1()).border_color(t::line()).bg(t::bg2())
                                         })
                                         .child(
                                             div()
@@ -1348,21 +1358,27 @@ impl MyNoteApp {
                                                         ),
                                                 ),
                                         )
+                                        .children(self.wiki_layer(true, cx))
                                         .child(Scrollbar::vertical(&self.preview_scroll));
 
-                                    let mut out = p.child(preview_pane);
-                                    if self.is_outline_open() {
-                                        out = out.child(self.render_outline_panel(cx));
-                                    }
-                                    out
+                                    p.child(preview_pane)
                                 })
+                                .when(self.tab_ui.suggestions.is_some() && !in_trash && self.mode != EditorMode::Preview,
+                                    |row| row.child(self.link_suggestions(cx)))
                                 .with_animation(
                                     ed_anim_id,
                                     Animation::new(Duration::from_millis(180))
                                         .with_easing(ease_out_cubic),
                                     |el, d| el.opacity(0.82 + 0.18 * d),
                                 ),
-                        )
+                        ).when(dock.width > 0., |row| {
+                            row.child(div().flex_shrink_0().h_full().w(px(dock.width)).overflow_hidden()
+                                .child(if dock.relations {
+                                    self.knowledge_panel(dock.content_width, cx)
+                                } else {
+                                    self.render_outline_panel(cx).into_any_element()
+                                }))
+                        })
                     }),
             )
             .child(
@@ -1384,7 +1400,10 @@ impl MyNoteApp {
                     })
                     .when(has_note && is_locked, |s| s.child("已加密锁定"))
                     .when(has_note && !is_locked && !in_trash && self.mode != EditorMode::Preview, |row| {
-                        row.child(div().id("typewriter-mode").pressable()
+                        let button = div().id("typewriter-mode").pressable();
+                        #[cfg(all(test, windows))]
+                        let button = button.track_scroll(&self.tab_ui.typewriter_button);
+                        row.child(button
                             .text_color(if self.workspace.typewriter { t::amber() } else { t::fg2() })
                             .hover(|hover| hover.text_color(t::amber()))
                             .on_click(cx.listener(|this,_,window,cx| this.toggle_typewriter(window,cx))).child("打字机"))
@@ -1449,7 +1468,7 @@ impl MyNoteApp {
         let min_level = headings.iter().map(|h| h.level).min().unwrap_or(1);
 
         v_flex()
-            .w(px(224.))
+            .w_full()
             .flex_shrink_0()
             .h_full()
             .bg(t::bg1())

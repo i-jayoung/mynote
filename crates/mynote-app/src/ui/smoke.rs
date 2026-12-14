@@ -3,6 +3,57 @@ use gpui::{Bounds, WindowBounds, WindowOptions, size};
 use gpui_component::Root;
 use std::sync::atomic::AtomicUsize;
 
+fn click_at(position: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut App) {
+    mouse_gesture(position, position, Default::default(), window, cx);
+}
+
+fn mouse_gesture(
+    position: gpui::Point<gpui::Pixels>,
+    release: gpui::Point<gpui::Pixels>,
+    modifiers: gpui::Modifiers,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.dispatch_event(
+        gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+            position,
+            ..Default::default()
+        }),
+        cx,
+    );
+    window.dispatch_event(
+        gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+            position,
+            modifiers,
+            button: gpui::MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        }),
+        cx,
+    );
+    window.draw(cx).clear(cx);
+    if release != position {
+        window.dispatch_event(
+            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position: release,
+                pressed_button: Some(gpui::MouseButton::Left),
+                modifiers,
+            }),
+            cx,
+        );
+    }
+    window.dispatch_event(
+        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+            position: release,
+            modifiers,
+            button: gpui::MouseButton::Left,
+            click_count: 1,
+        }),
+        cx,
+    );
+    window.draw(cx).clear(cx);
+}
+
 #[test]
 #[ignore = "requires native Windows GPUI and a graphical session"]
 fn native_workspace_smoke() -> anyhow::Result<()> {
@@ -347,9 +398,130 @@ fn run_window(
                             .unwrap();
                         });
                         if !stress {
-                            let initial = cx.update(|cx| {
+                            cx.update(|cx| {
+                                cx.update_window(handle.into(), |_, window, cx| {
+                                    window.draw(cx).clear(cx);
+                                    let before = view.read(cx).body_input.read(cx).input_bounds();
+                                    let button = view.read(cx).tab_ui.typewriter_button.bounds();
+                                    view.update(cx, |app, cx| {
+                                        app.toggle_knowledge(cx);
+                                        app.tab_ui.knowledge_motion = None;
+                                    });
+                                    window.draw(cx).clear(cx);
+                                    let app = view.read(cx);
+                                    let after = app.body_input.read(cx).input_bounds();
+                                    let dock = app.tab_ui.knowledge_scroll.bounds();
+                                    assert!(
+                                        dock.size.width > px(180.) && after.right() <= dock.left()
+                                    );
+                                    assert!(
+                                        before.size.width - after.size.width
+                                            >= dock.size.width - px(1.)
+                                    );
+                                    assert_eq!(button, app.tab_ui.typewriter_button.bounds());
+                                    assert!(dock.bottom() <= button.top());
+                                    for mode in
+                                        [EditorMode::Split, EditorMode::Preview, EditorMode::Edit]
+                                    {
+                                        view.update(cx, |app, cx| {
+                                            app.set_editor_mode(mode, window, cx)
+                                        });
+                                        window.draw(cx).clear(cx);
+                                        let app = view.read(cx);
+                                        let dock = app.tab_ui.knowledge_scroll.bounds();
+                                        if mode != EditorMode::Edit {
+                                            assert!(
+                                                app.preview_scroll.bounds().right() <= dock.left()
+                                            );
+                                        }
+                                        if mode != EditorMode::Preview {
+                                            assert!(
+                                                app.body_input.read(cx).input_bounds().right()
+                                                    <= dock.left()
+                                            );
+                                        }
+                                    }
+                                    view.update(cx, |app, cx| {
+                                        app.toggle_knowledge(cx);
+                                        app.tab_ui.knowledge_motion = None;
+                                    });
+                                    window.draw(cx).clear(cx);
+                                    assert_eq!(
+                                        before.size.width,
+                                        view.read(cx).body_input.read(cx).input_bounds().size.width
+                                    );
+                                })
+                                .unwrap();
+                            });
+                            cx.update(|cx| {
                                 cx.update_window(handle.into(), |_, window, cx| {
                                     view.update(cx, |app, cx| {
+                                        let text = "打字机连续帧测试\n".repeat(80);
+                                        let end = text.len();
+                                        app.body_input.update(cx, |input, cx| {
+                                            input.set_value(text, window, cx);
+                                            input.set_selected_range(end..end, cx);
+                                        });
+                                    });
+                                    window.draw(cx).clear(cx);
+                                    let button = view.read(cx).tab_ui.typewriter_button.bounds();
+                                    assert!(button.size.width > px(0.));
+                                    click_at(button.center(), window, cx);
+                                    assert!(view.read(cx).workspace.typewriter);
+                                    assert!(view.read(cx).tab_ui.typing.pending);
+                                    let app = view.read(cx);
+                                    let old = (
+                                        app.note_switch_seq,
+                                        app.mode_switch_seq,
+                                        app.tab_ui.typing.epoch,
+                                    );
+                                    click_at(button.center(), window, cx);
+                                    click_at(button.center(), window, cx);
+                                    view.update(cx, |app, cx| {
+                                        app.typewriter_frame(old, window, cx)
+                                    });
+                                    assert!(view.read(cx).tab_ui.typing.pending);
+                                    assert_eq!(view.read(cx).tab_ui.typing.inset, 0.);
+                                })
+                                .unwrap();
+                            });
+                            for _ in 0..100 {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(16))
+                                    .await;
+                                if cx.update(|cx| {
+                                    cx.update_window(handle.into(), |_, window, cx| {
+                                        view.update(cx, |app, cx| {
+                                            step_typing(app, window, cx);
+                                        });
+                                        window.draw(cx).clear(cx);
+                                        !view.read(cx).tab_ui.typing.pending
+                                    })
+                                    .unwrap()
+                                }) {
+                                    break;
+                                }
+                            }
+                            cx.update(|cx| {
+                                cx.update_window(handle.into(), |_, window, cx| {
+                                    let app = view.read(cx);
+                                    assert!(!app.tab_ui.typing.pending, "frame loop stalled");
+                                    assert!(app.tab_ui.typing.inset > 0.);
+                                    let button = app.tab_ui.typewriter_button.bounds();
+                                    click_at(button.center(), window, cx);
+                                    assert!(!view.read(cx).workspace.typewriter);
+                                })
+                                .unwrap();
+                            });
+                            let initial = cx.update(|cx| {
+                                cx.update_window(handle.into(), |_, window, cx| {
+                                    view.update(cx, |app, cx| app.open_assets(cx));
+                                    window.draw(cx).clear(cx);
+                                    let assets_size =
+                                        view.read(cx).tab_ui.modal_bounds.bounds().size;
+                                    assert_eq!(assets_size, size(px(850.), px(540.)));
+                                    view.update(cx, |app, cx| {
+                                        app.close_overlay(cx);
                                         let note = app.active_note.clone().unwrap();
                                         let versions = (0..45)
                                             .map(|time| mynote_core::history::Revision {
@@ -364,6 +536,10 @@ fn run_window(
                                         app.open_overlay(ActiveOverlay::History, cx);
                                     });
                                     window.draw(cx).clear(cx);
+                                    assert_eq!(
+                                        view.read(cx).tab_ui.modal_bounds.bounds().size,
+                                        assets_size
+                                    );
                                     let history = view.read(cx).history.as_ref().unwrap();
                                     for scroll in [&history.list_scroll, &history.diff_scroll] {
                                         assert!(scroll.bounds().size.height > px(0.));
@@ -412,9 +588,7 @@ fn run_window(
                                             started.elapsed() < Duration::from_secs(1),
                                             "follow did not settle"
                                         );
-                                        view.update(cx, |app, cx| {
-                                            app.advance_typewriter(window, cx)
-                                        });
+                                        view.update(cx, |app, cx| step_typing(app, window, cx));
                                         window.draw(cx).clear(cx);
                                         let input = view.read(cx).body_input.read(cx);
                                         let y = f32::from(input.scroll_offset().y);
@@ -451,9 +625,7 @@ fn run_window(
                                                 started.elapsed() < Duration::from_secs(1),
                                                 "newline did not settle"
                                             );
-                                            view.update(cx, |app, cx| {
-                                                app.advance_typewriter(window, cx)
-                                            });
+                                            view.update(cx, |app, cx| step_typing(app, window, cx));
                                             window.draw(cx).clear(cx);
                                         }
                                         let geom = view
@@ -516,6 +688,7 @@ fn run_window(
                                         assert!(!app.tab_ui.typing.pending);
                                         assert_eq!(app.tab_ui.typing.inset, 0.);
                                     });
+                                    check_wiki_links(&view, window, cx);
                                 })
                                 .unwrap();
                             });
@@ -538,4 +711,123 @@ fn run_window(
         if stress { 2010 } else { 50 }
     );
     Ok(())
+}
+
+fn step_typing(app: &mut MyNoteApp, window: &mut Window, cx: &mut Context<MyNoteApp>) {
+    let seq = (
+        app.note_switch_seq,
+        app.mode_switch_seq,
+        app.tab_ui.typing.epoch,
+    );
+    app.typewriter_frame(seq, window, cx);
+}
+
+fn check_wiki_links(view: &Entity<MyNoteApp>, window: &mut Window, cx: &mut App) {
+    let app = view.read(cx);
+    let source = app.workspace.id().unwrap().to_owned();
+    let target = app
+        .notes
+        .iter()
+        .find(|note| note.id != source && !note.encrypted)
+        .unwrap();
+    let destination = target.id.clone();
+    let body = format!(
+        "参考 [[{}|{}末尾说明]] 和 `[[{}]]`\n\n[[不存在的目标]]",
+        target.title,
+        "中文换行".repeat(16),
+        target.title
+    );
+    let offset = body.find("[[").unwrap() + 2;
+    view.update(cx, |app, cx| {
+        if app.workspace.typewriter {
+            app.toggle_typewriter(window, cx);
+        }
+        app.set_editor_mode(EditorMode::Edit, window, cx);
+        app.body_input
+            .update(cx, |input, cx| input.set_value(body.clone(), window, cx));
+        app.on_editor_keystroke(false, true, cx);
+        app.flush_save_sync(cx);
+    });
+    for mode in [EditorMode::Edit, EditorMode::Split, EditorMode::Preview] {
+        view.update(cx, |app, cx| app.set_editor_mode(mode, window, cx));
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let app = view.read(cx);
+        let tail = body.find("末尾说明").unwrap();
+        let caret_at = |offset| {
+            if mode == EditorMode::Edit {
+                app.body_input.read(cx).range_to_bounds(&(offset..offset))
+            } else {
+                app.preview_state.read(cx).bounds_for_source_offset(
+                    offset,
+                    gpui_component::text::CaretAffinity::Downstream,
+                )
+            }
+            .expect("wiki link is visible")
+        };
+        let first = caret_at(offset).center() + gpui::point(px(3.), px(0.));
+        let last = caret_at(tail).center() + gpui::point(px(3.), px(0.));
+        assert!(last.y > first.y, "wiki link wraps in {mode:?}");
+        if mode == EditorMode::Edit {
+            mouse_gesture(
+                first,
+                first,
+                gpui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+            assert_eq!(view.read(cx).workspace.id(), Some(source.as_str()));
+            mouse_gesture(
+                first,
+                first + gpui::point(px(32.), px(0.)),
+                Default::default(),
+                window,
+                cx,
+            );
+            assert!(
+                !view
+                    .read(cx)
+                    .body_input
+                    .read(cx)
+                    .selected_range()
+                    .is_empty()
+            );
+            assert_eq!(view.read(cx).workspace.id(), Some(source.as_str()));
+        }
+        click_at(
+            if mode == EditorMode::Preview {
+                first
+            } else {
+                last
+            },
+            window,
+            cx,
+        );
+        assert_eq!(
+            view.read(cx).workspace.id(),
+            Some(destination.as_str()),
+            "wiki jump {mode:?}"
+        );
+        view.update(cx, |app, cx| app.navigate(true, window, cx));
+        assert_eq!(view.read(cx).workspace.id(), Some(source.as_str()));
+        assert_eq!(
+            view.read(cx).active_note.as_ref().unwrap().body.trim_end(),
+            body
+        );
+    }
+    view.update(cx, |app, cx| {
+        app.set_editor_mode(EditorMode::Edit, window, cx)
+    });
+    window.draw(cx).clear(cx);
+    for marker in ["`[[", "[[不存在"] {
+        let offset = body.find(marker).unwrap() + 2;
+        let input = view.read(cx).body_input.read(cx);
+        let rect = input.range_to_bounds(&(offset..offset)).unwrap();
+        click_at(rect.center() + gpui::point(px(2.), px(0.)), window, cx);
+        assert_eq!(view.read(cx).workspace.id(), Some(source.as_str()));
+    }
+    assert_eq!(view.read(cx).tab_ui.repair.as_deref(), Some("不存在的目标"));
 }

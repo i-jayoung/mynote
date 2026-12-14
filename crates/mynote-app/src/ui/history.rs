@@ -275,10 +275,10 @@ impl MyNoteApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let size = window.viewport_size();
+        let size = super::modals::library_modal_size(window);
         let mut body = v_flex()
-            .w(px(850.).min(size.width - px(40.)))
-            .h(px(540.).min(size.height - px(70.)))
+            .w(size.width)
+            .h(size.height)
             .p(px(16.))
             .gap(px(14.))
             .rounded(px(11.))

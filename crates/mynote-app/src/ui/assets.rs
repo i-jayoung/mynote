@@ -83,10 +83,13 @@ impl MyNoteApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let browser = &self.assets;
-        let size = window.viewport_size();
-        let width = (size.width - px(96.)).min(px(1200.)).max(px(380.));
-        let height = (size.height - px(160.)).min(px(760.)).max(px(180.));
-        let side = (width * 0.3).min(px(280.));
+        let size = super::modals::library_modal_size(window);
+        let padding = px(16.);
+        let header = px(32.);
+        let gap = px(14.);
+        let width = (size.width - padding * 2.).max(px(0.));
+        let height = (size.height - padding * 2. - header - gap).max(px(0.));
+        let side = (width * 0.32).min(px(242.));
         let image_width = width - side;
         const PAGE: usize = 50;
         let pages = browser.paths.len().div_ceil(PAGE).max(1);
@@ -181,19 +184,32 @@ impl MyNoteApp {
             });
         }
         v_flex()
-            .rounded(px(10.))
-            .bg(t::bg1())
+            .w(size.width)
+            .h(size.height)
+            .overflow_hidden()
+            .rounded(px(11.))
+            .bg(t::bg2())
             .text_color(t::fg2())
             .text_size(px(13.))
-            .p(px(12.))
-            .gap(px(10.))
+            .p(padding)
+            .gap(gap)
             .child(
                 h_flex()
+                    .h(header)
+                    .flex_shrink_0()
                     .gap(px(12.))
                     .items_center()
-                    .child(format!("库内附件 · {}", browser.paths.len()))
-                    .child(div().flex_1())
-                    .when(browser.image.is_some(), |row| {
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(t::fg())
+                            .child(format!("库内附件 · {}", browser.paths.len())),
+                    )
+                    .when(browser.image.is_some() && width >= px(570.), |row| {
                         row.child(format!(
                             "滚轮缩放 · 拖动平移 · 双击复位   {:.0}%",
                             browser.zoom * 100.

@@ -7,6 +7,11 @@ use std::time::Instant;
 pub(super) struct TabUi {
     pub passive: bool,
     pub typing: super::typewriter::Follow,
+    pub wiki: super::wiki::Links,
+    #[cfg(all(test, windows))]
+    pub typewriter_button: ScrollHandle,
+    #[cfg(all(test, windows))]
+    pub modal_bounds: ScrollHandle,
     pub task_scroll: ScrollHandle,
     pub task_viewport: (f32, f32),
     pub knowledge_scroll: ScrollHandle,
@@ -17,6 +22,8 @@ pub(super) struct TabUi {
     pub templates: bool,
     pub calendar: Option<chrono::NaiveDate>,
     pub knowledge: bool,
+    pub knowledge_motion: Option<(Instant, f32)>,
+    pub collapsed_relations: HashSet<&'static str>,
     pub suggestions: Option<String>,
     pub repair: Option<String>,
     pub task_filter: usize,

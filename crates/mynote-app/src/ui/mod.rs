@@ -6,6 +6,7 @@ pub mod desktop_card;
 mod editor;
 mod editing;
 mod knowledge;
+mod wiki;
 mod helpers;
 mod history;
 mod review;
@@ -1226,6 +1227,13 @@ impl MyNoteApp {
     }
 
     pub(super) fn is_outline_open(&self) -> bool {
+        if self.show_knowledge() && self.tab_ui.knowledge {
+            return false;
+        }
+        self.outline_enabled()
+    }
+
+    pub(super) fn outline_enabled(&self) -> bool {
         match self.mode {
             EditorMode::Preview => self.outline_open_preview,
             EditorMode::Split => self.outline_open_split,
@@ -1234,6 +1242,12 @@ impl MyNoteApp {
     }
 
     pub(super) fn toggle_outline(&mut self, cx: &mut Context<Self>) {
+        if self.show_knowledge() && self.tab_ui.knowledge {
+            self.toggle_knowledge(cx);
+            if self.outline_enabled() {
+                return;
+            }
+        }
         match self.mode {
             EditorMode::Preview => self.outline_open_preview = !self.outline_open_preview,
             EditorMode::Split => self.outline_open_split = !self.outline_open_split,
@@ -1405,6 +1419,10 @@ impl MyNoteApp {
 
         let h = compute_content_hash(note_id, body);
 
+        if self.tab_ui.wiki.hash != h {
+            self.tab_ui.wiki = wiki::Links::new(h, self.active_note.as_ref().filter(|_| !locked));
+        }
+
         if let Some((words, lines, outline)) = self.stats_cache.get(&h) {
             self.cached_words = *words;
             self.cached_lines = *lines;
@@ -1572,9 +1590,13 @@ impl MyNoteApp {
             cx.notify();
         }
 
-        // Only run live preview sync in Split mode (320ms debounce); in Edit-only mode,
-        // do ZERO full-document Rope cloning or root re-renders between keystrokes!
-        if self.mode == EditorMode::Split {
+        let refresh_links = self.mode == EditorMode::Edit && body_changed && {
+            let input = self.body_input.read(cx);
+            let end = input.cursor();
+            !self.tab_ui.wiki.is_empty() || (end >= 2 && input.text().is_char_boundary(end - 2)
+                && input.text().slice(end - 2..end).chars().eq([']', ']']))
+        };
+        if self.mode == EditorMode::Split || refresh_links {
             self.preview_sync_task = Some(cx.spawn(async move |weak, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(320))
@@ -4036,6 +4058,7 @@ impl Render for MyNoteApp {
                     .update(cx, |s, cx| s.set_value(title, window, cx));
                 self.body_input
                     .update(cx, |s, cx| s.set_value(body, window, cx));
+                self.body_input_synced_hash = compute_content_hash(&note.id, if is_locked { "" } else { &note.body });
                 self.suppress_editor_events = false;
                 self.dirty_title = false;
                 self.dirty_body = false;
@@ -4320,26 +4343,8 @@ impl Render for MyNoteApp {
                             .child(if self.active_note.is_none() && !self.is_trash_view() {
                                 self.render_home(cx).into_any_element()
                             } else {
-                                h_flex()
-                                    .relative()
-                                    .flex_1()
-                                    .min_h(px(0.))
-                                    .w_full()
-                                    .child(self.render_editor(cx))
-                                    .when(self.tab_ui.suggestions.is_some() && !self.is_trash_view()
-                                        && self.mode != EditorMode::Preview && !self.is_active_note_locked(),
-                                        |row| row.child(self.link_suggestions(cx)))
-                                    .when(
-                                        self.tab_ui.knowledge
-                                            && !self.is_trash_view()
-                                            && !self.focus_mode
-                                            && self
-                                                .active_note
-                                                .as_ref()
-                                                .is_some_and(|note| !note.encrypted),
-                                        |row| row.child(self.knowledge_panel(window, cx)),
-                                    )
-                                    .into_any_element()
+                                let dock = self.relation_dock(window, cx);
+                                self.render_editor(dock, cx).into_any_element()
                             }),
                     ),
             )

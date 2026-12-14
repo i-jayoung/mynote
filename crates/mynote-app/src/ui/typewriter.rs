@@ -7,15 +7,19 @@ pub(super) struct Follow {
     pub inset: f32,
     pub(super) pending: bool,
     scheduled: bool,
+    pub(super) epoch: usize,
     previous: Option<(Instant, f32, usize)>,
 }
 
 impl Follow {
     pub fn reset(&mut self) {
-        *self = Self::default();
+        self.interrupt();
+        self.inset = 0.;
     }
 
     pub fn interrupt(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.scheduled = false;
         self.pending = false;
         self.previous = None;
     }
@@ -120,30 +124,40 @@ impl MyNoteApp {
             return;
         }
         state.scheduled = true;
-        let seq = (self.note_switch_seq, self.mode_switch_seq);
+        let seq = (self.note_switch_seq, self.mode_switch_seq, state.epoch);
         cx.on_next_frame(window, move |app, window, cx| {
-            if seq != (app.note_switch_seq, app.mode_switch_seq) {
-                return;
-            }
-            app.tab_ui.typing.scheduled = false;
-            if !app.tab_ui.typing.pending
-                || !app.workspace.typewriter
-                || app.guard.locked
-                || app.overlay != ActiveOverlay::None
-                || app.mode == EditorMode::Preview
-                || app.is_trash_view()
-                || app.is_active_note_locked()
-                || app.active_note.is_none()
-            {
-                app.tab_ui.typing.interrupt();
-                return;
-            }
-            app.advance_typewriter(window, cx);
+            app.typewriter_frame(seq, window, cx);
         });
-        window.request_animation_frame();
     }
 
-    pub(super) fn advance_typewriter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn typewriter_frame(
+        &mut self,
+        seq: (usize, usize, usize),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if seq
+            != (
+                self.note_switch_seq,
+                self.mode_switch_seq,
+                self.tab_ui.typing.epoch,
+            )
+        {
+            return;
+        }
+        self.tab_ui.typing.scheduled = false;
+        if !self.tab_ui.typing.pending
+            || !self.workspace.typewriter
+            || self.guard.locked
+            || self.overlay != ActiveOverlay::None
+            || self.mode == EditorMode::Preview
+            || self.is_trash_view()
+            || self.is_active_note_locked()
+            || self.active_note.is_none()
+        {
+            self.tab_ui.typing.interrupt();
+            return;
+        }
         let input = self.body_input.read(cx);
         let follow = &mut self.tab_ui.typing;
         if !input.focus_handle(cx).is_focused(window)
@@ -159,16 +173,25 @@ impl MyNoteApp {
         };
         let now = cx.background_executor().now();
         let cursor = input.cursor();
-        let current = f32::from(input.scroll_offset().y);
+        let current = input.scroll_y_f64() as f32;
         let height = f32::from(geom.input_bounds().size.height) + follow.inset;
         let line = f32::from(geom.line_height());
-        if line <= 0. || height < line * 2. {
+        if !line.is_finite()
+            || !height.is_finite()
+            || !current.is_finite()
+            || line <= 0.
+            || height < line * 2.
+        {
             follow.interrupt();
             return;
         }
         let caret =
             f32::from(geom.cursor_bounds().center().y - geom.input_bounds().top()) - current;
         let content = input.display_map().wrap_row_count() as f32 * line;
+        if !caret.is_finite() || !content.is_finite() {
+            follow.interrupt();
+            return;
+        }
         let (target, inset) = targets(height, line, content, caret);
         let dt = if let Some((last, requested, prior_cursor)) = follow.previous {
             // A scroll that did not come from us wins over the animation.
