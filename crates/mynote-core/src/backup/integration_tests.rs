@@ -134,7 +134,7 @@ fn prune_only_recognized_files_and_reject_nested_target() {
     else {
         panic!()
     };
-    assert_eq!(pruned, 2);
+    assert_eq!(pruned, 0);
     assert!(dest.path().join("mynote-backup-personal.zip").exists());
     assert!(
         dest.path()
@@ -144,7 +144,70 @@ fn prune_only_recognized_files_and_reject_nested_target() {
     assert!(dest.path().join(&archive_name).exists());
     assert!(delete_remote_backup(&cfg, "../other.zip").is_err());
     delete_remote_backup(&cfg, &archive_name).unwrap();
-    assert_eq!(list_remote_backups(&cfg).unwrap().len(), 1);
+    assert_eq!(list_remote_backups(&cfg).unwrap().len(), 3);
+
+    cfg.keep_count = 1;
+    let other = tempdir().unwrap();
+    run_backup(&cfg, vault.path(), true).unwrap();
+    run_backup(&cfg, other.path(), true).unwrap();
+    run_backup(&cfg, vault.path(), true).unwrap();
+    let names = list_remote_backups(&cfg).unwrap();
+    assert_eq!(names.len(), 5);
+    let owners: std::collections::HashSet<_> = names
+        .iter()
+        .filter_map(|item| backup_owner(&item.name))
+        .collect();
+    assert_eq!(owners.len(), 2);
+    let visible = names
+        .iter()
+        .filter(|item| belongs_to_vault(&item.name, vault.path(), None).unwrap())
+        .count();
+    assert_eq!(visible, 4);
+    for item in names
+        .iter()
+        .filter(|item| backup_owner(&item.name).is_some())
+    {
+        assert_ne!(
+            belongs_to_vault(&item.name, vault.path(), None).unwrap(),
+            belongs_to_vault(&item.name, other.path(), None).unwrap()
+        );
+    }
+}
+
+#[test]
+fn single_recovery_verifies_archive_keeps_ciphertext_and_leaves_original() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let vault = crate::Vault::open(dir.path().into())?;
+    let original = vault.create_with_password(
+        crate::CreateNoteInput {
+            title: Some("单篇".into()),
+            body: Some("敏感文本".into()),
+            ..Default::default()
+        },
+        Some("test123"),
+    )?;
+    let (_, archive, _) = create_backup_archive(dir.path(), false)?;
+    let mut recovered = None;
+    verified_notes(&archive, |path, raw| {
+        if path == original.rel_path {
+            recovered = Some(vault.recover_copy(path, raw)?);
+        }
+        Ok(())
+    })?;
+    let recovered = recovered.unwrap();
+    assert!(recovered.encrypted);
+    assert_ne!(recovered.id, original.id);
+    assert_ne!(recovered.file_path, original.file_path);
+    assert_eq!(vault.get_note(&original.id)?.body, recovered.body);
+    assert_eq!(
+        vault
+            .decrypt_note_content(&recovered.id, "test123", false)?
+            .body
+            .trim(),
+        "敏感文本"
+    );
+    assert!(verified_notes(&archive[..archive.len() / 2], |_, _| panic!()).is_err());
+    Ok(())
 }
 
 #[test]

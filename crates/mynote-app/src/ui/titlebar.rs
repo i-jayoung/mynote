@@ -3,6 +3,7 @@
 //! - Center (fixed): Command Palette search trigger, strictly centered in the window
 //! - Right (`flex_1`): drag spacer + native Windows Min / Max / Close controls (omitted on macOS)
 
+use super::helpers::Pressable as _;
 use super::helpers::kbd_chip;
 use super::state::ActiveOverlay;
 use super::MyNoteApp;
@@ -139,7 +140,7 @@ impl MyNoteApp {
                         .text_color(t::fg3())
                         .hover(|s| s.bg(t::red()).text_color(t::fg()))
                         .active(|a| a.bg(t::red_active()).text_color(t::fg()))
-                        .cursor_pointer()
+                        .pressable()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if direct_quit {
                                 this.quit_app(cx);
@@ -187,6 +188,7 @@ impl MyNoteApp {
                                     .child("MyNote"),
                             )
                     })
+                    .child(self.nav_arrows(cx))
                     .child(
                         div()
                             .flex_1()
@@ -213,7 +215,7 @@ impl MyNoteApp {
                     .text_color(t::fg3())
                     .hover(|s| s.bg(t::bg3()).border_color(t::line2()).text_color(t::fg2()))
                     .active(|a| a.bg(t::bg4()))
-                    .cursor_pointer()
+                    .pressable()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_palette(window, cx);
                     }))

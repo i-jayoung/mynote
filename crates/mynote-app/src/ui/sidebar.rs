@@ -1,5 +1,6 @@
 //! Left navigation rail: New Note, smart views, nested folders, tag CRUD, and version and sync footer.
 
+use super::helpers::Pressable as _;
 use super::MyNoteApp;
 use super::helpers::{ease_out_cubic, kbd_chip};
 use super::state::{ContextMenuKind, SettingsTab};
@@ -24,7 +25,7 @@ struct FolderMotion {
 
 #[derive(Default)]
 pub(super) struct FolderTree {
-    collapsed: HashSet<String>,
+    pub(super) collapsed: HashSet<String>,
     motions: HashMap<String, FolderMotion>,
 }
 
@@ -149,10 +150,23 @@ impl MyNoteApp {
                     s.text_color(t::fg2())
                         .hover(|h| h.bg(t::hover_subtle()).text_color(t::fg()))
                 })
-                .cursor_pointer()
+                .pressable()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.flush_save_sync(cx);
                     if this.saving {
+                        return;
+                    }
+                    if view_key == "tasks" {
+                        this.open_recent(window, cx);
+                        this.view = "tasks".into();
+                        return;
+                    }
+                    if view_key == "today" {
+                        this.today(window, cx);
+                        return;
+                    }
+                    if view_key == "recent" {
+                        this.open_recent(window, cx);
                         return;
                     }
                     this.view = view_key.into();
@@ -167,7 +181,15 @@ impl MyNoteApp {
                     }
                     cx.notify();
                 }))
-                .child(Icon::new(icon).xsmall().text_color(icon_color))
+                .child(
+                    match view_key {
+                        "recent" => Icon::new(gpui_kit_assets::IconName::Clock),
+                        "today" => Icon::new(gpui_kit_assets::IconName::Calendar),
+                        _ => Icon::new(icon),
+                    }
+                    .xsmall()
+                    .text_color(icon_color),
+                )
                 .child(div().flex_1().text_size(px(13.)).child(label))
                 .when(count > 0, |s| {
                     s.child(
@@ -189,26 +211,26 @@ impl MyNoteApp {
             })
             .collect();
 
-        // Compute exact Y coordinate of the active sidebar item for continuous physics spring glide:
-        // Smart views: 4 rows * 34px stride (32px height + 2px gap) = 0, 34, 68, 102
-        // Folder header: mt(14) + h(22) + mb(4) + gap(2) => folders start at y = 178.0, stride 34.0
         let active_sidebar_target: Option<(f32, bool)> = match self.view.as_str() {
-            "all" => Some((0.0, false)),
-            "pinned" => Some((34.0, false)),
-            "api" => Some((68.0, true)),
-            "trash" => Some((102.0, false)),
+            "recent" => Some((0., false)),
+            "all" => Some((34., false)),
+            "pinned" => Some((68., false)),
+            "tasks" => Some((102., false)),
+            "api" => Some((136., true)),
+            "trash" => Some((170., false)),
             v if v.starts_with("f:") => {
                 let target_path = &v[2..];
                 visible_folders
                     .iter()
                     .position(|(f, _)| f.path == target_path)
-                    .map(|vis_idx| (178.0 + (vis_idx as f32) * 34.0, false))
+                    .map(|vis_idx| (246.0 + (vis_idx as f32) * 34.0, false))
             }
             _ => None,
         };
 
         let sidebar_spring_pill: Option<AnyElement> =
             active_sidebar_target.map(|(target_y, is_teal)| {
+                let target_y = target_y + 34.;
                 let bar_color = if is_teal { t::teal() } else { t::amber() };
                 div()
                     .absolute()
@@ -268,7 +290,7 @@ impl MyNoteApp {
                         s.text_color(t::fg2())
                             .hover(|h| h.bg(t::hover_subtle()).text_color(t::fg()))
                     })
-                    .cursor_pointer()
+                    .pressable()
                     .on_drag(
                         DragFolder {
                             path: f.path.clone(),
@@ -415,7 +437,7 @@ impl MyNoteApp {
                             .hover(|h| h.bg(t::bg3()).text_color(t::fg()))
                     })
                     .text_size(px(11.5))
-                    .cursor_pointer()
+                    .pressable()
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -464,7 +486,7 @@ impl MyNoteApp {
         let has_tags = !tag_chips.is_empty();
 
         v_flex()
-            .w(px(232.))
+            .w(px(self.widths()[0]))
             .h_full()
             .flex_shrink_0()
             .bg(t::bg0())
@@ -484,7 +506,7 @@ impl MyNoteApp {
                         .border_color(t::line())
                         .hover(|s| s.bg(t::bg3()).border_color(t::line2()))
                         .active(|a| a.bg(t::bg4()))
-                        .cursor_pointer()
+                        .pressable()
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.create_new_note(None, None, None, window, cx);
                         }))
@@ -520,6 +542,26 @@ impl MyNoteApp {
                             .pb(px(12.))
                             .children(sidebar_spring_pill)
                             .child(nav_row(
+                                "nav-today",
+                                "today",
+                                "今日笔记",
+                                IconName::File,
+                                0,
+                                false,
+                                false,
+                                cx,
+                            ))
+                            .child(nav_row(
+                                "nav-recent",
+                                "recent",
+                                "最近访问",
+                                IconName::File,
+                                self.workspace.recent.len(),
+                                self.view == "recent",
+                                false,
+                                cx,
+                            ))
+                            .child(nav_row(
                                 "nav-all",
                                 "all",
                                 "全部笔记",
@@ -536,6 +578,21 @@ impl MyNoteApp {
                                 IconName::Star,
                                 pinned,
                                 self.view == "pinned",
+                                false,
+                                cx,
+                            ))
+                            .child(nav_row(
+                                "nav-tasks",
+                                "tasks",
+                                "待办事项",
+                                IconName::File,
+                                self.search
+                                    .knowledge
+                                    .values()
+                                    .flat_map(|doc| &doc.tasks)
+                                    .filter(|task| !task.checked)
+                                    .count(),
+                                self.view == "tasks",
                                 false,
                                 cx,
                             ))
@@ -662,7 +719,7 @@ impl MyNoteApp {
                     .child(
                         h_flex()
                             .id("about-updates")
-                            .cursor_pointer()
+                            .pressable()
                             .rounded(px(7.))
                             .hover(|s| s.bg(t::hover_subtle()))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -698,7 +755,7 @@ impl MyNoteApp {
                         r.child(
                             div()
                                 .id("lock-vault")
-                                .cursor_pointer()
+                                .pressable()
                                 .text_size(px(11.))
                                 .text_color(t::fg3())
                                 .child("锁定")
@@ -718,7 +775,7 @@ impl MyNoteApp {
                                 t::fg3()
                             })
                             .hover(|s| s.bg(t::hover_subtle()).text_color(t::fg()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_settings(SettingsTab::Account, cx)
                             }))
@@ -736,7 +793,7 @@ impl MyNoteApp {
                             .text_color(t::fg3())
                             .hover(|s| s.bg(t::bg3()).text_color(t::fg()))
                             .active(|a| a.bg(t::bg4()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_settings(SettingsTab::Shortcuts, cx);
                             }))

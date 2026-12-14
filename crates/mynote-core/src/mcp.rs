@@ -1,8 +1,9 @@
 use crate::models::{CreateNoteInput, Note, SearchFilter, UpdateNoteInput, VaultEvent};
 use crate::vault::Vault;
+use crate::clients::Client;
 use serde_json::{Value, json};
 
-const ENCRYPTED_NOTICE: &str = "[已加密笔记] 正文已在本地加密保护，无法通过 MCP 直接读取或修改正文；仍可查看和修改标题、文件夹、标签及置顶状态。";
+const ENCRYPTED_NOTICE: &str = "[已加密笔记] 正文已在本地加密保护，无法通过 MCP 直接读取或修改正文；可查看标题、文件夹、标签及置顶状态。";
 
 fn sanitize_note_for_external(mut n: Note) -> Note {
     if n.encrypted {
@@ -13,7 +14,20 @@ fn sanitize_note_for_external(mut n: Note) -> Note {
 
 /// Handles either a single MCP JSON-RPC 2.0 request object or a JSON-RPC batch array.
 /// Returns `(Option<Value>, Vec<VaultEvent>)`.
-pub fn handle_mcp_payload(vault: &mut Vault, payload: &Value) -> (Option<Value>, Vec<VaultEvent>) {
+pub fn handle_mcp_payload(
+    vault: &Vault,
+    payload: &Value,
+    token: &str,
+) -> anyhow::Result<(Option<Value>, Vec<VaultEvent>)> {
+    let client = vault.authorize_mcp(token)?;
+    Ok(handle_batch(vault, payload, &client))
+}
+
+fn handle_batch(
+    vault: &Vault,
+    payload: &Value,
+    client: &Client,
+) -> (Option<Value>, Vec<VaultEvent>) {
     if let Some(arr) = payload.as_array() {
         if arr.is_empty() || arr.len() > 100 {
             return (
@@ -28,7 +42,7 @@ pub fn handle_mcp_payload(vault: &mut Vault, payload: &Value) -> (Option<Value>,
         let mut responses = Vec::new();
         let mut events = Vec::new();
         for item in arr {
-            let (resp, ev) = handle_mcp_request(vault, item);
+            let (resp, ev) = handle_mcp_request(vault, item, client);
             if let Some(r) = resp {
                 responses.push(r);
             }
@@ -44,14 +58,18 @@ pub fn handle_mcp_payload(vault: &mut Vault, payload: &Value) -> (Option<Value>,
         return (out, events);
     }
 
-    let (resp, ev) = handle_mcp_request(vault, payload);
+    let (resp, ev) = handle_mcp_request(vault, payload, client);
     (resp, ev.into_iter().collect())
 }
 
 /// Handles a single MCP JSON-RPC 2.0 request.
 /// Returns `Some(response)` for requests (with `id`), `None` for notifications.
 /// Also returns an optional `VaultEvent` if the tool mutated the vault.
-pub fn handle_mcp_request(vault: &Vault, req: &Value) -> (Option<Value>, Option<VaultEvent>) {
+fn handle_mcp_request(
+    vault: &Vault,
+    req: &Value,
+    client: &Client,
+) -> (Option<Value>, Option<VaultEvent>) {
     if req["jsonrpc"] != "2.0"
         || !req["method"].is_string()
         || req
@@ -103,17 +121,24 @@ pub fn handle_mcp_request(vault: &Vault, req: &Value) -> (Option<Value>, Option<
             )
         }
         "ping" => (Ok(json!({})), None),
-        "tools/list" => (Ok(json!({ "tools": tool_definitions() })), None),
+        "tools/list" => {
+            let mut tools = tool_definitions();
+            if let Some(items) = tools.as_array_mut() {
+                items.retain(|item| client.tool(item["name"].as_str().unwrap_or_default()));
+            }
+            (Ok(json!({"tools":tools})), None)
+        }
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let empty = json!({});
             let args = params.get("arguments").unwrap_or(&empty);
-            call_tool(vault, name, args)
+            call_tool(vault, name, args, client)
         }
         "resources/list" => match vault.list_notes(&SearchFilter::default()) {
             Ok(notes) => {
                 let resources: Vec<Value> = notes
                     .into_iter()
+                    .filter(|note| client.allows(&note.folder))
                     .map(|n| {
                         let lock_prefix = if n.encrypted { "[已加密] " } else { "" };
                         json!({
@@ -132,7 +157,7 @@ pub fn handle_mcp_request(vault: &Vault, req: &Value) -> (Option<Value>, Option<
             let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
             let note_id = uri.strip_prefix("mynote://notes/").unwrap_or(uri);
             match vault.get_note(note_id) {
-                Ok(n) => {
+                Ok(n) if client.allows(&n.folder) => {
                     let safe = sanitize_note_for_external(n);
                     (
                         Ok(json!({
@@ -145,7 +170,7 @@ pub fn handle_mcp_request(vault: &Vault, req: &Value) -> (Option<Value>, Option<
                         None,
                     )
                 }
-                Err(e) => (Err((-32002, e.to_string())), None),
+                _ => (Err((-32002, "找不到可访问的笔记".into())), None),
             }
         }
         "prompts/list" => (
@@ -212,6 +237,26 @@ pub fn handle_mcp_request(vault: &Vault, req: &Value) -> (Option<Value>, Option<
 fn tool_definitions() -> Value {
     json!([
         {
+            "name":"search_notes", "description":"Search ordinary Markdown including code. Returns snippets and zero-based UTF-8 byte offsets.",
+            "inputSchema":{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"limit":{"type":"integer"}}}
+        },
+        {
+            "name":"list_tasks", "description":"List Markdown tasks outside fenced code, optionally filtered by completion.",
+            "inputSchema":{"type":"object","properties":{"checked":{"type":"boolean"},"limit":{"type":"integer"}}}
+        },
+        {
+            "name":"get_backlinks", "description":"Find notes with Wiki links to the given note ID.",
+            "inputSchema":{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"limit":{"type":"integer"}}}
+        },
+        {
+            "name":"list_note_history","description":"List local revision timestamps and sources only, without historical text.",
+            "inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}
+        },
+        {
+            "name":"list_templates", "description":"List Markdown templates under 模板.",
+            "inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}}
+        },
+        {
             "name": "list_notes",
             "description": "List or search notes in MyNote. Supports filtering by folder, tag, query, pinned status, source, and limit.",
             "inputSchema": {
@@ -254,7 +299,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "update_note",
-            "description": "Update an existing note's title, body, folder, tags, or pinned status. Note: body updates are rejected for encrypted notes.",
+            "description": "Submit a change for local approval. Pending changes have not been applied. Encrypted notes are unavailable.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -269,6 +314,11 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "get_proposal_status",
+            "description": "Check whether a proposal is pending, approved or rejected.",
+            "inputSchema": {"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}
+        },
+        {
             "name": "append_to_note",
             "description": "Append Markdown content to the end of an existing unencrypted note without overwriting it.",
             "inputSchema": {
@@ -278,17 +328,6 @@ fn tool_definitions() -> Value {
                     "content": { "type": "string", "description": "Non-empty Markdown text to append" }
                 },
                 "required": ["id", "content"]
-            }
-        },
-        {
-            "name": "delete_note",
-            "description": "Move a note to MyNote's in-app Recycle Bin (.trash/), where it can be restored later.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "string", "description": "Note ID or exact title" }
-                },
-                "required": ["id"]
             }
         },
         {
@@ -336,17 +375,6 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "delete_folder",
-            "description": "Move a local folder to the system Recycle Bin. In a secure vault, move its notes to the in-app Recycle Bin. Cannot delete '收件箱'.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string", "description": "Folder path to delete" }
-                },
-                "required": ["path"]
-            }
-        },
-        {
             "name": "list_tags",
             "description": "List all tags used across notes with their counts.",
             "inputSchema": { "type": "object", "properties": {} }
@@ -361,17 +389,6 @@ fn tool_definitions() -> Value {
                     "new_tag": { "type": "string", "description": "New tag name (without #)" }
                 },
                 "required": ["old_tag", "new_tag"]
-            }
-        },
-        {
-            "name": "delete_tag",
-            "description": "Remove a tag from all notes in the vault (does not delete notes).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "tag": { "type": "string", "description": "Tag name to remove (without #)" }
-                },
-                "required": ["tag"]
             }
         },
         {
@@ -397,11 +414,100 @@ fn tool_err(msg: String) -> Result<Value, (i64, String)> {
     }))
 }
 
+fn query_knowledge(
+    vault: &Vault,
+    name: &str,
+    args: &Value,
+    client: &Client,
+) -> anyhow::Result<Value> {
+    use crate::knowledge::{Document, locate, snippet};
+    let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
+    let query = args["query"].as_str().unwrap_or("").trim().to_lowercase();
+    let filter = SearchFilter {
+        folder: (name == "list_templates").then(|| "模板".to_owned()),
+        query: (name == "search_notes").then(|| query.clone()),
+        ..Default::default()
+    };
+    anyhow::ensure!(
+        name != "search_notes" || !query.is_empty(),
+        "缺少搜索关键词"
+    );
+    let mut results = Vec::new();
+    let mut references = Vec::new();
+    let notes = vault.list_with_visitor(&filter, |note| {
+        if !client.allows(&note.folder) || note.encrypted || results.len() >= limit {
+            return;
+        }
+        match name {
+            "list_templates" => {
+                results.push(json!({"id":note.id, "title":note.title, "folder":note.folder}))
+            }
+            "list_tasks" => {
+                for task in Document::parse(note).tasks {
+                    if args["checked"]
+                        .as_bool()
+                        .is_none_or(|checked| task.checked == checked)
+                    {
+                        results.push(json!({"id":note.id, "title":note.title, "task":task}));
+                        if results.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            "search_notes" => {
+                let hit = locate(&note.body, &query);
+                results.push(
+                    json!({"id":note.id, "title":note.title, "folder":note.folder,
+                    "offset":hit.as_ref().map(|range| range.start),
+                    "snippet":hit.map(|range|snippet(&note.body,range))}),
+                );
+            }
+            "get_backlinks" => {
+                references.push((note.id.clone(), note.title.clone(), Document::parse(note)))
+            }
+            _ => (),
+        }
+    })?;
+    if name == "get_backlinks" {
+        let target = notes
+            .iter()
+            .find(|note| {
+                client.allows(&note.folder)
+                    && Some(note.id.as_str()) == args["id"].as_str()
+                    && !note.encrypted
+            })
+            .ok_or_else(|| anyhow::anyhow!("未找到可访问的目标笔记"))?;
+        let unique = notes
+            .iter()
+            .filter(|note| {
+                client.allows(&note.folder)
+                    && note.title.to_lowercase() == target.title.to_lowercase()
+            })
+            .count()
+            == 1;
+        for (id, title, document) in references {
+            if id != target.id && document.references(target, unique) {
+                results.push(json!({"id":id,"title":title}));
+                if results.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(json!(results))
+}
+
 fn call_tool(
     vault: &Vault,
     name: &str,
     args: &Value,
+    client: &Client,
 ) -> (Result<Value, (i64, String)>, Option<VaultEvent>) {
+    if !client.tool(name) {
+        return (tool_err("该工具超出授权范围".into()), None);
+    }
+    let source = format!("MCP · {}", client.id.chars().take(8).collect::<String>());
     if !args.is_object() {
         return (Err((-32602, "Expected an arguments object".into())), None);
     }
@@ -428,8 +534,15 @@ fn call_tool(
         }
     }
     match name {
+        "search_notes" | "list_tasks" | "get_backlinks" | "list_templates" => {
+            let result = match query_knowledge(vault, name, args, client) {
+                Ok(data) => tool_ok(data),
+                Err(error) => tool_err(error.to_string()),
+            };
+            (result, None)
+        }
         "list_notes" => {
-            let filter = SearchFilter {
+            let mut filter = SearchFilter {
                 query: args.get("query").and_then(|v| v.as_str()).map(String::from),
                 folder: args
                     .get("folder")
@@ -447,8 +560,21 @@ fn call_tool(
                     .map(|n| n as usize)
                     .or(Some(50)),
             };
+            if let Some(scope) = &client.scope {
+                if filter
+                    .folder
+                    .as_ref()
+                    .is_some_and(|folder| !client.allows(folder))
+                {
+                    return (tool_err("没有目录权限".into()), None);
+                }
+                filter.folder.get_or_insert_with(|| scope.clone());
+            }
             match vault.list_notes(&filter) {
-                Ok(list) => (tool_ok(json!(list)), None),
+                Ok(mut list) => {
+                    list.retain(|note| client.allows(&note.folder));
+                    (tool_ok(json!(list)), None)
+                }
                 Err(e) => (tool_err(e.to_string()), None),
             }
         }
@@ -458,12 +584,14 @@ fn call_tool(
                 return (tool_err("Missing required parameter: id".into()), None);
             }
             match vault.get_note(id) {
-                Ok(n) => (tool_ok(json!(sanitize_note_for_external(n))), None),
-                Err(e) => (tool_err(e.to_string()), None),
+                Ok(n) if client.allows(&n.folder) => {
+                    (tool_ok(json!(sanitize_note_for_external(n))), None)
+                }
+                _ => (tool_err("找不到可访问的笔记".into()), None),
             }
         }
         "create_note" => {
-            let input = CreateNoteInput {
+            let mut input = CreateNoteInput {
                 title: args.get("title").and_then(|v| v.as_str()).map(String::from),
                 body: args
                     .get("body")
@@ -482,6 +610,12 @@ fn call_tool(
                         .collect()
                 }),
             };
+            if input.folder.is_none() {
+                input.folder = client.scope.clone();
+            }
+            if !client.allows(input.folder.as_deref().unwrap_or("收件箱")) {
+                return (tool_err("没有目录权限".into()), None);
+            }
             match vault.create_note(input) {
                 Ok(n) => {
                     let ev = VaultEvent {
@@ -519,17 +653,29 @@ fn call_tool(
                         .collect()
                 }),
             };
-            match vault.update_note(id, input) {
-                Ok(n) => {
-                    let ev = VaultEvent {
-                        kind: "updated".to_string(),
-                        note_id: Some(n.id.clone()),
-                        title: Some(n.title.clone()),
-                        source: Some("mcp".to_string()),
-                    };
-                    (tool_ok(json!(sanitize_note_for_external(n))), Some(ev))
-                }
-                Err(e) => (tool_err(e.to_string()), None),
+            match vault.propose_for(id, input, &source, Some(client)) {
+                Ok(id) => (tool_ok(json!({"status":"pending","id":id})), None),
+                Err(error) => (tool_err(error.to_string()), None),
+            }
+        }
+        "list_note_history" => {
+            let id = args["id"].as_str().unwrap_or_default();
+            let result = vault.revisions(id, None).map(|entries| {
+                entries
+                    .into_iter()
+                    .filter(|entry| entry.source != "异常草稿")
+                    .map(|entry| json!({"time":entry.time,"source":entry.source}))
+                    .collect::<Vec<_>>()
+            });
+            match result {
+                Ok(entries) => (tool_ok(json!(entries)), None),
+                Err(_) => (tool_err("找不到可访问的版本记录".into()), None),
+            }
+        }
+        "get_proposal_status" => {
+            match vault.review_status(args["id"].as_str().unwrap_or_default()) {
+                Ok(status) => (tool_ok(json!({"status":status})), None),
+                Err(error) => (tool_err(error.to_string()), None),
             }
         }
         "append_to_note" => {
@@ -549,7 +695,18 @@ fn call_tool(
                 append: Some(content),
                 ..Default::default()
             };
-            match vault.update_note(id, input) {
+            // Read the authorized destination under the same cross-process lock
+            // as the append, so concurrent appends observe one another.
+            let Ok(_guard) = vault.write_guard() else {
+                return (tool_err("无法锁定笔记库".into()), None);
+            };
+            let Ok(base) = vault.get_note(id) else {
+                return (tool_err("找不到可访问的笔记".into()), None);
+            };
+            if !client.allows(&base.folder) {
+                return (tool_err("找不到可访问的笔记".into()), None);
+            }
+            match vault.apply_locked(&base.id, input, Some(&base), &source) {
                 Ok(n) => {
                     let ev = VaultEvent {
                         kind: "updated".to_string(),
@@ -562,26 +719,8 @@ fn call_tool(
                 Err(e) => (tool_err(e.to_string()), None),
             }
         }
-        "delete_note" => {
-            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if id.is_empty() {
-                return (tool_err("Missing required parameter: id".into()), None);
-            }
-            match vault.delete_note(id) {
-                Ok(n) => {
-                    let ev = VaultEvent {
-                        kind: "deleted".to_string(),
-                        note_id: Some(n.id.clone()),
-                        title: Some(n.title.clone()),
-                        source: Some("mcp".to_string()),
-                    };
-                    (
-                        tool_ok(json!({ "deleted": n.id, "title": n.title, "inTrash": true })),
-                        Some(ev),
-                    )
-                }
-                Err(e) => (tool_err(e.to_string()), None),
-            }
+        "delete_note" | "delete_folder" | "delete_tag" => {
+            (tool_err("外部删除已禁用，请在 MyNote 中操作".into()), None)
         }
         "list_trash" => match vault.list_trash() {
             Ok(list) => (tool_ok(json!(list)), None),
@@ -648,25 +787,6 @@ fn call_tool(
                 Err(e) => (tool_err(e.to_string()), None),
             }
         }
-        "delete_folder" => {
-            let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let path = crate::vault::normalize_folder(raw);
-            if path == "收件箱" {
-                return (tool_err("无法删除默认文件夹「收件箱」".into()), None);
-            }
-            match vault.delete_folder(&path) {
-                Ok(()) => {
-                    let ev = VaultEvent {
-                        kind: "folders_changed".to_string(),
-                        note_id: None,
-                        title: Some(path.clone()),
-                        source: Some("mcp".to_string()),
-                    };
-                    (tool_ok(json!({ "deleted": path })), Some(ev))
-                }
-                Err(e) => (tool_err(e.to_string()), None),
-            }
-        }
         "list_tags" => match vault.list_tags() {
             Ok(list) => (tool_ok(json!(list)), None),
             Err(e) => (tool_err(e.to_string()), None),
@@ -688,21 +808,6 @@ fn call_tool(
                         kind: "updated".to_string(),
                         note_id: None,
                         title: Some(format!("#{} -> #{}", old_tag, new_tag)),
-                        source: Some("mcp".to_string()),
-                    };
-                    (tool_ok(json!({ "updatedNotes": updated })), Some(ev))
-                }
-                Err(e) => (tool_err(e.to_string()), None),
-            }
-        }
-        "delete_tag" => {
-            let tag = args.get("tag").and_then(|v| v.as_str()).unwrap_or("");
-            match vault.delete_tag(tag) {
-                Ok(updated) => {
-                    let ev = VaultEvent {
-                        kind: "updated".to_string(),
-                        note_id: None,
-                        title: Some(format!("#{}", tag)),
                         source: Some("mcp".to_string()),
                     };
                     (tool_ok(json!({ "updatedNotes": updated })), Some(ev))
@@ -747,7 +852,7 @@ mod tests {
     #[test]
     fn invalid_batches_and_tag_edits_never_partially_apply() {
         let dir = tempfile::tempdir().unwrap();
-        let mut vault = Vault::open(dir.path().to_owned()).unwrap();
+        let vault = Vault::open(dir.path().to_owned()).unwrap();
         let note = vault
             .create_note(CreateNoteInput {
                 title: Some("保持不变".into()),
@@ -755,9 +860,10 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
+        let token = vault.grant_mcp("HTTP", None).unwrap();
         let mut request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
             "params":{"name":"update_note","arguments":{"id":note.id, "title":"已改", "tags":[1]}}});
-        let (response, events) = handle_mcp_payload(&mut vault, &request);
+        let (response, events) = handle_mcp_payload(&vault, &request, &token).unwrap();
         assert_eq!(response.unwrap()["result"]["isError"], true);
         assert!(events.is_empty());
         request["params"]["arguments"]["tags"] = json!([]);
@@ -766,13 +872,59 @@ mod tests {
             request["jsonrpc"] = json!("1.0");
             request
         }] {
-            let (response, events) = handle_mcp_payload(&mut vault, &invalid);
+            let (response, events) = handle_mcp_payload(&vault, &invalid, &token).unwrap();
             assert_eq!(response.unwrap()["error"]["code"], -32600);
             assert!(events.is_empty());
         }
         let fresh = vault.get_note(&note.id).unwrap();
         assert_eq!(fresh.title, note.title);
         assert_eq!(fresh.tags, note.tags);
+    }
+
+    #[test]
+    fn client_scope_is_enforced_on_batch_resources_writes_and_reopen() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path().into())?;
+        let private = vault.create_note(CreateNoteInput {
+            folder: Some("工作外".into()),
+            title: Some("绝密内容".into()),
+            body: Some("绝密正文".into()),
+            ..Default::default()
+        })?;
+        let allowed = vault.create_note(CreateNoteInput {
+            folder: Some("工作/项目".into()),
+            title: Some("项目进度".into()),
+            ..Default::default()
+        })?;
+        let token = vault.grant_mcp("Stdio", Some("工作".into()))?;
+        let second = vault.grant_mcp("HTTP", None)?;
+        let client = vault.authorize_mcp(&token)?;
+        let tool = |name: &str, args: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+        let batch = json!([
+            {"jsonrpc":"2.0","id":2,"method":"resources/list"},
+            {"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":private.id}},
+            tool("list_notes",json!({})),
+            tool("read_note",json!({"id":private.id})),
+            tool("append_to_note",json!({"id":private.id,"content":"denied"})),
+            tool("update_note",json!({"id":allowed.id,"folder":"工作/../工作外"})),
+            tool("create_note",json!({"title":"denied","folder":"工作外"})),
+            tool("search_notes",json!({"query":"绝密"})),
+            tool("delete_note",json!({"id":allowed.id})),
+            tool("append_to_note",json!({"id":allowed.id,"content":"ok"}))
+        ]);
+        let offline = Vault::open(dir.path().into())?;
+        let (response, events) = handle_mcp_payload(&offline, &batch, &token)?;
+        let response = response.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].note_id.as_deref(), Some(allowed.id.as_str()));
+        assert!(response.to_string().contains("项目进度"));
+        assert!(!response.to_string().contains("绝密"));
+        assert!(vault.pending_reviews()?.is_empty());
+        assert_eq!(vault.get_note(&private.id)?.body.trim(), "绝密正文");
+        vault.revoke_mcp(&client.id)?;
+        assert!(handle_mcp_payload(&offline, &batch, &token).is_err());
+        assert!(offline.authorize_mcp(&second).is_ok());
+        Ok(())
     }
 
     #[test]
@@ -795,7 +947,7 @@ mod tests {
 
     #[test]
     fn test_mcp_encrypted_note_protection_and_batch() {
-        let (mut vault, dir) = temp_vault("enc");
+        let (vault, dir) = temp_vault("enc");
         let created = vault
             .create_note(CreateNoteInput {
                 title: Some("私密测试".into()),
@@ -813,7 +965,8 @@ mod tests {
             "method": "tools/call",
             "params": { "name": "read_note", "arguments": { "id": created.id } }
         });
-        let (resp, _) = handle_mcp_request(&vault, &read_req);
+        let token = vault.grant_mcp("HTTP", None).unwrap();
+        let (resp, _) = handle_mcp_payload(&vault, &read_req, &token).unwrap();
         let text = resp.unwrap()["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
@@ -829,7 +982,7 @@ mod tests {
             "method": "tools/call",
             "params": { "name": "update_note", "arguments": { "id": created.id, "body": "overwrite" } }
         });
-        let (resp2, _) = handle_mcp_request(&vault, &upd_req);
+        let (resp2, _) = handle_mcp_payload(&vault, &upd_req, &token).unwrap();
         assert_eq!(resp2.unwrap()["result"]["isError"], true);
 
         // 3. batch payload support
@@ -838,7 +991,7 @@ mod tests {
             { "jsonrpc": "2.0", "method": "notifications/initialized" },
             { "jsonrpc": "2.0", "id": 11, "method": "tools/list" }
         ]);
-        let (batch_resp, _) = handle_mcp_payload(&mut vault, &batch);
+        let (batch_resp, _) = handle_mcp_payload(&vault, &batch, &token).unwrap();
         let arr = batch_resp.unwrap();
         assert_eq!(arr.as_array().unwrap().len(), 2);
 

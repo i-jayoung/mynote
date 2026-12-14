@@ -1,6 +1,7 @@
 //! Right editor workspace: breadcrumbs, 3-mode switcher (Edit / Split / Preview),
 //! Markdown formatting toolbar, title/tags metadata, Rope Textarea, and native Markdown TextView.
 
+use super::helpers::Pressable as _;
 use super::helpers::{FormInput, ease_out_cubic, fmt_date};
 use super::state::{CryptoDialogMode, EditorMode, FolderDropdownState, TagDialogMode};
 use super::MyNoteApp;
@@ -57,7 +58,7 @@ pub(super) fn copy_code_button(
             button.hover(|h| h.bg(t::bg4()).border_color(t::amber().opacity(0.6)).text_color(t::amber()))
         })
         .active(|a| a.bg(t::amber_bg()))
-        .cursor_pointer()
+        .pressable()
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
             cx.write_to_clipboard(ClipboardItem::new_string(source.to_string()));
@@ -83,6 +84,8 @@ impl MyNoteApp {
         let is_encrypted = note.map(|n| n.encrypted).unwrap_or(false);
         let is_locked = self.is_active_note_locked();
 
+        let paste_target = cx.weak_entity();
+        let note_seq = self.note_switch_seq;
         let mode_index = |m: EditorMode| -> f32 {
             match m {
                 EditorMode::Edit => 0.0,
@@ -112,7 +115,7 @@ impl MyNoteApp {
                     s.text_color(t::fg()).font_weight(gpui::FontWeight::MEDIUM)
                 })
                 .when(!on, |s| s.text_color(t::fg3()).hover(|h| h.text_color(t::fg2())))
-                .cursor_pointer()
+                .pressable()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.set_editor_mode(target, window, cx);
                 }))
@@ -132,7 +135,7 @@ impl MyNoteApp {
                 .text_color(t::fg2())
                 .hover(|s| s.bg(t::bg3()).text_color(t::fg()))
                 .active(|a| a.bg(t::bg4()).text_color(t::amber()))
-                .cursor_pointer()
+                .pressable()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.insert_markdown_snippet(snippet, window, cx);
                 }))
@@ -171,7 +174,7 @@ impl MyNoteApp {
                             .when(local_storage, |s| {
                                 s.hover(|h| h.text_color(t::fg()))
                                     .active(|a| a.text_color(t::amber()))
-                                    .cursor_pointer()
+                                    .pressable()
                             })
                             .when_some(note, |s, n| {
                                 let fp = n.file_path.clone();
@@ -264,7 +267,7 @@ impl MyNoteApp {
                                                 .text_color(t::fg2())
                                                 .hover(|h| h.bg(t::bg3()).text_color(t::fg()))
                                         })
-                                        .cursor_pointer()
+                                        .pressable()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_outline(cx)
                                         }))
@@ -322,7 +325,7 @@ impl MyNoteApp {
                                             .hover(|h| h.bg(t::bg3()).text_color(t::amber()))
                                             .active(|a| a.bg(t::bg4()))
                                     })
-                                    .cursor_pointer()
+                                    .pressable()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.trigger_encrypt_or_lock_active(window, cx);
                                     }))
@@ -357,7 +360,7 @@ impl MyNoteApp {
                                             .hover(|h| h.bg(t::bg3()).text_color(t::fg()))
                                             .active(|a| a.bg(t::bg4()))
                                     })
-                                    .cursor_pointer()
+                                    .pressable()
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx)))
                                     .child(Icon::new(IconName::Star).xsmall())
                                     .with_animation(
@@ -388,7 +391,7 @@ impl MyNoteApp {
                                         .hover(|h| h.bg(t::bg3()).text_color(t::fg()))
                                         .active(|a| a.bg(t::bg4()))
                                 })
-                                .cursor_pointer()
+                                .pressable()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_focus_mode(true, cx);
                                 }))
@@ -406,7 +409,7 @@ impl MyNoteApp {
                                 .text_color(t::fg3())
                                 .hover(|h| h.bg(t::red_bg()).text_color(t::red()))
                                 .active(|a| a.bg(t::red_bg_hover()).text_color(t::red()))
-                                .cursor_pointer()
+                                .pressable()
                                 .on_click(cx.listener(|this, _, _window, cx| {
                                     this.delete_active_note(cx);
                                 }))
@@ -449,7 +452,7 @@ impl MyNoteApp {
                                         .text_color(t::teal())
                                         .hover(|h| h.bg(t::teal_bg_hover()))
                                         .active(|a| a.opacity(0.8))
-                                        .cursor_pointer()
+                                        .pressable()
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.restore_trash_note(&nid_res, window, cx);
                                         }))
@@ -466,7 +469,7 @@ impl MyNoteApp {
                                         .text_color(t::fg())
                                         .hover(|h| h.bg(t::red_hover()))
                                         .active(|a| a.bg(t::red_active()))
-                                        .cursor_pointer()
+                                        .pressable()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.request_purge_note(
                                                 nid_del.clone(),
@@ -527,7 +530,7 @@ impl MyNoteApp {
                                         .text_color(t::bg0())
                                         .hover(|h| h.bg(t::amber_hover()))
                                         .active(|a| a.bg(t::amber_active()))
-                                        .cursor_pointer()
+                                        .pressable()
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.lock_note(&nid_lock, window, cx);
                                         }))
@@ -546,7 +549,7 @@ impl MyNoteApp {
                                         .text_color(t::fg2())
                                         .hover(|h| h.bg(t::bg4()).text_color(t::fg()))
                                         .active(|a| a.bg(t::bg2()))
-                                        .cursor_pointer()
+                                        .pressable()
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.open_crypto_dialog(
                                                 CryptoDialogMode::ChangePassword {
@@ -572,7 +575,7 @@ impl MyNoteApp {
                                         .text_color(t::fg2())
                                         .hover(|h| h.bg(t::red_bg()).border_color(t::red()).text_color(t::red()))
                                         .active(|a| a.bg(t::red_bg_hover()))
-                                        .cursor_pointer()
+                                        .pressable()
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.open_crypto_dialog(
                                                 CryptoDialogMode::DecryptRemove {
@@ -620,6 +623,9 @@ impl MyNoteApp {
                             "\n| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n| 内容 | 内容 | 内容 |\n",
                             cx,
                         ))
+                        .child(div().id("edit-table").pressable().px(px(6.)).py(px(4.)).text_size(px(12.)).text_color(t::fg2())
+                            .hover(|hover|hover.text_color(t::amber()))
+                            .on_click(cx.listener(|this,_,window,cx|this.open_table(window,cx))).child("编辑表格"))
                         .child(fmt_btn("fmt-hr", "分割线", "\n---\n", cx))
                         .child(fmt_btn("fmt-link", "链接", "[链接文字](https://)", cx))
                         .with_animation(
@@ -653,7 +659,7 @@ impl MyNoteApp {
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .hover(|h| h.bg(t::amber_hover()))
                                         .active(|a| a.bg(t::amber_active()))
-                                        .cursor_pointer()
+                                        .pressable()
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.create_new_note(None, None, None, window, cx);
                                         }))
@@ -743,7 +749,7 @@ impl MyNoteApp {
                                                     .text_color(t::bg0())
                                                     .hover(|h| h.bg(t::amber_hover()))
                                                     .active(|a| a.bg(t::amber_active()))
-                                                    .cursor_pointer()
+                                                    .pressable()
                                                     .on_click(cx.listener(
                                                         |this, _, window, cx| {
                                                             this.unlock_active_note(window, cx);
@@ -772,7 +778,7 @@ impl MyNoteApp {
                                                                 .text_color(t::fg())
                                                         })
                                                         .active(|a| a.bg(t::bg2()))
-                                                        .cursor_pointer()
+                                                        .pressable()
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
                                                                 this.open_crypto_dialog(
@@ -823,7 +829,7 @@ impl MyNoteApp {
                                         div()
                                             .id(("note-tag-name", i))
                                             .when(!in_trash, |el| {
-                                                el.cursor_pointer()
+                                                el.pressable()
                                                     .hover(|h| h.text_color(t::amber()))
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
@@ -845,7 +851,7 @@ impl MyNoteApp {
                                                 .id(("rm-tag", i))
                                                 .text_color(t::fg3())
                                                 .hover(|h| h.text_color(t::red()))
-                                                .cursor_pointer()
+                                                .pressable()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.remove_tag_from_active(&t_rm, cx);
                                                 }))
@@ -949,7 +955,7 @@ impl MyNoteApp {
                                                                     })
                                                             })
                                                             .active(|a| a.bg(t::bg4()))
-                                                            .cursor_pointer()
+                                                            .pressable()
                                                             .on_mouse_down(
                                                                 MouseButton::Left,
                                                                 cx.listener(
@@ -1045,6 +1051,33 @@ impl MyNoteApp {
                                                     .w_full()
                                                     .child(
                                                         Textarea::new(&self.body_input)
+                                                            .on_paste(move |item,window,cx|{
+                                                                let Some(image)=item.entries().iter().find_map(|entry|match entry{
+                                                                    gpui::ClipboardEntry::Image(image)=>Some(image.clone()),
+                                                                    _=>None,
+                                                                }) else {return false};
+                                                                let target=paste_target.clone();
+                                                                window.defer(cx,move|window,cx|{
+                                                                    let _=target.update(cx,|this,cx|{
+                                                                        if this.note_switch_seq!=note_seq || this.guard.locked || this.is_trash_view() || this.active_note.is_none(){return}
+                                                                        if this.active_note.as_ref().is_some_and(|note|note.encrypted) {
+                                                                            this.show_toast("单篇加密不保护独立附件，已取消粘贴图片",false,cx);
+                                                                            return;
+                                                                        }
+                                                                        if image.bytes().len()>32*1024*1024 {
+                                                                            this.show_toast("图片超过 32 MB，无法粘贴",false,cx);
+                                                                            return;
+                                                                        }
+                                                                        let name=format!("image.{}",image.format().extension());
+                                                                        let saved=this.backend.vault.read().unwrap().save_asset(&name,image.bytes());
+                                                                        match saved{
+                                                                            Ok(path)=>this.insert_markdown_snippet(&format!("![图片]({path})"),window,cx),
+                                                                            Err(_)=>this.show_toast("保存图片失败",false,cx)
+                                                                        }
+                                                                    });
+                                                                });
+                                                                true
+                                                            })
                                                             .appearance(false)
                                                             .bordered(false)
                                                             .pl(px(32.))
@@ -1085,6 +1118,7 @@ impl MyNoteApp {
                                     let scroll_for_reveal = self.preview_scroll.clone();
 
                                     let is_full_preview = self.mode == EditorMode::Preview;
+                                    let secure_images=self.config.secure.then(||self.backend.clone());
                                     let md_view = TextView::new(&self.preview_state)
                                         .style(md_style)
                                         .inline_code_style(inline_code_refinement)
@@ -1113,6 +1147,17 @@ impl MyNoteApp {
                                                     .any(|c| matches!(c, std::path::Component::ParentDir))
                                             {
                                                 return ImageSource::from(uri.clone());
+                                            }
+                                            if let Some(backend)=&secure_images && rel.starts_with("assets/") {
+                                                let vault=backend.vault.read().unwrap();
+                                                if vault.root()==vault_root && vault.secure() && !vault.locked()
+                                                    && let Some(ext)=std::path::Path::new(rel).extension().and_then(|value|value.to_str())
+                                                    && let Some(format)=gpui::ImageFormat::from_mime_type(&format!("image/{ext}"))
+                                                    && let Ok(bytes)=vault.bytes(rel)
+                                                    && bytes.len()<=32*1024*1024 {
+                                                    return ImageSource::from(std::sync::Arc::new(gpui::Image::from_bytes(format,bytes)));
+                                                }
+                                                return ImageSource::from(SharedString::from("data:,"));
                                             }
                                             let from_note = note_dir.join(rel);
                                             if from_note.starts_with(&vault_root) && from_note.exists() {
@@ -1301,7 +1346,7 @@ impl MyNoteApp {
                                     ed_anim_id,
                                     Animation::new(Duration::from_millis(180))
                                         .with_easing(ease_out_cubic),
-                                    |el, d| el.opacity(0.45 + 0.55 * d),
+                                    |el, d| el.opacity(0.82 + 0.18 * d),
                                 ),
                         )
                     }),
@@ -1320,8 +1365,33 @@ impl MyNoteApp {
                     .when(has_note && !is_locked, |s| {
                         s.child(format!("{} 字", words))
                             .child(format!("{} 行", lines))
+                            .child(format!("阅读约 {} 分钟", words.div_ceil(350).max(1)))
                     })
                     .when(has_note && is_locked, |s| s.child("已加密锁定"))
+                    .when(has_note && !is_locked && !in_trash && self.mode != EditorMode::Preview, |row| {
+                        row.child(div().id("typewriter-mode").pressable()
+                            .text_color(if self.workspace.typewriter { t::amber() } else { t::fg2() })
+                            .hover(|hover| hover.text_color(t::amber()))
+                            .on_click(cx.listener(|this,_,_,cx| {
+                                this.workspace.typewriter = !this.workspace.typewriter;
+                                this.tab_ui.center_caret = this.workspace.typewriter;
+                                cx.notify();
+                            })).child("打字机"))
+                    })
+                    .when(has_note && !is_locked && !in_trash && !self.focus_mode, |row| {
+                        row.child(div().id("note-history").pressable().text_color(t::fg2())
+                            .hover(|hover| hover.text_color(t::amber()))
+                            .on_click(cx.listener(|this,_,_,cx| this.open_history(cx))).child("版本历史"))
+                    })
+                    .when(!in_trash && !self.focus_mode && note.is_some_and(|note| !note.encrypted), |row| {
+                        row.child(div().id("asset-browser").pressable().text_color(t::fg2())
+                            .hover(|hover|hover.text_color(t::amber()))
+                            .on_click(cx.listener(|this,_,_,cx|this.open_assets(cx))).child("附件"))
+                        .child(div().id("knowledge-toggle").pressable()
+                            .text_color(if self.tab_ui.knowledge { t::amber() } else { t::fg2() })
+                            .on_click(cx.listener(|this,_,_,cx| { this.tab_ui.knowledge = !this.tab_ui.knowledge; cx.notify(); }))
+                            .child("关联笔记"))
+                    })
                     .child(div().flex_1())
                     .child(
                         h_flex()
@@ -1348,7 +1418,9 @@ impl MyNoteApp {
                             .child(
                                 div()
                                     .text_color(if self.saving { t::amber() } else { t::fg3() })
-                                    .child(if self.saving {
+                                    .child(if self.save_failed {
+                                        "保存失败 · 请重试"
+                                    } else if self.saving {
                                         "正在输入 · 自动保存"
                                     } else {
                                         "已保存"
@@ -1413,7 +1485,7 @@ impl MyNoteApp {
                             .text_size(px(13.))
                             .text_color(t::fg3())
                             .hover(|h| h.bg(t::bg3()).text_color(t::fg()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_outline(cx)))
                             .child("×"),
                     ),
@@ -1484,7 +1556,7 @@ impl MyNoteApp {
                                         })
                                         .hover(|s| s.bg(t::bg3()).text_color(t::fg()))
                                     })
-                                    .cursor_pointer()
+                                    .pressable()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.jump_to_outline_heading(idx, cx);
                                     }))

@@ -355,6 +355,55 @@ pub struct ShortcutConfig {
     pub next_note: String,
     #[serde(default = "def_prev_note")]
     pub prev_note: String,
+    #[serde(default = "workspace_keys")]
+    pub workspace: [String; 18],
+}
+
+fn workspace_keys() -> [String; 18] {
+    let keys = if cfg!(target_os = "macos") {
+        [
+            "cmd-t",
+            "cmd-w",
+            "shift-cmd-t",
+            "ctrl-tab",
+            "ctrl-shift-tab",
+            "shift-cmd-h",
+            "cmd-[",
+            "cmd-]",
+            "cmd-enter",
+            "cmd-1",
+            "cmd-2",
+            "cmd-3",
+            "cmd-4",
+            "cmd-5",
+            "cmd-6",
+            "cmd-7",
+            "cmd-8",
+            "cmd-9",
+        ]
+    } else {
+        [
+            "ctrl-t",
+            "ctrl-w",
+            "ctrl-shift-t",
+            "ctrl-tab",
+            "ctrl-shift-tab",
+            "ctrl-shift-h",
+            "alt-left",
+            "alt-right",
+            "ctrl-enter",
+            "ctrl-1",
+            "ctrl-2",
+            "ctrl-3",
+            "ctrl-4",
+            "ctrl-5",
+            "ctrl-6",
+            "ctrl-7",
+            "ctrl-8",
+            "ctrl-9",
+        ]
+    };
+    keys.map(String::from)
 }
 
 impl Default for ShortcutConfig {
@@ -372,6 +421,7 @@ impl Default for ShortcutConfig {
             encrypt_note: def_encrypt_note(),
             next_note: def_next_note(),
             prev_note: def_prev_note(),
+            workspace: workspace_keys(),
         }
     }
 }
@@ -398,6 +448,9 @@ impl ShortcutConfig {
         fix(&mut self.encrypt_note, def_encrypt_note);
         fix(&mut self.next_note, def_next_note);
         fix(&mut self.prev_note, def_prev_note);
+        for (key, fallback) in self.workspace.iter_mut().zip(workspace_keys()) {
+            *key = normalize_shortcut(key).unwrap_or(fallback);
+        }
     }
 }
 
@@ -857,6 +910,23 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_shortcuts_gain_workspace_bindings_without_replacing_custom_keys() {
+        let mut shortcuts: ShortcutConfig =
+            serde_json::from_value(serde_json::json!({"newNote":"Ctrl+Alt+M"})).unwrap();
+        shortcuts.normalize_all();
+        assert_eq!(shortcuts.new_note, "ctrl-alt-m");
+        assert_eq!(shortcuts.workspace, workspace_keys());
+        assert_eq!(
+            shortcuts
+                .workspace
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            18
+        );
+    }
 
     #[test]
     fn tab_navigation_cannot_be_overridden_by_shortcuts() {

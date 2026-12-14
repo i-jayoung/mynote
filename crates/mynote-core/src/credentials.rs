@@ -68,6 +68,36 @@ pub fn store(name: &str, value: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn seal_local(_context: &str, value: &[u8]) -> Result<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        Ok(protect(value, true)?.to_vec())
+    }
+    #[cfg(unix)]
+    {
+        let dir = credentials_dir();
+        let seed = unix_store::load_or_create_seed(&dir)?;
+        aead_seal(&seed, &dir.to_string_lossy(), _context, value)
+    }
+    #[cfg(not(any(unix, windows)))]
+    anyhow::bail!("当前系统不支持本机历史保护")
+}
+
+pub(crate) fn open_local(_context: &str, value: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    #[cfg(windows)]
+    {
+        protect(value, false)
+    }
+    #[cfg(unix)]
+    {
+        let dir = credentials_dir();
+        let seed = unix_store::read_seed(&dir.join(".vault-seed"))?;
+        aead_open(&seed, &dir.to_string_lossy(), _context, value)
+    }
+    #[cfg(not(any(unix, windows)))]
+    anyhow::bail!("当前系统不支持本机历史保护")
+}
+
 fn credentials_dir() -> PathBuf {
     crate::config_file_path()
         .parent()
@@ -187,7 +217,7 @@ mod unix_store {
         res
     }
 
-    fn read_seed(seed_path: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    pub(super) fn read_seed(seed_path: &Path) -> Result<Zeroizing<[u8; 32]>> {
         let existing = Zeroizing::new(fs::read(seed_path)?);
         ensure!(existing.len() == 32, "本地凭据种子文件已损坏");
         let mut buf = Zeroizing::new([0u8; 32]);
@@ -195,7 +225,7 @@ mod unix_store {
         Ok(buf)
     }
 
-    fn load_or_create_seed(dir: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    pub(super) fn load_or_create_seed(dir: &Path) -> Result<Zeroizing<[u8; 32]>> {
         ensure_dir(dir)?;
         let seed_path = dir.join(".vault-seed");
         if seed_path.exists() {

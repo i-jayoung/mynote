@@ -181,10 +181,10 @@ pub(crate) fn vault_entries(root: &Path, trash: bool) -> Result<Vec<(String, boo
 
 // Hash exactly the bytes fed to the compressor. Frame variable-length paths
 // and hash each file separately, so mtime changes don't affect the digest.
-fn scan(
+fn scan<W: Write + std::io::Seek>(
     root: &Path,
     trash: bool,
-    mut writer: Option<&mut ZipWriter<Cursor<Vec<u8>>>>,
+    mut writer: Option<&mut ZipWriter<W>>,
 ) -> Result<BackupManifest> {
     let mut digest = Sha256::new();
     digest.update([trash as u8]);
@@ -242,7 +242,7 @@ fn scan(
 }
 
 pub fn compute_vault_fingerprint(root: &Path, trash: bool) -> Result<String> {
-    Ok(scan(root, trash, None)?.vault_fingerprint)
+    Ok(scan::<fs::File>(root, trash, None)?.vault_fingerprint)
 }
 
 pub fn create_backup_archive(
@@ -253,7 +253,20 @@ pub fn create_backup_archive(
         !crate::secure_vault::is_secure(root),
         "安全库禁止使用明文 ZIP"
     );
-    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let (name, data, manifest) = write_archive(root, trash, Cursor::new(Vec::new()))?;
+    Ok((name, data.into_inner(), manifest))
+}
+
+fn write_archive<W: Write + std::io::Seek>(
+    root: &Path,
+    trash: bool,
+    writer: W,
+) -> Result<(String, W, BackupManifest)> {
+    anyhow::ensure!(
+        !crate::secure_vault::is_secure(root),
+        "安全库禁止使用明文 ZIP"
+    );
+    let mut zip = ZipWriter::new(writer);
     let manifest = scan(root, trash, Some(&mut zip))?;
     anyhow::ensure!(
         manifest.total_bytes <= MAX_BYTES,
@@ -267,7 +280,7 @@ pub fn create_backup_archive(
     let stamp = Local::now().format("%Y%m%d-%H%M%S-%9f");
     Ok((
         format!("{BACKUP_PREFIX}{stamp}{BACKUP_SUFFIX}"),
-        zip.finish()?.into_inner(),
+        zip.finish()?,
         manifest,
     ))
 }
@@ -285,19 +298,6 @@ fn restore_with_rollback(bytes: &[u8], root: &Path, rollback: &Path) -> Result<R
         !crate::secure_vault::is_secure(root),
         "安全库禁止恢复明文 ZIP"
     );
-    let mut archive = ZipArchive::new(Cursor::new(bytes)).context("无效的备份压缩包")?;
-    let mut json = Vec::new();
-    archive
-        .by_name(MANIFEST_NAME)
-        .context("缺少备份清单")?
-        .take(65537)
-        .read_to_end(&mut json)?;
-    anyhow::ensure!(json.len() <= 65536, "备份清单过大");
-    let m: BackupManifest = serde_json::from_slice(&json).context("备份清单无效")?;
-    anyhow::ensure!(
-        m.version == 2 && m.total_bytes <= MAX_BYTES && archive.len() <= MAX_ENTRIES,
-        "不支持的备份版本或大小"
-    );
     let root = root.canonicalize().context("笔记库不可用")?;
     let parent = root.parent().context("不支持恢复到磁盘根目录")?;
     let work = tempfile::Builder::new()
@@ -307,42 +307,7 @@ fn restore_with_rollback(bytes: &[u8], root: &Path, rollback: &Path) -> Result<R
     let old = work.path().join("old");
     fs::create_dir(&stage)?;
     fs::create_dir(&old)?;
-    let mut remaining = m.total_bytes;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        let name = entry.name().context("备份文件名编码无效")?;
-        if name == MANIFEST_NAME {
-            continue;
-        }
-        let rel = validate_archive_rel_path(&name)?;
-        anyhow::ensure!(
-            !entry.is_symlink() && (m.include_trash || !rel.starts_with(".trash")),
-            "备份路径与清单不符"
-        );
-        let dst = stage.join(&rel);
-        if entry.is_dir() {
-            fs::create_dir_all(dst)?;
-            continue;
-        }
-        anyhow::ensure!(
-            managed_file(&rel) && entry.size() <= remaining,
-            "文件超出备份清单范围"
-        );
-        fs::create_dir_all(dst.parent().unwrap())?;
-        let mut out = fs::File::create_new(dst)?;
-        let size = entry.size();
-        let n = std::io::copy(&mut entry.by_ref().take(size + 1), &mut out)?;
-        anyhow::ensure!(n == size, "解压长度错误");
-        remaining -= n;
-    }
-    let actual = scan(&stage, m.include_trash, None)?;
-    anyhow::ensure!(
-        remaining == 0
-            && actual.file_count == m.file_count
-            && actual.note_count == m.note_count
-            && actual.vault_fingerprint == m.vault_fingerprint,
-        "备份完整性校验失败，未改动笔记库"
-    );
+    let m = extract_verified(bytes, &stage)?;
 
     let before = vault_entries(&root, m.include_trash)?;
     let after = vault_entries(&stage, m.include_trash)?;
@@ -414,15 +379,89 @@ fn restore_with_rollback(bytes: &[u8], root: &Path, rollback: &Path) -> Result<R
     })
 }
 
+fn extract_verified(bytes: &[u8], stage: &Path) -> Result<BackupManifest> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).context("无效的备份压缩包")?;
+    let mut json = Vec::new();
+    archive
+        .by_name(MANIFEST_NAME)
+        .context("缺少备份清单")?
+        .take(65537)
+        .read_to_end(&mut json)?;
+    anyhow::ensure!(json.len() <= 65536, "备份清单过大");
+    let m: BackupManifest = serde_json::from_slice(&json).context("备份清单无效")?;
+    anyhow::ensure!(
+        m.version == 2 && m.total_bytes <= MAX_BYTES && archive.len() <= MAX_ENTRIES,
+        "不支持的备份版本或大小"
+    );
+    let mut remaining = m.total_bytes;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let name = entry.name().context("备份文件名编码无效")?;
+        if name == MANIFEST_NAME {
+            continue;
+        }
+        let rel = validate_archive_rel_path(&name)?;
+        anyhow::ensure!(
+            !entry.is_symlink() && (m.include_trash || !rel.starts_with(".trash")),
+            "备份路径与清单不符"
+        );
+        let dst = stage.join(&rel);
+        if entry.is_dir() {
+            fs::create_dir_all(dst)?;
+            continue;
+        }
+        anyhow::ensure!(
+            managed_file(&rel) && entry.size() <= remaining,
+            "文件超出备份清单范围"
+        );
+        fs::create_dir_all(dst.parent().unwrap())?;
+        let mut out = fs::File::create_new(dst)?;
+        let size = entry.size();
+        let n = std::io::copy(&mut entry.by_ref().take(size + 1), &mut out)?;
+        anyhow::ensure!(n == size, "解压长度错误");
+        remaining -= n;
+    }
+    let actual = scan::<fs::File>(stage, m.include_trash, None)?;
+    anyhow::ensure!(
+        remaining == 0
+            && actual.file_count == m.file_count
+            && actual.note_count == m.note_count
+            && actual.vault_fingerprint == m.vault_fingerprint,
+        "备份完整性校验失败，未改动笔记库"
+    );
+
+    Ok(m)
+}
+
+pub fn verified_notes(bytes: &[u8], mut visit: impl FnMut(&str, &str) -> Result<()>) -> Result<()> {
+    let stage = tempfile::tempdir()?;
+    let manifest = extract_verified(bytes, stage.path())?;
+    for (path, dir) in vault_entries(stage.path(), manifest.include_trash)? {
+        if dir || !is_note_path(&path) {
+            continue;
+        }
+        let raw = fs::read_to_string(stage.path().join(&path))?;
+        visit(&path, &raw)?;
+    }
+    Ok(())
+}
+
+pub fn is_note_path(path: &str) -> bool {
+    !path.starts_with("assets/")
+        && !path.starts_with(".trash/")
+        && path.to_ascii_lowercase().ends_with(".md")
+}
+
 fn save_pre_restore_safety_snapshot(root: &Path, dir: &Path) -> Result<PathBuf> {
     fs::create_dir_all(dir)?;
     anyhow::ensure!(
         !dir.canonicalize()?.starts_with(root),
         "安全快照目录不能在笔记库内"
     );
-    let (name, bytes, _) = create_backup_archive(root, true)?;
+    let (name, file, _) = write_archive(root, true, tempfile::NamedTempFile::new_in(dir)?)?;
     let dst = dir.join(name.replace(BACKUP_PREFIX, "pre-restore-"));
-    write_snapshot(&dst, &bytes)?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(&dst)?;
     Ok(dst)
 }
 
@@ -438,8 +477,41 @@ fn is_backup_filename(name: &str) -> bool {
     parse_backup_time_from_name(name).is_some()
 }
 
+fn backup_owner(name: &str) -> Option<&str> {
+    let (owner, _) = name.strip_prefix(BACKUP_PREFIX)?.split_once('-')?;
+    (owner.len() == 24 && owner.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(owner)
+}
+
+pub fn belongs_to_vault(name: &str, root: &Path, snapshot_id: Option<&str>) -> Result<bool> {
+    if !is_backup_filename(name) {
+        return Ok(false);
+    }
+    let Some(owner) = backup_owner(name) else {
+        return Ok(true);
+    };
+    if name.ends_with(".mnbak") {
+        return Ok(snapshot_id.and_then(|id| id.get(..24)) == Some(owner));
+    }
+    Ok(crate::vault::local_vault_id(root)?.get(..24) == Some(owner))
+}
+
+pub(crate) fn scoped_name(name: &str, vault_id: &str) -> Result<String> {
+    anyhow::ensure!(crate::key_manager::valid_id(vault_id), "无效的备份归属");
+    Ok(name.replacen(
+        BACKUP_PREFIX,
+        &format!("{BACKUP_PREFIX}{}-", &vault_id[..24]),
+        1,
+    ))
+}
+
 fn parse_backup_time_from_name(name: &str) -> Option<i64> {
+    let owner = backup_owner(name);
     let name = name.strip_prefix(BACKUP_PREFIX)?;
+    let name = if owner.is_some() {
+        name.get(25..)?
+    } else {
+        name
+    };
     let stem = name
         .strip_suffix(BACKUP_SUFFIX)
         .or_else(|| name.strip_suffix(".mnbak"))?;
@@ -538,6 +610,8 @@ pub trait BackupProvider {
         }
         let ext = Path::new(newest).extension().and_then(|s| s.to_str());
         let mut items = self.list()?;
+        let owner = backup_owner(newest);
+        items.retain(|item| backup_owner(&item.name) == owner && is_backup_filename(&item.name));
         if let Some(ext) = ext {
             items.retain(|item| {
                 Path::new(&item.name)
@@ -601,9 +675,30 @@ pub fn run_backup(cfg: &BackupConfig, vault_root: &Path, force: bool) -> Result<
             return Ok(BackupRunResult::SkippedUnchanged);
         }
     }
-    let (archive_name, bytes, manifest) = create_backup_archive(vault_root, cfg.include_trash)?;
-    let size_bytes = bytes.len() as u64;
-    provider.upload(&archive_name, &bytes)?;
+    let owner = crate::vault::local_vault_id(vault_root)?;
+    let (archive_name, size_bytes, manifest) = if cfg.provider == BackupProviderKind::Local {
+        let dir = LocalProvider {
+            cfg: cfg.local.clone(),
+            vault_root: Some(vault_root.to_owned()),
+        }
+        .target_path()?;
+        fs::create_dir_all(&dir)?;
+        let (name, file, manifest) = write_archive(
+            vault_root,
+            cfg.include_trash,
+            tempfile::NamedTempFile::new_in(&dir)?,
+        )?;
+        let name = scoped_name(&name, &owner)?;
+        let size = file.as_file().metadata()?.len();
+        file.as_file().sync_all()?;
+        file.persist_noclobber(dir.join(&name))?;
+        (name, size, manifest)
+    } else {
+        let (name, bytes, manifest) = create_backup_archive(vault_root, cfg.include_trash)?;
+        let name = scoped_name(&name, &owner)?;
+        provider.upload(&name, &bytes)?;
+        (name, bytes.len() as u64, manifest)
+    };
     let (pruned, prune_warning) = match provider.prune(cfg.keep_count, &archive_name) {
         Ok(n) => (n, None),
         Err(e) => (0, Some(e.to_string())),

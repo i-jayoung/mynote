@@ -1,0 +1,484 @@
+use super::workspace::{Position, Workspace};
+use super::*;
+use gpui::{Pixels, Point};
+use std::time::Instant;
+
+#[derive(Default)]
+pub(super) struct TabUi {
+    pub passive: bool,
+    pub center_caret: bool,
+    pub reveal: bool,
+    pub scroll: ScrollHandle,
+    pub rail: super::tab_view::Rail,
+    pub menu: Option<(Option<usize>, Point<Pixels>)>,
+    pub templates: bool,
+    pub calendar: Option<chrono::NaiveDate>,
+    pub knowledge: bool,
+    pub suggestions: Option<String>,
+    pub repair: Option<String>,
+    pub task_filter: usize,
+    pub resizing: Option<usize>,
+    pub bounds: Option<[f32; 4]>,
+    last_sync: Option<Instant>,
+    fingerprint: Option<u64>,
+    blocked: bool,
+}
+
+pub(crate) fn initial_bounds(cx: &App) -> Option<gpui::Bounds<Pixels>> {
+    let bytes =
+        std::fs::read(mynote_core::config_file_path().with_file_name("window.json")).ok()?;
+    let [left, top, width, height]: [f32; 4] = serde_json::from_slice(&bytes).ok()?;
+    let screens = cx.displays();
+    let screen = screens
+        .iter()
+        .map(|display| display.visible_bounds())
+        .find(|bounds| {
+            px(left) >= bounds.left()
+                && px(top) >= bounds.top()
+                && px(left) < bounds.right()
+                && px(top) < bounds.bottom()
+        })?;
+    let width = px(width.max(780.)).min(screen.size.width);
+    let height = px(height.max(480.)).min(screen.size.height);
+    Some(gpui::Bounds {
+        origin: gpui::point(
+            px(left).min(screen.right() - width),
+            px(top).min(screen.bottom() - height),
+        ),
+        size: gpui::size(width, height),
+    })
+}
+
+impl MyNoteApp {
+    pub(super) fn remember_window(&mut self, window: &Window) {
+        if self
+            .tab_ui
+            .last_sync
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(2))
+        {
+            return;
+        }
+        if let gpui::WindowBounds::Windowed(bounds) = window.window_bounds() {
+            let rect = [
+                f32::from(bounds.origin.x),
+                f32::from(bounds.origin.y),
+                f32::from(bounds.size.width),
+                f32::from(bounds.size.height),
+            ];
+            if self.tab_ui.bounds != Some(rect)
+                && rect[2] >= 480.
+                && rect[3] >= 320.
+                && let Ok(data) = serde_json::to_vec(&rect)
+            {
+                let path = mynote_core::config_file_path().with_file_name("window.json");
+                if mynote_core::secure_vault::atomic(&path, &data).is_ok() {
+                    self.tab_ui.bounds = Some(rect);
+                }
+            }
+        }
+    }
+
+    pub(super) fn widths(&self) -> [f32; 2] {
+        let [sidebar, list] = self.workspace.widths.unwrap_or([232., 304.]);
+        [sidebar.clamp(172., 360.), list.clamp(245., 490.)]
+    }
+
+    pub(super) fn divider(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .id(("resize-column", index))
+            .w(px(4.))
+            .flex_shrink_0()
+            .h_full()
+            .cursor(gpui::CursorStyle::ResizeColumn)
+            .when(index == 0, |bar| bar.bg(t::bg0()))
+            .when(index == 1, |bar| bar.absolute().top_0().right_0())
+            .hover(|hover| hover.bg(t::amber().opacity(0.65)))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    if event.click_count == 2 {
+                        this.workspace.widths = None;
+                        this.tab_ui.resizing = None;
+                    } else {
+                        this.tab_ui.resizing = Some(index);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+    }
+    pub(super) fn capture_position(&mut self, cx: &App) {
+        if self.is_trash_view() || self.is_active_note_locked() {
+            return;
+        }
+        let Some(note) = self.active_note.as_ref() else {
+            return;
+        };
+        if note.encrypted || self.workspace.id() != Some(&note.id) {
+            return;
+        }
+        let input = self.body_input.read(cx);
+        let mut position = Position {
+            mode: self.mode,
+            selection: input.selected_range(),
+            scroll: input.scroll_offset().y.into(),
+            preview: self.preview_scroll.offset().y.into(),
+            outline: [self.outline_open_preview, self.outline_open_split],
+        };
+        if self.mode == EditorMode::Preview {
+            let cached = self.workspace.positions.get(&note.id);
+            position.selection = cached
+                .map(|item| item.selection.clone())
+                .unwrap_or_default();
+            position.scroll = cached.map_or(0., |item| item.scroll);
+        }
+        self.workspace.positions.insert(note.id.clone(), position);
+    }
+
+    pub(super) fn restore_position(&self, cx: &mut Context<Self>) {
+        if self.is_trash_view() || self.is_active_note_locked() {
+            return;
+        }
+        let Some(note) = self.active_note.as_ref().filter(|note| !note.encrypted) else {
+            return;
+        };
+        let Some(position) = self.workspace.positions.get(&note.id) else {
+            return;
+        };
+        let clamp = |offset: usize| note.body.floor_char_boundary(offset.min(note.body.len()));
+        if self.mode != EditorMode::Preview {
+            let start = clamp(position.selection.start);
+            let end = clamp(position.selection.end).max(start);
+            self.body_input.update(cx, |input, cx| {
+                input.set_selected_range(start..end, cx);
+                input.set_scroll_offset(gpui::point(px(0.), px(position.scroll)), cx);
+            });
+        }
+        self.preview_scroll
+            .set_offset(gpui::point(px(0.), px(position.preview)));
+    }
+
+    pub(super) fn checkpoint_workspace(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.guard.locked
+            || (!force && self.catalog_job.is_some())
+            || self.tab_ui.blocked
+            || (!force
+                && self
+                    .tab_ui
+                    .last_sync
+                    .is_some_and(|last| last.elapsed() < Duration::from_secs(2)))
+        {
+            return;
+        }
+        self.tab_ui.last_sync = Some(Instant::now());
+        self.capture_position(cx);
+        self.workspace
+            .collapsed
+            .clone_from(&self.folder_tree.collapsed);
+        let Ok(bytes) = serde_json::to_vec(&self.workspace) else {
+            return;
+        };
+        let mut hasher = DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        let hash = hasher.finish();
+        if self.tab_ui.fingerprint == Some(hash) {
+            return;
+        }
+        let result = {
+            let vault = self.backend.vault.read().unwrap();
+            if vault.root() != self.config.vault_path || vault.locked() {
+                return;
+            }
+            self.workspace.save(&vault)
+        };
+        if result.is_ok() {
+            self.tab_ui.fingerprint = Some(hash);
+        } else {
+            self.tab_ui.blocked = true;
+            self.show_toast("无法保存工作区，本次仅保存在内存中", false, cx);
+        }
+    }
+
+    pub(super) fn restore_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.guard.locked {
+            return;
+        }
+        let result = Workspace::load(&self.backend.vault.read().unwrap());
+        let mut initial = self.notes.first().map(|note| note.id.clone());
+        match result {
+            Ok(Some(mut workspace)) => {
+                if self.catalog_job.is_none() {
+                    workspace.retain(&self.notes.iter().map(|note| note.id.as_str()).collect());
+                }
+                initial = workspace
+                    .id()
+                    .filter(|id| {
+                        self.catalog_job.is_none() || self.notes.iter().any(|note| note.id == *id)
+                    })
+                    .map(String::from);
+                self.folder_tree.collapsed.clone_from(&workspace.collapsed);
+                self.workspace = workspace;
+            }
+            Ok(None) => (),
+            Err(_) => {
+                self.tab_ui.blocked = true;
+                self.show_toast("无法读取工作区，已保留原文件", false, cx);
+            }
+        }
+        if initial.is_some() || self.workspace.id().is_none() {
+            self.passive_select(initial, window, cx);
+        }
+    }
+
+    pub(super) fn passive_select(
+        &mut self,
+        id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_ui.passive = true;
+        self.select_note(id, window, cx);
+        self.tab_ui.passive = false;
+    }
+
+    pub(super) fn recent_notes(&self, query: &str) -> Vec<&NoteSummary> {
+        let notes: HashMap<_, _> = self.notes.iter().map(|note| (&note.id, note)).collect();
+        self.workspace
+            .recent
+            .iter()
+            .filter_map(|visit| notes.get(&visit.id).copied())
+            .filter(|note| self.search.matches(&note.id, query))
+            .collect()
+    }
+
+    pub(super) fn open_recent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_save_sync(cx);
+        if self.saving {
+            return;
+        }
+        if self.is_trash_view() {
+            self.view = "all".into();
+            self.passive_select(self.workspace.id().map(String::from), window, cx);
+        }
+        self.view = "recent".into();
+        self.view_switch_seq = self.view_switch_seq.wrapping_add(1);
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn open_from_list(
+        &mut self,
+        id: String,
+        keep: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.last_created_id = None;
+        if self.active_note.as_ref().map(|note| &note.id) != Some(&id) {
+            if keep && !self.is_trash_view() {
+                self.tab_change(window, cx, |space| space.open(&id, true));
+                return;
+            }
+            self.select_note(Some(id), window, cx);
+        } else if !self.is_trash_view() {
+            if keep {
+                self.workspace.promote();
+            }
+            self.workspace
+                .record(&id, chrono::Utc::now().timestamp_millis());
+            cx.notify();
+        }
+    }
+
+    pub(super) fn tab_change(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Workspace),
+    ) {
+        self.tab_ui.menu = None;
+        self.tab_ui.templates = false;
+        self.flush_save_sync(cx);
+        if self.saving {
+            return;
+        }
+        self.capture_position(cx);
+        let previous_key = self
+            .workspace
+            .tabs
+            .get(self.workspace.active)
+            .map(|tab| tab.key.0);
+        let previous_index = self.workspace.active;
+        let mut next = self.workspace.clone();
+        change(&mut next);
+        let target = next.id().map(str::to_owned);
+        let old_view = self.view.clone();
+        let old = std::mem::replace(&mut self.workspace, next);
+        if self.is_trash_view() {
+            self.view = "all".into();
+        }
+        if old_view == "trash" || self.active_note.as_ref().map(|note| &note.id) != target.as_ref()
+        {
+            self.select_note(target.clone(), window, cx);
+            if self.active_note.as_ref().map(|note| &note.id) != target.as_ref() {
+                self.workspace = old;
+                self.view = old_view;
+            }
+        }
+        // Closing a background tab must not scroll a manually browsed strip back.
+        self.tab_ui.reveal |= previous_key
+            != self
+                .workspace
+                .tabs
+                .get(self.workspace.active)
+                .map(|tab| tab.key.0)
+            || (previous_index != self.workspace.active
+                && self.tab_ui.rail.contains(previous_index));
+        cx.notify();
+    }
+
+    pub(super) fn activate_tab(
+        &mut self,
+        index: usize,
+        keep: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.workspace.tabs.len() {
+            return;
+        }
+        self.tab_ui.reveal = true;
+        if !self.is_trash_view() && index == self.workspace.active {
+            self.tab_ui.menu = None;
+            if keep {
+                self.workspace.promote();
+            }
+            cx.notify();
+            return;
+        }
+        self.tab_change(window, cx, |space| {
+            space.active = index;
+            if keep {
+                space.promote();
+            }
+        });
+    }
+
+    pub(super) fn navigate(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay != ActiveOverlay::None || !self.workspace.can_navigate(back) {
+            return;
+        }
+        let backend = self.backend.clone();
+        self.tab_change(window, cx, |space| {
+            let vault = backend.vault.read().unwrap();
+            space.navigate(back, |id| {
+                vault.get_note(id).is_ok_and(|note| note.id == id)
+            });
+        });
+    }
+
+    pub(super) fn workspace_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = &event.keystroke;
+        let mods = key.modifiers;
+        if key.key == "escape" && self.tab_ui.menu.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        if !mods.control && !mods.platform && !mods.alt && !key.key.starts_with('f') {
+            return false;
+        }
+        let chord = format!(
+            "{}{}{}{}{}",
+            if mods.control { "ctrl-" } else { "" },
+            if mods.alt { "alt-" } else { "" },
+            if mods.shift { "shift-" } else { "" },
+            if mods.platform { "cmd-" } else { "" },
+            key.key.to_lowercase()
+        );
+        let Some(command) = ShortcutField::all()
+            .into_iter()
+            .find(|field| self.shortcut_value(*field) == chord)
+            .and_then(|field| {
+                if let ShortcutField::Workspace(index) = field {
+                    Some(index)
+                } else {
+                    None
+                }
+            })
+        else {
+            return false;
+        };
+        if command == 8 && self.overlay == ActiveOverlay::Palette {
+            let query = self.palette_input.read(cx).value().to_string();
+            if let Some(note) = self.palette_matching_notes(query.trim()).first() {
+                self.close_overlay(cx);
+                self.open_search_result(note.id.clone(), true, window, cx);
+            }
+            return true;
+        }
+        if self.overlay != ActiveOverlay::None {
+            return false;
+        }
+        let len = self.workspace.tabs.len();
+        let active = self.workspace.active;
+        match command {
+            0 => self.tab_change(window, cx, Workspace::home),
+            1 => self.tab_change(window, cx, |space| space.close(active)),
+            2 => self.tab_change(window, cx, Workspace::reopen),
+            3 | 4 if len > 0 => self.activate_tab(
+                (active + if command == 3 { 1 } else { len - 1 }) % len,
+                false,
+                window,
+                cx,
+            ),
+            5 => self.open_recent(window, cx),
+            6 | 7 => self.navigate(command == 6, window, cx),
+            9..=17 => self.activate_tab(
+                if command == 17 {
+                    len.saturating_sub(1)
+                } else {
+                    command - 9
+                },
+                false,
+                window,
+                cx,
+            ),
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn open_search_result(
+        &mut self,
+        id: String,
+        keep: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.palette_input.read(cx).value().trim().to_lowercase();
+        if self.is_trash_view() {
+            self.view = "all".into();
+        }
+        self.tab_change(window, cx, |space| space.jump(&id, keep));
+        if query.is_empty() || self.saving || self.is_active_note_locked() {
+            return;
+        }
+        if let Some(note) = self.active_note.as_ref().filter(|note| note.id == id)
+            && let Some(range) = super::search::locate(&note.body, &query)
+        {
+            if self.mode == EditorMode::Preview {
+                self.set_editor_mode(EditorMode::Split, window, cx);
+            }
+            self.body_input.update(cx, |input, cx| {
+                input.set_selected_range(range, cx);
+                input.focus(window, cx);
+            });
+        }
+    }
+}

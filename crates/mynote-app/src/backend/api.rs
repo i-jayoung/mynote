@@ -112,7 +112,7 @@ fn build_router(state: Arc<AppBackend>) -> Router {
         .route("/v1/notes", get(list_notes).post(create_note))
         .route(
             "/v1/notes/{id}",
-            get(get_note).patch(update_note).delete(delete_note),
+            get(get_note).patch(update_note).delete(deny_delete),
         )
         .route("/v1/trash", get(list_trash))
         .route("/v1/trash/{id}/restore", post(restore_trash_note))
@@ -121,11 +121,11 @@ fn build_router(state: Arc<AppBackend>) -> Router {
             get(list_folders)
                 .post(create_folder)
                 .patch(rename_folder)
-                .delete(delete_folder),
+                .delete(deny_delete),
         )
         .route(
             "/v1/tags",
-            get(list_tags).patch(rename_tag).delete(delete_tag),
+            get(list_tags).patch(rename_tag).delete(deny_delete),
         )
         .route("/v1/events", get(sse_events))
         .route("/mcp", post(mcp_endpoint).delete(mcp_delete))
@@ -482,7 +482,24 @@ async fn update_note(
         pinned: p.pinned,
         tags: p.tags,
     };
-    match state.vault.write().unwrap().update_note(&id, input) {
+    if !input.only_append() {
+        let result = state.vault.write().unwrap().propose(&id, input, "API");
+        let (code, data) = match result {
+            Ok(id) => (StatusCode::ACCEPTED, json!({"id":id,"status":"pending"})),
+            Err(error) if error.to_string().contains("已加密") => {
+                (StatusCode::FORBIDDEN, json!({"error":error.to_string()}))
+            }
+            Err(error) => (StatusCode::BAD_REQUEST, json!({"error":error.to_string()})),
+        };
+        state.record_api_log("PATCH", log_path, code.as_u16());
+        return (code, Json(data)).into_response();
+    }
+    match state
+        .vault
+        .write()
+        .unwrap()
+        .update_from(&id, input, None, "API")
+    {
         Ok(note) => {
             state.record_api_log("PATCH", log_path, 200);
             state.emit_event(VaultEvent {
@@ -508,39 +525,19 @@ async fn update_note(
     }
 }
 
-async fn delete_note(
+async fn deny_delete(
     State(state): State<Arc<AppBackend>>,
     headers: HeaderMap,
-    Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let log_path = "/v1/notes/{id}";
     if let Err(err) = check_auth(&state, &headers, None) {
-        return auth_err_resp(&state, "DELETE", log_path, err);
+        return auth_err_resp(&state, "DELETE", "/v1/*", err);
     }
-    match state.vault.write().unwrap().delete_note(&id) {
-        Ok(note) => {
-            state.record_api_log("DELETE", log_path, 200);
-            state.emit_event(VaultEvent {
-                kind: "deleted".into(),
-                note_id: Some(note.id.clone()),
-                title: Some(note.title.clone()),
-                source: Some("api".into()),
-            });
-            (
-                StatusCode::OK,
-                Json(json!({ "deleted": note.id, "inTrash": true })),
-            )
-                .into_response()
-        }
-        Err(e) => {
-            state.record_api_log("DELETE", log_path, 404);
-            (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response()
-        }
-    }
+    state.record_api_log("DELETE", "/v1/*", 403);
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"error":"外部删除已禁用，请在 MyNote 中操作"})),
+    )
+        .into_response()
 }
 
 async fn list_trash(State(state): State<Arc<AppBackend>>, headers: HeaderMap) -> impl IntoResponse {
@@ -694,49 +691,6 @@ async fn rename_folder(
     }
 }
 
-#[derive(Deserialize)]
-struct FolderDelQuery {
-    path: String,
-}
-
-async fn delete_folder(
-    State(state): State<Arc<AppBackend>>,
-    headers: HeaderMap,
-    Query(q): Query<FolderDelQuery>,
-) -> impl IntoResponse {
-    if let Err(err) = check_auth(&state, &headers, None) {
-        return auth_err_resp(&state, "DELETE", "/v1/folders", err);
-    }
-    if q.path.trim() == "收件箱" {
-        state.record_api_log("DELETE", "/v1/folders", 400);
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "无法删除默认文件夹「收件箱」" })),
-        )
-            .into_response();
-    }
-    match state.vault.write().unwrap().delete_folder(&q.path) {
-        Ok(()) => {
-            state.record_api_log("DELETE", "/v1/folders", 200);
-            state.emit_event(VaultEvent {
-                kind: "folders_changed".into(),
-                note_id: None,
-                title: Some(q.path),
-                source: Some("api".into()),
-            });
-            (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
-        }
-        Err(e) => {
-            state.record_api_log("DELETE", "/v1/folders", 400);
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response()
-        }
-    }
-}
-
 async fn list_tags(State(state): State<Arc<AppBackend>>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(err) = check_auth(&state, &headers, None) {
         return auth_err_resp(&state, "GET", "/v1/tags", err);
@@ -800,41 +754,6 @@ async fn rename_tag(
 }
 
 #[derive(Deserialize)]
-struct TagDelQuery {
-    name: String,
-}
-
-async fn delete_tag(
-    State(state): State<Arc<AppBackend>>,
-    headers: HeaderMap,
-    Query(q): Query<TagDelQuery>,
-) -> impl IntoResponse {
-    if let Err(err) = check_auth(&state, &headers, None) {
-        return auth_err_resp(&state, "DELETE", "/v1/tags", err);
-    }
-    match state.vault.write().unwrap().delete_tag(&q.name) {
-        Ok(updated) => {
-            state.record_api_log("DELETE", "/v1/tags", 200);
-            state.emit_event(VaultEvent {
-                kind: "updated".into(),
-                note_id: None,
-                title: Some(format!("#{}", q.name)),
-                source: Some("api".into()),
-            });
-            (StatusCode::OK, Json(json!({ "updatedNotes": updated }))).into_response()
-        }
-        Err(e) => {
-            state.record_api_log("DELETE", "/v1/tags", 400);
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response()
-        }
-    }
-}
-
-#[derive(Deserialize)]
 struct TokenQuery {
     token: Option<String>,
 }
@@ -879,11 +798,31 @@ async fn sse_events(
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
+fn mcp_bearer(headers: &HeaderMap) -> &str {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "))
+        })
+        .unwrap_or_default()
+        .trim()
+}
+
 async fn mcp_delete(State(state): State<Arc<AppBackend>>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(err) = check_auth(&state, &headers, None) {
-        return auth_err_resp(&state, "DELETE", "/mcp", err);
+    if !state.config.read().unwrap().api_enabled {
+        return StatusCode::SERVICE_UNAVAILABLE;
     }
-    StatusCode::NO_CONTENT.into_response()
+    let vault = state.vault.read().unwrap();
+    if vault.locked() {
+        return StatusCode::LOCKED;
+    }
+    if vault.authorize_mcp(mcp_bearer(&headers)).is_err() {
+        return StatusCode::UNAUTHORIZED;
+    }
+    StatusCode::NO_CONTENT
 }
 
 async fn mcp_endpoint(
@@ -891,11 +830,10 @@ async fn mcp_endpoint(
     headers: HeaderMap,
     Json(req): Json<Value>,
 ) -> impl IntoResponse {
-    if let Err(err) = check_auth(&state, &headers, None) {
-        return auth_err_resp(&state, "POST", "/mcp", err);
+    if !state.config.read().unwrap().api_enabled {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    // A batch may contain read-modify-write operations such as append_to_note.
-    let mut v = state.vault.write().unwrap();
+    let v = state.vault.write().unwrap();
     if v.locked()
         || headers.get("X-MyNote-Vault").is_some_and(|expected| {
             !mynote_core::secure_vault::header(v.root())
@@ -912,7 +850,16 @@ async fn mcp_endpoint(
             .filter(|s| s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphabetic() || c == '/'))
             .unwrap_or("mcp")
     };
-    let (resp_opt, events) = handle_mcp_payload(&mut v, &req);
+    let Ok((resp_opt, events)) = handle_mcp_payload(&v, &req, mcp_bearer(&headers)) else {
+        drop(v);
+        return auth_err_resp(
+            &state,
+            "POST",
+            "/mcp",
+            (StatusCode::UNAUTHORIZED, "Reauthorize MCP client"),
+        );
+    };
+    drop(v);
     state.record_api_log(
         "POST",
         &format!("/mcp ({})", method),
@@ -1012,14 +959,34 @@ mod lock_tests {
         let id = created["id"].as_str().unwrap();
         let path = format!("/v1/notes/{id}");
         request(Method::PATCH, &path)
-            .json(&json!({"append":"second","pinned":true}))
+            .json(&json!({"append":"second"}))
             .send()?
             .error_for_status()?;
+        let proposal = request(Method::PATCH, &path)
+            .json(&json!({"pinned":true}))
+            .send()?;
+        assert_eq!(proposal.status(), StatusCode::ACCEPTED);
+        let proposal: Value = proposal.json()?;
+        {
+            let vault = state.vault.read().unwrap();
+            assert!(!vault.get_note(id)?.pinned);
+            vault.resolve_review(proposal["id"].as_str().unwrap(), true)?;
+        }
         request(Method::PATCH, "/v1/tags")
             .json(&json!({"oldTag":"audit","newTag":"checked"}))
             .send()?
             .error_for_status()?;
-        let response: Value = request(Method::POST, "/mcp")
+        assert_eq!(
+            request(Method::POST, "/mcp")
+                .json(&json!({}))
+                .send()?
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let mcp_token = state.vault.read().unwrap().grant_mcp("HTTP", None)?;
+        let response: Value = client
+            .post(format!("{url}/mcp"))
+            .bearer_auth(mcp_token)
             .json(&json!({
                 "jsonrpc":"2.0","id":1,"method":"tools/call",
                 "params":{"name":"read_note","arguments":{"id":id}}
@@ -1032,7 +999,11 @@ mod lock_tests {
         assert_eq!(note["tags"], json!(["checked"]));
         assert_eq!(note["pinned"], true);
         assert_eq!(note["body"].as_str().unwrap().trim(), "first\n\nsecond");
-        request(Method::DELETE, &path).send()?.error_for_status()?;
+        assert_eq!(
+            request(Method::DELETE, &path).send()?.status(),
+            StatusCode::FORBIDDEN
+        );
+        state.vault.write().unwrap().delete_note(id)?;
         assert_eq!(
             request(Method::GET, &path).send()?.status(),
             StatusCode::NOT_FOUND
@@ -1137,10 +1108,16 @@ mod lock_tests {
         );
         let state = Arc::new(AppBackend::new(cfg, vault));
         let rt = tokio::runtime::Runtime::new()?;
+        let mut mcp_headers = headers.clone();
+        let client_token = state.vault.read().unwrap().grant_mcp("HTTP", None)?;
+        mcp_headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {client_token}").parse()?,
+        );
         let mcp = || {
             rt.block_on(mcp_endpoint(
                 State(state.clone()),
-                headers.clone(),
+                mcp_headers.clone(),
                 Json(json!({"id":1,"jsonrpc":"2.0","method":"tools/list"})),
             ))
             .into_response()

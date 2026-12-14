@@ -3,6 +3,7 @@
 //! expand back to remembered coordinates, pin-to-stay-open, and inline per-note
 //! encryption / decryption / unlocking — natively supported on Windows and macOS.
 
+use super::helpers::Pressable as _;
 use super::editor::SmoothCaretOverlay;
 use super::helpers::{FormInput, ease_out_cubic};
 use crate::backend::card_window::{DesktopRect, NativeCardWindow, active_work_area, is_mouse_button_down};
@@ -19,7 +20,7 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName as LucideIcon;
-use mynote_core::{CreateNoteInput, DesktopCardState, Note, UpdateNoteInput, VaultEvent};
+use mynote_core::{CreateNoteInput, DesktopCardState, Note, VaultEvent};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -787,6 +788,8 @@ pub struct DesktopCardView {
     folder: String,
     encrypted: bool,
     note_title_cache: String,
+    edit_base: Option<Note>,
+    draft: super::editing::Draft,
 
     title_input: Entity<InputState>,
     title_caret: Entity<SmoothCaretOverlay>,
@@ -1049,6 +1052,8 @@ impl DesktopCardView {
             folder,
             encrypted,
             note_title_cache: init_title,
+            edit_base: initial_note.filter(|note| !note.encrypted || is_unlocked),
+            draft: Default::default(),
             title_input,
             title_caret,
             body_input,
@@ -1823,6 +1828,7 @@ impl DesktopCardView {
 
         self.note_id = Some(created.id.clone());
         self.note_title_cache = created.title.clone();
+        self.edit_base = Some(created.clone());
         self.folder = created.folder.clone();
         self.sync_manager_meta(cx);
         self.backend.emit_event(VaultEvent {
@@ -1880,32 +1886,28 @@ impl DesktopCardView {
         };
 
         self.backend.mark_internal_write();
-        let result = if self.encrypted {
-            if let Some(pwd) = self.backend.unlocked_password(&note_id) {
-                self.backend.vault.read().unwrap().update_encrypted_note(
-                    &note_id,
-                    UpdateNoteInput {
-                        title: Some(title.clone()),
-                        body: Some(body),
-                        ..Default::default()
-                    },
-                    &pwd,
-                )
-            } else {
-                return false;
-            }
-        } else {
-            self.backend.vault.read().unwrap().update_note(
-                &note_id,
-                UpdateNoteInput {
-                    title: Some(title.clone()),
-                    body: Some(body),
-                    ..Default::default()
-                },
-            )
+        let Some(mut draft) = self.edit_base.clone().filter(|base| base.id == note_id) else {
+            self.save_failed(cx);
+            return false;
         };
-
+        draft.title = title;
+        draft.body = body;
+        let password = self.backend.unlocked_password(&note_id);
+        let (result, merged, conflict, _) = self.draft.save(
+            &self.backend.vault.write().unwrap(),
+            &draft,
+            self.edit_base.as_ref(),
+            password.as_deref(),
+        );
         if let Ok(updated) = result {
+            if conflict {
+                self.note_id = Some(updated.id.clone());
+                if let Some(password) = password {
+                    self.backend.set_unlocked_password(&updated.id, password);
+                }
+            }
+            let note_id = updated.id.clone();
+            self.folder.clone_from(&updated.folder);
             if self.encrypted && self.backend.is_note_unlocked(&note_id) {
                 self.backend.cache_decrypted_body(
                     &note_id,
@@ -1914,9 +1916,22 @@ impl DesktopCardView {
                 );
             }
             self.note_title_cache = updated.title.clone();
+            self.edit_base = if merged || conflict {
+                Some(draft)
+            } else {
+                Some(updated.clone())
+            };
+            if let Some(base) = &mut self.edit_base {
+                base.id.clone_from(&updated.id);
+                base.updated = updated.updated;
+            }
             self.dirty = false;
             self.is_saving = false;
-            self.status_text = if self.encrypted {
+            self.status_text = if conflict {
+                "已另存为冲突副本".into()
+            } else if merged {
+                "已合并外部修改".into()
+            } else if self.encrypted {
                 "已加密保存".into()
             } else {
                 "已保存".into()
@@ -1990,6 +2005,7 @@ impl DesktopCardView {
         self.encrypted = resolved.encrypted;
         self.folder = resolved.folder.clone();
         self.note_title_cache = resolved.title.clone();
+        self.edit_base = (!resolved.encrypted || now_unlocked).then(|| resolved.clone());
         let desired_body = if resolved.encrypted && !now_unlocked {
             String::new()
         } else {
@@ -2113,6 +2129,7 @@ impl DesktopCardView {
         match res {
             Ok(updated) => {
                 self.backend.remove_unlocked_password(&nid);
+                self.edit_base = None;
                 self.encrypted = true;
                 self.dirty = false;
                 self.is_saving = false;
@@ -2167,6 +2184,7 @@ impl DesktopCardView {
             .decrypt_note_content(&nid, &pwd, false);
         match res {
             Ok(decrypted) => {
+                self.edit_base = Some(decrypted.clone());
                 self.backend.auth_limiter.record_success(&rate_scope);
                 self.backend.set_unlocked_password(&nid, pwd);
                 self.backend.cache_decrypted_body(
@@ -2220,6 +2238,7 @@ impl DesktopCardView {
             return;
         }
         self.backend.remove_unlocked_password(&nid);
+        self.edit_base = None;
         self.crypto_panel = CardCryptoPanel::None;
         self.clear_crypto_inputs(window, cx);
         self.suppress_input_events = true;
@@ -2276,6 +2295,7 @@ impl DesktopCardView {
                 self.backend.auth_limiter.record_success(&rate_scope);
                 self.backend.remove_unlocked_password(&nid);
                 self.encrypted = false;
+                self.edit_base = Some(plain.clone());
                 self.dirty = false;
                 self.is_saving = false;
                 self.crypto_panel = CardCryptoPanel::None;
@@ -2369,7 +2389,7 @@ impl DesktopCardView {
             .border_b_1()
             .border_l_1()
             .border_color(t::line2())
-            .cursor_pointer()
+            .pressable()
             .when(native_hover, |tab| {
                 // Do not feed GPUI's hover invalidations back into the hover
                 // state of an inactive AppKit panel.
@@ -2590,7 +2610,7 @@ impl DesktopCardView {
                                 .justify_center()
                                 .hover(|h| h.bg(t::amber_hover()))
                                 .active(|a| a.bg(t::amber_active()))
-                                .cursor_pointer()
+                                .pressable()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.submit_unlock(window, cx);
                                 }))
@@ -2611,7 +2631,7 @@ impl DesktopCardView {
                                 .items_center()
                                 .justify_center()
                                 .hover(|h| h.bg(t::bg4()).text_color(t::fg()))
-                                .cursor_pointer()
+                                .pressable()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.submit_remove_encryption(window, cx);
                                 }))
@@ -2696,7 +2716,7 @@ impl DesktopCardView {
                                     .items_center()
                                     .justify_center()
                                     .hover(|h| h.bg(t::bg4()).text_color(t::fg()))
-                                    .cursor_pointer()
+                                    .pressable()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_crypto_panel(window, cx);
                                     }))
@@ -2717,7 +2737,7 @@ impl DesktopCardView {
                                     .justify_center()
                                     .hover(|h| h.bg(t::amber_hover()))
                                     .active(|a| a.bg(t::amber_active()))
-                                    .cursor_pointer()
+                                    .pressable()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.submit_encrypt(window, cx);
                                     }))
@@ -2777,7 +2797,7 @@ impl DesktopCardView {
                                     .justify_center()
                                     .hover(|h| h.bg(t::amber_hover()))
                                     .active(|a| a.bg(t::amber_active()))
-                                    .cursor_pointer()
+                                    .pressable()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.lock_immediately(window, cx);
                                     }))
@@ -2799,7 +2819,7 @@ impl DesktopCardView {
                                     .items_center()
                                     .justify_center()
                                     .hover(|h| h.bg(t::bg4()))
-                                    .cursor_pointer()
+                                    .pressable()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.crypto_panel = CardCryptoPanel::DecryptRemove;
                                         this.panel_anim_seq = this.panel_anim_seq.wrapping_add(1);
@@ -2819,7 +2839,7 @@ impl DesktopCardView {
                             .text_size(px(11.5))
                             .text_color(t::fg3())
                             .hover(|h| h.text_color(t::fg()).bg(t::bg3()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.close_crypto_panel(window, cx);
                             }))
@@ -2890,7 +2910,7 @@ impl DesktopCardView {
                                     .items_center()
                                     .justify_center()
                                     .hover(|h| h.bg(t::bg4()).text_color(t::fg()))
-                                    .cursor_pointer()
+                                    .pressable()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_crypto_panel(window, cx);
                                     }))
@@ -2909,7 +2929,7 @@ impl DesktopCardView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .cursor_pointer()
+                                    .pressable()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.submit_remove_encryption(window, cx);
                                     }))
@@ -3093,7 +3113,7 @@ impl DesktopCardView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .cursor_pointer()
+                                    .pressable()
                                     .bg(if unlocked_enc {
                                         t::teal_bg()
                                     } else if locked || self.crypto_panel == CardCryptoPanel::Encrypt
@@ -3144,7 +3164,7 @@ impl DesktopCardView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .cursor_pointer()
+                                    .pressable()
                                     .bg(if self.pinned {
                                         t::amber_bg()
                                     } else {
@@ -3186,7 +3206,7 @@ impl DesktopCardView {
                                     .justify_center()
                                     .when(self.pinned, |s| s.cursor_default())
                                     .when(!self.pinned, |s| {
-                                        s.cursor_pointer()
+                                        s.pressable()
                                             .hover(|h| h.bg(t::bg3()))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.dock_to_right(window, cx);
@@ -3213,7 +3233,7 @@ impl DesktopCardView {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .cursor_pointer()
+                                        .pressable()
                                         .hover(|h| h.bg(t::bg3()))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.open_in_main_window(cx);
@@ -3235,7 +3255,7 @@ impl DesktopCardView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .cursor_pointer()
+                                    .pressable()
                                     .hover(|h| h.bg(t::red_bg()))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_card(window, cx);

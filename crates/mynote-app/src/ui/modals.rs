@@ -1,5 +1,6 @@
 //! Modal overlays: Command Palette, Quick Capture, Folder/Tag dialogs, and Delete Confirmation.
 
+use super::helpers::Pressable as _;
 use super::helpers::{FormInput, ease_out_cubic, kbd_chip};
 use super::state::{
     ActiveOverlay, CryptoDialogMode, DeleteTarget, FolderDialogMode, SettingsTab, TagDialogMode,
@@ -30,6 +31,11 @@ impl MyNoteApp {
 
         let content: AnyElement = match target_overlay {
             ActiveOverlay::None => return None,
+            ActiveOverlay::Batch => self.batch_modal(cx).into_any_element(),
+            ActiveOverlay::Assets => self.asset_modal(window, cx).into_any_element(),
+            ActiveOverlay::Table => self.table_modal(window, cx).into_any_element(),
+            ActiveOverlay::Reviews => self.review_modal(window, cx).into_any_element(),
+            ActiveOverlay::History => self.history_modal(window, cx).into_any_element(),
             ActiveOverlay::Palette => self.render_palette_modal(window, cx).into_any_element(),
             ActiveOverlay::QuickCapture => self.render_capture_modal(cx).into_any_element(),
             ActiveOverlay::FolderDialog { mode } => {
@@ -144,10 +150,10 @@ impl MyNoteApp {
                     .rounded(px(7.))
                     .hover(|s| s.bg(t::bg3()))
                 .active(|a| a.bg(t::bg4()))
-                    .cursor_pointer()
+                    .pressable()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.close_overlay(cx);
-                        this.select_note(Some(id.clone()), window, cx);
+                        this.open_search_result(id.clone(), false, window, cx);
                     }))
                     .child(Icon::new(IconName::File).xsmall().text_color(t::amber()))
                     .child(
@@ -161,7 +167,10 @@ impl MyNoteApp {
                                 n.title.clone()
                             }),
                     )
-                    .child(div().text_size(px(11.5)).text_color(t::fg3()).child(n.folder.clone()))
+                    .when_some(self.search.snippet(&n.id, &q.to_lowercase()), |row, snippet| {
+                        row.child(div().max_w(px(245.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.5)).text_color(t::amber()).child(snippet))
+                    })
+                    .child(div().max_w(px(100.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.5)).text_color(t::fg3()).child(n.folder.clone()))
                     .into_any_element()
             })
             .collect();
@@ -182,7 +191,7 @@ impl MyNoteApp {
                 .rounded(px(7.))
                 .hover(|s| s.bg(t::bg3()))
                 .active(|a| a.bg(t::bg4()))
-                .cursor_pointer()
+                .pressable()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.close_overlay(cx);
                     on_click(this, window, cx);
@@ -359,10 +368,15 @@ impl MyNoteApp {
                     .py(px(10.))
                     .border_t_1()
                     .border_color(t::line())
-                    .justify_between()
                     .items_center()
+                    .gap(px(8.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
                             .text_size(px(11.5))
                             .text_color(t::fg3())
                             .child(format!(
@@ -370,24 +384,28 @@ impl MyNoteApp {
                                 mynote_core::format_shortcut_display("secondary-enter")
                             )),
                     )
-                    .child(
-                        div()
-                            .id("btn-cap-save")
-                            .px(px(14.))
-                            .py(px(5.))
-                            .rounded(px(7.))
-                            .bg(t::amber())
-                            .text_color(t::bg0())
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .children([false, true].map(|save| {
+                        let (id, label) = if save {
+                            ("btn-cap-save", "保存笔记")
+                        } else {
+                            ("capture-today", "追加到今日")
+                        };
+                        super::helpers::action_btn(id, label, save)
+                            .h(px(30.))
+                            .py(px(0.))
+                            .px(px(13.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .text_size(px(12.5))
-                            .hover(|h| h.bg(t::amber_hover()))
-                            .active(|a| a.bg(t::amber_active()))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.save_quick_capture(window, cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if save {
+                                    this.save_quick_capture(window, cx);
+                                } else {
+                                    this.append_today(window, cx);
+                                }
                             }))
-                            .child("保存笔记"),
-                    ),
+                    })),
             )
     }
 
@@ -442,7 +460,7 @@ impl MyNoteApp {
                             .text_color(t::fg2())
                             .hover(|h| h.bg(t::bg4()).border_color(t::fg3()).text_color(t::fg()))
                             .active(|a| a.bg(t::bg2()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_overlay(cx);
                             }))
@@ -460,7 +478,7 @@ impl MyNoteApp {
                             .text_color(t::bg0())
                             .hover(|h| h.bg(t::amber_hover()))
                             .active(|a| a.bg(t::amber_active()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.confirm_folder_dialog(window, cx);
                             }))
@@ -515,7 +533,7 @@ impl MyNoteApp {
                             .text_color(t::fg2())
                             .hover(|h| h.bg(t::bg4()).border_color(t::fg3()).text_color(t::fg()))
                             .active(|a| a.bg(t::bg2()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_overlay(cx);
                             }))
@@ -533,7 +551,7 @@ impl MyNoteApp {
                             .text_color(t::bg0())
                             .hover(|h| h.bg(t::amber_hover()))
                             .active(|a| a.bg(t::amber_active()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.confirm_tag_dialog(window, cx);
                             }))
@@ -628,7 +646,7 @@ impl MyNoteApp {
                             .text_color(t::fg2())
                             .hover(|h| h.bg(t::bg4()).border_color(t::fg3()).text_color(t::fg()))
                             .active(|a| a.bg(t::bg2()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_overlay(cx);
                             }))
@@ -646,7 +664,7 @@ impl MyNoteApp {
                             .text_color(t::bg0())
                             .hover(|h| h.bg(t::amber_hover()))
                             .active(|a| a.bg(t::amber_active()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.confirm_crypto_dialog(window, cx);
                             }))
@@ -699,7 +717,7 @@ impl MyNoteApp {
                             .text_color(t::fg2())
                             .hover(|s| s.bg(t::bg4()).border_color(t::fg3()).text_color(t::fg()))
                             .active(|a| a.bg(t::bg2()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_overlay(cx);
                             }))
@@ -717,7 +735,7 @@ impl MyNoteApp {
                             .text_color(t::bg0())
                             .hover(|h| h.bg(t::amber_hover()))
                             .active(|a| a.bg(t::amber_active()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.minimize_to_tray(cx);
                             }))
@@ -739,7 +757,7 @@ impl MyNoteApp {
                             .text_color(t::fg())
                             .hover(|h| h.bg(t::red_hover()))
                             .active(|a| a.bg(t::red_active()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.quit_app(cx);
                             }))
@@ -776,6 +794,10 @@ impl MyNoteApp {
                     "该文件将从磁盘永久删除，无法恢复！".to_string(),
                 )
             }
+            DeleteTarget::Batch(ids) => (
+                format!("确认删除 {} 篇笔记？", ids.len()),
+                "笔记将移入回收站，可批量恢复。".to_string(),
+            ),
             DeleteTarget::EmptyTrash(count) => (
                 format!("确认清空回收站（共 {} 篇笔记）？", count),
                 "回收站中的所有笔记将被永久删除，无法恢复！".to_string(),
@@ -830,7 +852,7 @@ impl MyNoteApp {
                             .text_color(t::fg())
                             .hover(|s| s.bg(t::bg4()).border_color(t::fg3()))
                             .active(|a| a.bg(t::bg2()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_overlay(cx);
                             }))
@@ -848,7 +870,7 @@ impl MyNoteApp {
                             .text_color(t::fg())
                             .hover(|h| h.bg(t::red_hover()))
                             .active(|a| a.bg(t::red_active()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.confirm_delete(window, cx);
                             }))

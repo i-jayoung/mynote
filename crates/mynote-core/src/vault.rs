@@ -16,6 +16,7 @@ const IGNORED_DIRS: &[&str] = &[".mynote", ".git", ".obsidian", "assets", "node_
 pub struct Vault {
     pub(crate) root: PathBuf,
     pub(crate) secure: Option<std::sync::Mutex<Option<crate::secure_vault::SecureStore>>>,
+    pub(crate) locations: std::sync::Mutex<std::collections::HashMap<String, PathBuf>>,
     pub(crate) last_markdown: std::sync::Mutex<Option<(PathBuf, u64, u64)>>,
 }
 
@@ -26,15 +27,29 @@ impl Vault {
         if crate::secure_vault::is_secure(&root) {
             return Ok(Self {
                 root,
+                locations: Default::default(),
                 last_markdown: Default::default(),
                 secure: Some(std::sync::Mutex::new(None)),
             });
         }
-        let vault = Self { root, secure: None, last_markdown: Default::default() };
+        let vault = Self::open_existing_plain(root)?;
         if !vault.root.join(".mynote/sync.json").exists() {
             vault.ensure_seeded()?;
         }
         Ok(vault)
+    }
+
+    pub fn open_existing_plain(root: PathBuf) -> Result<Self> {
+        anyhow::ensure!(
+            root.is_dir() && !crate::secure_vault::is_secure(&root),
+            "未找到普通笔记库"
+        );
+        Ok(Self {
+            root,
+            secure: None,
+            locations: Default::default(),
+            last_markdown: Default::default(),
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -161,6 +176,14 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
     }
 
     pub fn list_notes(&self, filter: &SearchFilter) -> Result<Vec<NoteSummary>> {
+        self.list_with_visitor(filter, |_| {})
+    }
+
+    pub fn list_with_visitor(
+        &self,
+        filter: &SearchFilter,
+        mut visit: impl FnMut(&Note),
+    ) -> Result<Vec<NoteSummary>> {
         let mut notes = self.scan_all_notes()?;
         let q = filter
             .query
@@ -228,13 +251,44 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             notes.truncate(limit);
         }
 
-        Ok(notes.iter().map(NoteSummary::from).collect())
+        Ok(notes
+            .iter()
+            .map(|note| {
+                visit(note);
+                NoteSummary::from(note)
+            })
+            .collect())
     }
 
     pub fn get_note(&self, id_or_title: &str) -> Result<Note> {
         let key = id_or_title.trim();
         if key.is_empty() {
             return Err(anyhow!("Note ID or title cannot be empty"));
+        }
+        let cached = self.locations.lock().unwrap().get(key).cloned();
+        if self.secure() {
+            if let Some(path) = cached
+                && self.exists(&path)?
+            {
+                let raw = String::from_utf8(self.bytes(&self.vpath(&path)?)?)?;
+                let note = self.decode_note(&path, &raw, 0, 0)?;
+                if note.id == key {
+                    return Ok(note);
+                }
+            }
+        } else {
+            if let Some(path) = cached.or_else(|| self.cached_location(key)) {
+                self.check_local_path(&path)?;
+                match self.read_note_file(&path) {
+                    Ok(note) if note.id == key => {
+                        self.locations.lock().unwrap().insert(note.id.clone(), path);
+                        return Ok(note);
+                    }
+                    Ok(_) => (),
+                    Err(error) if !path.try_exists()? => drop(error),
+                    Err(error) => return Err(error),
+                }
+            }
         }
         let notes = self.scan_all_notes()?;
         if let Some(exact) = notes.iter().position(|n| n.id == key) {
@@ -251,6 +305,15 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
     }
 
     pub fn create_with_password(
+        &self,
+        input: CreateNoteInput,
+        password: Option<&str>,
+    ) -> Result<Note> {
+        let _guard = self.write_guard()?;
+        self.create_locked(input, password)
+    }
+
+    pub(crate) fn create_locked(
         &self,
         input: CreateNoteInput,
         password: Option<&str>,
@@ -289,7 +352,8 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         )?;
 
         let rel_path = make_rel_path(&self.root, &file_path);
-        Ok(Note {
+        self.remember_path(&id, &file_path);
+        let note = Note {
             id,
             title,
             folder,
@@ -302,11 +366,112 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             updated: now,
             file_path: file_path.to_string_lossy().to_string(),
             rel_path,
-        })
+        };
+        self.cache_summary(&note);
+        Ok(note)
+    }
+
+    pub fn data_dir(&self) -> Result<PathBuf> {
+        let key = if self.secure() {
+            self.with_keys(|keys| {
+                anyhow::ensure!(
+                    crate::key_manager::valid_id(&keys.header.id),
+                    "无效的库标识"
+                );
+                Ok(format!("secure-{}", keys.header.id))
+            })?
+        } else {
+            format!("plain-{}", local_vault_id(&self.root)?)
+        };
+        Ok(crate::config::config_file_path()
+            .with_file_name("vaults")
+            .join(key))
+    }
+
+    pub(crate) fn write_guard(&self) -> Result<fs::File> {
+        let dir = self.data_dir()?;
+        fs::create_dir_all(&dir)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("notes.lock"))?;
+        file.lock()?;
+        Ok(file)
     }
 
     pub fn update_note(&self, id: &str, input: UpdateNoteInput) -> Result<Note> {
+        self.update_checked(id, input, None)
+    }
+
+    pub fn update_checked(
+        &self,
+        id: &str,
+        input: UpdateNoteInput,
+        expected: Option<&Note>,
+    ) -> Result<Note> {
+        self.update_from(id, input, expected, "编辑")
+    }
+
+    pub fn update_from(
+        &self,
+        id: &str,
+        input: UpdateNoteInput,
+        expected: Option<&Note>,
+        source: &str,
+    ) -> Result<Note> {
+        let _guard = self.write_guard()?;
+        self.apply_locked(id, input, expected, source)
+    }
+
+    pub(crate) fn apply_fields(note: &mut Note, input: UpdateNoteInput) {
+        if let Some(title) = input.title {
+            note.title = title.trim().to_owned();
+        }
+        if let Some(body) = input.body {
+            note.body = body;
+        }
+        if let Some(append) = input.append {
+            if !note.body.is_empty() && !note.body.ends_with('\n') {
+                note.body.push('\n');
+            }
+            if !note.body.is_empty() {
+                note.body.push('\n');
+            }
+            note.body.push_str(&append);
+        }
+        if let Some(folder) = input.folder {
+            note.folder = normalize_folder(&folder);
+        }
+        if let Some(pinned) = input.pinned {
+            note.pinned = pinned;
+        }
+        if let Some(tags) = input.tags {
+            note.tags = clean_tags(tags);
+        }
+    }
+
+    pub(crate) fn apply_locked(
+        &self,
+        id: &str,
+        input: UpdateNoteInput,
+        expected: Option<&Note>,
+        source: &str,
+    ) -> Result<Note> {
         let mut note = self.get_note(id)?;
+        if let Some(base) = expected {
+            anyhow::ensure!(
+                note.id == base.id
+                    && note.title == base.title
+                    && note.body == base.body
+                    && note.encrypted == base.encrypted
+                    && note.rel_path == base.rel_path
+                    && note.tags == base.tags
+                    && note.pinned == base.pinned
+                    && note.folder == base.folder,
+                "笔记已更改，请重新合并"
+            );
+        }
         if note.encrypted && (input.body.is_some() || input.append.is_some()) {
             return Err(anyhow!(
                 "该笔记已加密，请先在客户端输入密码解锁后再修改正文"
@@ -315,31 +480,18 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         let old_path = PathBuf::from(&note.file_path);
         let old_title = note.title.clone();
         let old_folder = note.folder.clone();
+        if !note.encrypted
+            && (input.body.is_some()
+                || input.append.is_some()
+                || input.title.is_some()
+                || input.folder.is_some()
+                || input.pinned.is_some()
+                || input.tags.is_some())
+        {
+            self.remember_revision(&note, source, None)?;
+        }
 
-        if let Some(t) = input.title {
-            note.title = t.trim().to_string();
-        }
-        if let Some(b) = input.body {
-            note.body = b;
-        }
-        if let Some(app) = input.append {
-            if !note.body.is_empty() && !note.body.ends_with('\n') {
-                note.body.push('\n');
-            }
-            if !note.body.is_empty() {
-                note.body.push('\n');
-            }
-            note.body.push_str(&app);
-        }
-        if let Some(f) = input.folder {
-            note.folder = normalize_folder(&f);
-        }
-        if let Some(p) = input.pinned {
-            note.pinned = p;
-        }
-        if let Some(tags) = input.tags {
-            note.tags = clean_tags(tags);
-        }
+        Self::apply_fields(&mut note, input);
         note.updated = Utc::now().timestamp_millis();
 
         let target_dir = if note.folder.is_empty() {
@@ -397,16 +549,21 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
 
         note.file_path = new_path.to_string_lossy().to_string();
         note.rel_path = make_rel_path(&self.root, &new_path);
+        self.remember_path(&note.id, &new_path);
+        self.cache_summary(&note);
         Ok(note)
     }
 
     /// Encrypts an existing plaintext note on disk with `password`.
     pub fn encrypt_note(&self, id: &str, password: &str) -> Result<Note> {
+        let _guard = self.write_guard()?;
         let mut note = self.get_note(id)?;
         if note.encrypted {
             return Err(anyhow!("该笔记已经处于加密状态"));
         }
         let ciphertext = encrypt_note_body(&note.body, password)?;
+        self.cancel_reviews(&note.id)?;
+        self.protect_history(&note.id, None, Some(password))?;
         note.encrypted = true;
         note.body = ciphertext;
         note.updated = Utc::now().timestamp_millis();
@@ -421,10 +578,14 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             tags: note.tags.clone(),
             encrypted: true,
         };
-        self.write_markdown(
+        if let Err(error) = self.write_markdown(
             Path::new(&note.file_path),
             &serialize_markdown(&fm, &note.body),
-        )?;
+        ) {
+            self.protect_history(&note.id, Some(password), None)?;
+            return Err(error);
+        }
+        self.cache_summary(&note);
         Ok(note)
     }
 
@@ -450,12 +611,37 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         input: UpdateNoteInput,
         password: &str,
     ) -> Result<Note> {
+        self.update_encrypted_checked(id, input, password, None)
+    }
+
+    pub fn update_encrypted_checked(
+        &self,
+        id: &str,
+        input: UpdateNoteInput,
+        password: &str,
+        expected: Option<&Note>,
+    ) -> Result<Note> {
+        let _guard = self.write_guard()?;
         let mut note = self.get_note(id)?;
-        if !note.encrypted {
-            return self.update_note(id, input);
+        anyhow::ensure!(note.encrypted, "笔记加密状态已改变");
+        if let Some(base) = expected {
+            anyhow::ensure!(
+                note.id == base.id
+                    && note.title == base.title
+                    && note.body == base.body
+                    && note.rel_path == base.rel_path
+                    && note.tags == base.tags
+                    && note.pinned == base.pinned,
+                "加密笔记已更改，请重新打开"
+            );
         }
         // Verify password against existing stored ciphertext before overwriting
         let mut plain_body = decrypt_note_body(&note.body, password)?;
+        if input.title.is_some() || input.body.is_some() || input.append.is_some() {
+            let mut original = note.clone();
+            original.body.clone_from(&plain_body);
+            self.remember_revision(&original, "编辑", Some(password))?;
+        }
         let old_path = PathBuf::from(&note.file_path);
         let old_title = note.title.clone();
         let old_folder = note.folder.clone();
@@ -543,11 +729,14 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         note.body = plain_body;
         note.file_path = new_path.to_string_lossy().to_string();
         note.rel_path = make_rel_path(&self.root, &new_path);
+        self.remember_path(&note.id, &new_path);
+        self.cache_summary(&note);
         Ok(note)
     }
 
     /// Permanently removes encryption from a note after verifying `password`.
     pub fn remove_note_encryption(&self, id: &str, password: &str) -> Result<Note> {
+        let _guard = self.write_guard()?;
         let mut note = self.get_note(id)?;
         if !note.encrypted {
             return Ok(note);
@@ -571,6 +760,8 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             Path::new(&note.file_path),
             &serialize_markdown(&fm, &note.body),
         )?;
+        self.protect_history(&note.id, Some(password), None)?;
+        self.cache_summary(&note);
         Ok(note)
     }
 
@@ -581,12 +772,14 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         old_password: &str,
         new_password: &str,
     ) -> Result<Note> {
+        let _guard = self.write_guard()?;
         let mut note = self.get_note(id)?;
         if !note.encrypted {
             return Err(anyhow!("该笔记未加密"));
         }
         let plain_body = decrypt_note_body(&note.body, old_password)?;
         let new_cipher = encrypt_note_body(&plain_body, new_password)?;
+        self.protect_history(&note.id, Some(old_password), Some(new_password))?;
         note.updated = Utc::now().timestamp_millis();
 
         let fm = Frontmatter {
@@ -599,16 +792,26 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             tags: note.tags.clone(),
             encrypted: true,
         };
-        self.write_markdown(
+        if let Err(error) = self.write_markdown(
             Path::new(&note.file_path),
             &serialize_markdown(&fm, &new_cipher),
-        )?;
+        ) {
+            self.protect_history(&note.id, Some(new_password), Some(old_password))?;
+            return Err(error);
+        }
         note.body = plain_body;
+        self.cache_summary(&note);
         Ok(note)
     }
 
     pub fn delete_note(&self, id: &str) -> Result<Note> {
+        self.delete_checked(id, false)
+    }
+
+    pub fn delete_checked(&self, id: &str, exact_id: bool) -> Result<Note> {
+        let _guard = self.write_guard()?;
         let note = self.get_note(id)?;
+        anyhow::ensure!(!exact_id || note.id == id, "笔记身份已更改");
         let path = PathBuf::from(&note.file_path);
         if self.exists(&path)? {
             let trash_dir = if note.folder.is_empty() {
@@ -619,6 +822,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             self.mkdir(&trash_dir)?;
             let dst = self.unique_md_path(&trash_dir, &note.title)?;
             self.move_or_drop(&path, Some(&dst))?;
+            self.forget_path(&note.id);
         }
         Ok(note)
     }
@@ -641,6 +845,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
     }
 
     pub fn restore_note(&self, id: &str) -> Result<Note> {
+        let _guard = self.write_guard()?;
         let mut note = self.get_trash_note(id)?;
         let src = PathBuf::from(&note.file_path);
         let target_dir = if note.folder.is_empty() {
@@ -653,10 +858,13 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         self.move_or_drop(&src, Some(&dst))?;
         note.file_path = dst.to_string_lossy().to_string();
         note.rel_path = make_rel_path(&self.root, &dst);
+        self.remember_path(&note.id, &dst);
+        self.cache_summary(&note);
         Ok(note)
     }
 
     pub fn purge_note(&self, id: &str) -> Result<Note> {
+        let _guard = self.write_guard()?;
         let note = self.get_trash_note(id)?;
         let path = PathBuf::from(&note.file_path);
         if self.exists(&path)? {
@@ -666,6 +874,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
     }
 
     pub fn empty_trash(&self) -> Result<usize> {
+        let _guard = self.write_guard()?;
         let notes = self.scan_trash_notes()?;
         let count = notes.len();
         let trash_root = self.root.join(".trash");
@@ -824,6 +1033,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
     }
 
     pub fn rename_folder(&self, old_path: &str, new_path: &str) -> Result<String> {
+        let _guard = self.write_guard()?;
         let old_norm = normalize_folder(old_path);
         let new_norm = normalize_folder(new_path);
         if old_norm.is_empty() || new_norm.is_empty() {
@@ -866,6 +1076,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
     }
 
     pub fn delete_folder(&self, folder_path: &str) -> Result<()> {
+        let _guard = self.write_guard()?;
         let norm = normalize_folder(folder_path);
         if norm.is_empty() {
             return Err(anyhow!("Cannot delete vault root"));
@@ -918,6 +1129,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
     }
 
     fn rewrite_tag(&self, old: &str, replacement: Option<&str>) -> Result<usize> {
+        let _guard = self.write_guard()?;
         let old = old.to_lowercase();
         let updated = ms_to_iso(Utc::now().timestamp_millis());
         let edit = |raw: &str| -> Option<String> {
@@ -959,7 +1171,55 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         Ok(count)
     }
 
+    pub fn list_assets(&self) -> Result<Vec<String>> {
+        let mut paths = Vec::new();
+        if self.secure() {
+            for (path, directory) in self.virtual_paths()? {
+                if !directory && path.starts_with("assets/") {
+                    paths.push(path);
+                }
+            }
+        } else {
+            let dir = self.root.join("assets");
+            self.check_local_path(&dir)?;
+            if dir.is_dir() {
+                for entry in WalkDir::new(dir)
+                    .min_depth(1)
+                    .follow_links(false)
+                    .into_iter()
+                    .filter_entry(|entry| self.check_local_path(entry.path()).is_ok())
+                {
+                    let entry = entry?;
+                    if entry.file_type().is_file() {
+                        let path = make_rel_path(&self.root, entry.path());
+                        if crate::secure_vault::path_ok(&path).is_ok() {
+                            paths.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        paths.sort_unstable();
+        Ok(paths)
+    }
+
+    pub fn preview_asset(&self, relative: &str) -> Result<Vec<u8>> {
+        const MAX: usize = 32 * 1024 * 1024;
+        crate::secure_vault::path_ok(relative)?;
+        anyhow::ensure!(relative.starts_with("assets/"), "仅预览库内附件");
+        if !self.secure() {
+            let path = self.root.join(relative);
+            self.check_local_path(&path)?;
+            anyhow::ensure!(fs::metadata(path)?.len() <= MAX as u64, "图片超过 32 MB");
+        }
+        let data = self.bytes(relative)?;
+        anyhow::ensure!(data.len() <= MAX, "图片超过 32 MB");
+        Ok(data)
+    }
+
     pub fn save_asset(&self, filename: &str, bytes: &[u8]) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let _guard = self.write_guard()?;
         let assets_dir = self.root.join("assets");
         self.mkdir(&assets_dir)?;
         let ext_raw: String = Path::new(filename)
@@ -975,14 +1235,23 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         } else {
             ext_raw.to_ascii_lowercase()
         };
-        let ts = Utc::now().format("%Y%m%d_%H%M%S");
-        for _ in 0..32 {
-            let suffix = &crate::key_manager::id()[..8];
-            let name = format!("{}_{}.{}", ts, suffix, ext);
+        let hash = format!("{:x}", Sha256::digest(bytes));
+        for index in 0..32 {
+            let name = if index == 0 {
+                format!("{hash}.{ext}")
+            } else {
+                format!("{hash}-{index}.{ext}")
+            };
+            let relative = format!("assets/{name}");
             let dst = assets_dir.join(&name);
-            if !self.exists(&dst)? {
+            self.check_local_path(&dst)?;
+            if self.exists(&dst)? {
+                if self.bytes(&relative)? == bytes {
+                    return Ok(relative);
+                }
+            } else {
                 self.write_file(&dst, bytes)?;
-                return Ok(format!("assets/{}", name));
+                return Ok(relative);
             }
         }
         Err(anyhow!("无法生成唯一的附件文件名"))
@@ -992,10 +1261,16 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         if self.secure() {
             return self.virtual_notes(false);
         }
-        Ok(self
-            .markdown_paths()
-            .filter_map(|path| self.read_note_file(&path).ok())
-            .collect())
+        let mut paths = std::collections::HashMap::new();
+        let mut notes = Vec::new();
+        for path in self.markdown_paths() {
+            if let Ok(note) = self.read_note_file(&path) {
+                paths.entry(note.id.clone()).or_insert(path);
+                notes.push(note);
+            }
+        }
+        self.refresh_paths(paths);
+        Ok(notes)
     }
 
     fn markdown_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
@@ -1027,6 +1302,15 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
                     n.folder = parent_folder(&n.rel_path);
                 }
                 notes.push(n);
+            }
+            if !trash {
+                let mut locations = self.locations.lock().unwrap();
+                locations.clear();
+                for note in &notes {
+                    locations
+                        .entry(note.id.clone())
+                        .or_insert_with(|| PathBuf::from(&note.file_path));
+                }
             }
             Ok(notes)
         })
@@ -1086,6 +1370,40 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
 
         self.decode_note(path, &raw, ctime, mtime)
     }
+    pub fn backup_note(&self, relative: &str, raw: &str) -> Result<Note> {
+        crate::secure_vault::path_ok(relative)?;
+        anyhow::ensure!(crate::backup::is_note_path(relative), "请选择有效笔记");
+        self.decode_note(&self.root.join(relative), raw, 0, 0)
+    }
+
+    pub fn recover_copy(&self, relative: &str, raw: &str) -> Result<Note> {
+        let _guard = self.write_guard()?;
+        let mut note = self.backup_note(relative, raw)?;
+        let dir = if note.folder.is_empty() {
+            self.root.clone()
+        } else {
+            self.safe_join(&note.folder)?
+        };
+        self.mkdir(&dir)?;
+        note.title = format!("{}（恢复副本）", note.title);
+        let path = self.unique_md_path(&dir, &note.title)?;
+        let now = Utc::now().timestamp_millis();
+        let fm = Frontmatter {
+            id: new_id(),
+            title: note.title,
+            created: ms_to_iso(now),
+            updated: ms_to_iso(now),
+            pinned: false,
+            source: "user".into(),
+            tags: note.tags,
+            encrypted: note.encrypted,
+        };
+        let data = serialize_markdown(&fm, &note.body);
+        self.write_markdown(&path, &data)?;
+        self.remember_path(&fm.id, &path);
+        self.decode_note(&path, &data, now, now)
+    }
+
     fn decode_note(&self, path: &Path, raw: &str, ctime: i64, mtime: i64) -> Result<Note> {
         let rel_path = make_rel_path(&self.root, path);
         let folder = parent_folder(&rel_path);
@@ -1167,6 +1485,28 @@ fn same_case_alias(old: &Path, new: &Path) -> Result<bool> {
         && new.try_exists()?
         && !new.is_symlink()
         && old.canonicalize()? == new.canonicalize()?)
+}
+
+pub(crate) fn local_vault_id(root: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let root = root.canonicalize()?;
+    let dir = crate::config::config_file_path().with_file_name("vaults");
+    let key = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
+    let path = dir.join(format!("{key}.id"));
+    if !path.try_exists()? {
+        fs::create_dir_all(&dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        std::io::Write::write_all(&mut file, crate::key_manager::id().as_bytes())?;
+        file.as_file().sync_all()?;
+        if let Err(error) = file.persist_noclobber(&path)
+            && error.error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(error.error.into());
+        }
+    }
+    let id = fs::read_to_string(path)?;
+    anyhow::ensure!(crate::key_manager::valid_id(&id), "本机笔记库标识不可用");
+    Ok(id)
 }
 
 fn content_hash(bytes: &[u8]) -> u64 {
@@ -1665,6 +2005,24 @@ mod tests {
         let p = std::env::temp_dir().join(format!("mynote_vault_test_{}_{}", tag, new_id()));
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn attachments_are_reused_only_for_matching_bytes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path().into())?;
+        let first = vault.save_asset("a.png", b"original")?;
+        assert_eq!(vault.list_assets()?, vec![first.clone()]);
+        assert_eq!(vault.preview_asset(&first)?, b"original");
+        assert!(vault.preview_asset("assets/../example.md").is_err());
+        assert!(vault.preview_asset("example.md").is_err());
+        assert_eq!(first, vault.save_asset("b.PNG", b"original")?);
+        fs::write(dir.path().join(&first), b"external")?;
+        let second = vault.save_asset("c.png", b"original")?;
+        assert_ne!(first, second);
+        assert_eq!(vault.bytes(&first)?, b"external");
+        assert_eq!(vault.bytes(&second)?, b"original");
+        Ok(())
     }
 
     #[test]

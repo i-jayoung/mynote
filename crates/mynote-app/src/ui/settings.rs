@@ -1,5 +1,6 @@
 //! Settings modal including backup and restore.
 
+use super::helpers::Pressable as _;
 use super::MyNoteApp;
 use super::helpers::{FormInput, action_btn, code_box, ease_out_cubic, fmt_hm, section_h3, section_hint};
 use super::state::{ActiveOverlay, SettingsTab, ShortcutField};
@@ -47,6 +48,37 @@ pub(super) fn visible_tab(requested: SettingsTab, local: bool) -> SettingsTab {
 }
 
 impl MyNoteApp {
+    fn client_scope(&self) -> Option<String> {
+        self.view.strip_prefix("f:").map(str::to_owned)
+    }
+
+    fn copy_client_config(&mut self, stdio: bool, cx: &mut Context<Self>) {
+        let transport = if stdio { "Stdio" } else { "HTTP" };
+        let result = self
+            .backend
+            .vault
+            .read()
+            .unwrap()
+            .grant_mcp(transport, self.client_scope());
+        match result {
+            Ok(token) => {
+                self.mcp_info = self.backend.get_mcp_info();
+                let template = if stdio {
+                    &self.mcp_info.stdio_config_json
+                } else {
+                    &self.mcp_info.http_config_json
+                };
+                self.copy_str(
+                    template.replace("<client-token>", &token),
+                    "已复制新客户端的专属配置，请妥善保管",
+                    cx,
+                );
+            }
+            Err(_) => self.show_toast("无法创建授权，请检查所选目录和本机存储", false, cx),
+        }
+        cx.notify();
+    }
+
     pub(super) fn render_settings_modal(
         &self,
         tab: SettingsTab,
@@ -76,7 +108,7 @@ impl MyNoteApp {
                             .hover(|h| h.bg(t::hover_subtle()).text_color(t::fg()))
                     })
                     .text_size(px(13.))
-                    .cursor_pointer()
+                    .pressable()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.overlay != ActiveOverlay::Settings(target) {
                             this.recording_shortcut = None;
@@ -241,7 +273,7 @@ impl MyNoteApp {
                                     })
                                     .active(|a| a.bg(t::bg4()))
                                     .text_size(px(11.5))
-                                    .cursor_pointer()
+                                    .pressable()
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.start_recording_shortcut(field, window, cx);
                                     }))
@@ -518,19 +550,24 @@ impl MyNoteApp {
                     .into_any_element()
             }
             SettingsTab::Mcp => {
-                let stdio_json = self.mcp_info.stdio_config_json.clone();
-                let stdio_cp = stdio_json.clone();
-                let http_json = self.mcp_info.http_config_json.clone();
-                let http_cp = http_json.clone();
-                let http_json = if self.config.api_token.is_empty() {
-                    http_json
-                } else {
-                    http_json.replace(&self.config.api_token, "••••••••")
-                };
-                v_flex()
-                    .w_full()
-                    .min_w(px(0.))
-                    .gap(px(12.))
+                let stdio_json=self.mcp_info.stdio_config_json.clone();
+                let http_json=self.mcp_info.http_config_json.clone();
+                let scope=self.client_scope().unwrap_or_else(||"当前笔记库的全部目录".into());
+                let mut clients=v_flex().gap(px(6.)).child(section_h3(&format!("新客户端授权范围 · {scope}")))
+                    .child(section_hint("从左侧文件夹进入设置可限制访问范围。每次授权都会生成独立凭据，普通库离线访问也会检查授权。"));
+                for (index,(id,caption)) in self.mcp_info.clients.iter().enumerate(){
+                    let id=id.clone();
+                    clients=clients.child(h_flex().items_center().justify_between()
+                        .child(section_hint(caption))
+                        .child(action_btn(("revoke-mcp",index),"撤销",false).on_click(cx.listener(move |this,_,_,cx|{
+                            let result=this.backend.vault.read().unwrap().revoke_mcp(&id);
+                            if result.is_ok(){
+                                this.mcp_info=this.backend.get_mcp_info();
+                                this.show_toast("已撤销该客户端授权",false,cx);
+                            }else{this.show_toast("撤销失败，请重试",false,cx);}
+                        }))));
+                }
+                v_flex().w_full().min_w(px(0.)).gap(px(12.)).child(clients)
                     .child(
                         v_flex()
                             .w_full()
@@ -614,9 +651,9 @@ impl MyNoteApp {
                                     .min_w(px(0.))
                                     .child(section_h3(if self.config.secure {"Stdio MCP（需要打开桌面端和本地 API）"}else{"Stdio MCP（无需打开桌面端）"})),
                             )
-                            .child(action_btn("cp-mcp-stdio", "复制配置", false).on_click(
+                            .child(action_btn("cp-mcp-stdio", "授权并复制配置", false).on_click(
                                 cx.listener(move |this, _, _, cx| {
-                                    this.copy_str(stdio_cp.clone(), "Stdio MCP 配置已复制", cx);
+                                    this.copy_client_config(true,cx);
                                 }),
                             )),
                     )
@@ -634,9 +671,9 @@ impl MyNoteApp {
                                     .min_w(px(0.))
                                     .child(section_h3("方式二：Streamable HTTP MCP（桌面端实时联动）")),
                             )
-                            .child(action_btn("cp-mcp-http", "复制配置", false).on_click(
+                            .child(action_btn("cp-mcp-http", "授权并复制配置", false).on_click(
                                 cx.listener(move |this, _, _, cx| {
-                                    this.copy_str(http_cp.clone(), "HTTP MCP 配置已复制", cx);
+                                    this.copy_client_config(false,cx);
                                 }),
                             )),
                     )
@@ -700,7 +737,7 @@ impl MyNoteApp {
                             .text_color(t::fg3())
                             .hover(|s| s.bg(t::bg3()).text_color(t::fg()))
                             .active(|a| a.bg(t::bg4()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_overlay(cx);
                             }))

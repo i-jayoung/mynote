@@ -123,6 +123,56 @@ pub fn code_box(text: String) -> impl IntoElement {
         .child(text)
 }
 
+/// Paint pointer feedback in a layer that never changes the parent's measurements.
+/// The local state lives only as long as this particular control is mounted.
+#[derive(IntoElement)]
+struct PointerFeedback;
+
+impl RenderOnce for PointerFeedback {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        use gpui::{AnimationExt, MouseButton, SpringAnimation, SpringConfig};
+        let state = window.use_state(cx, |_, _| 0_u8);
+        let target = *state.read(cx);
+        let set = move |value: u8, cx: &mut App| {
+            if *state.read(cx) != value {
+                state.update(cx, |current, cx| {
+                    *current = value;
+                    cx.notify();
+                });
+            }
+        };
+        let hover = set.clone();
+        let press = set.clone();
+        let cancel = set.clone();
+        div()
+            .id("pointer-feedback")
+            .absolute()
+            .inset_0()
+            .rounded(px(5.))
+            .on_hover(move |over, _, cx| hover(u8::from(*over), cx))
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| press(2, cx))
+            .on_mouse_up(MouseButton::Left, move |_, _, cx| set(1, cx))
+            .when(target == 2, |layer| layer.on_mouse_up_out(MouseButton::Left, move |_, _, cx| cancel(0, cx)))
+            .with_spring(
+                "pointer-light",
+                SpringAnimation::new(SpringConfig::new(1350., 72., 1.))
+                    .to(px(target as f32))
+                    .with_epsilon(0.012),
+                |layer, level| layer.bg(t::fg().opacity(f32::from(level).clamp(0., 2.) * 0.05)),
+            )
+    }
+}
+
+pub(super) trait Pressable {
+    fn pressable(self) -> Self;
+}
+
+impl Pressable for Stateful<gpui::Div> {
+    fn pressable(self) -> Self {
+        self.cursor_pointer().child(PointerFeedback)
+    }
+}
+
 pub fn action_btn(id: impl Into<gpui::ElementId>, label: &'static str, primary: bool) -> Stateful<gpui::Div> {
     div()
         .id(id)
@@ -147,7 +197,7 @@ pub fn action_btn(id: impl Into<gpui::ElementId>, label: &'static str, primary: 
                 .hover(|h| h.bg(t::bg4()).border_color(t::fg3()))
                 .active(|a| a.bg(t::bg2()))
         })
-        .cursor_pointer()
+        .pressable()
         .child(label)
 }
 

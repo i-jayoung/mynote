@@ -1,5 +1,6 @@
 //! Floating right-click context menus (notes, folders, tags) and folder dropdown picker.
 
+use super::helpers::Pressable as _;
 use super::helpers::ease_out_cubic;
 use super::state::{ContextMenuKind, CryptoDialogMode, FolderDialogMode, TagDialogMode};
 use super::MyNoteApp;
@@ -72,7 +73,7 @@ impl MyNoteApp {
                             .text_color(t::teal())
                             .hover(|s| s.bg(t::teal_bg()))
                             .active(|a| a.bg(t::teal_bg_hover()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.context_menu = None;
                                 this.restore_trash_note(&id_restore, window, cx);
@@ -92,7 +93,7 @@ impl MyNoteApp {
                             .text_color(t::red())
                             .hover(|s| s.bg(t::red_bg()))
                             .active(|a| a.bg(t::red_bg_hover()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.request_purge_note(id_del.clone(), title_del.clone(), cx);
                             }))
@@ -123,7 +124,7 @@ impl MyNoteApp {
                             .text_color(t::fg())
                             .hover(|s| s.bg(t::bg3()))
                             .active(|a| a.bg(t::bg4()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.context_menu = None;
                                 this.select_note(Some(id_open.clone()), window, cx);
@@ -144,7 +145,7 @@ impl MyNoteApp {
                             .text_color(t::fg())
                             .hover(|s| s.bg(t::bg3()))
                             .active(|a| a.bg(t::bg4()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.context_menu = None;
                                 this.toggle_pin_by_id(&id_pin, cx);
@@ -165,7 +166,7 @@ impl MyNoteApp {
                             .text_color(t::fg())
                             .hover(|s| s.bg(t::bg3()))
                             .active(|a| a.bg(t::bg4()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.context_menu = None;
                                 this.open_note_desktop_card(id_desk.clone(), cx);
@@ -192,7 +193,7 @@ impl MyNoteApp {
                                 .text_color(t::fg2())
                                 .hover(|s| s.bg(t::bg3()).text_color(t::fg()))
                                 .active(|a| a.bg(t::bg4()))
-                                .cursor_pointer()
+                                .pressable()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.context_menu = None;
                                     this.toggle_note_desktop_card(id_desk_close.clone(), cx);
@@ -218,7 +219,7 @@ impl MyNoteApp {
                                 .text_color(t::fg())
                                 .hover(|s| s.bg(t::bg3()))
                                 .active(|a| a.bg(t::bg4()))
-                                .cursor_pointer()
+                                .pressable()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_crypto_dialog(
                                         CryptoDialogMode::Encrypt {
@@ -249,7 +250,7 @@ impl MyNoteApp {
                                     .text_color(t::amber())
                                     .hover(|s| s.bg(t::amber_bg()))
                                     .active(|a| a.bg(t::amber_bg_hover()))
-                                    .cursor_pointer()
+                                    .pressable()
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.context_menu = None;
                                         this.lock_note(&id_lock, window, cx);
@@ -276,7 +277,7 @@ impl MyNoteApp {
                                     .text_color(t::teal())
                                     .hover(|s| s.bg(t::teal_bg()))
                                     .active(|a| a.bg(t::teal_bg_hover()))
-                                    .cursor_pointer()
+                                    .pressable()
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.context_menu = None;
                                         this.select_note(Some(id_unlock.clone()), window, cx);
@@ -304,7 +305,7 @@ impl MyNoteApp {
                                 .text_color(t::fg())
                                 .hover(|s| s.bg(t::bg3()))
                                 .active(|a| a.bg(t::bg4()))
-                                .cursor_pointer()
+                                .pressable()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_crypto_dialog(
                                         CryptoDialogMode::ChangePassword {
@@ -337,7 +338,7 @@ impl MyNoteApp {
                                 .text_color(t::fg2())
                                 .hover(|s| s.bg(t::bg3()).text_color(t::fg()))
                                 .active(|a| a.bg(t::bg4()))
-                                .cursor_pointer()
+                                .pressable()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_crypto_dialog(
                                         CryptoDialogMode::DecryptRemove {
@@ -370,7 +371,7 @@ impl MyNoteApp {
                                 .text_color(t::fg())
                                 .hover(|s| s.bg(t::bg3()))
                                 .active(|a| a.bg(t::bg4()))
-                                .cursor_pointer()
+                                .pressable()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.context_menu = None;
                                     this.copy_str(fp_copy.clone(), "文件路径已复制", cx);
@@ -391,7 +392,7 @@ impl MyNoteApp {
                                 .text_color(t::fg())
                                 .hover(|s| s.bg(t::bg3()))
                                 .active(|a| a.bg(t::bg4()))
-                                .cursor_pointer()
+                                .pressable()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.context_menu = None;
                                     open_in_explorer(&fp_open);
@@ -433,7 +434,7 @@ impl MyNoteApp {
                                 .text_color(t::fg2())
                                 .hover(|s| s.bg(t::bg3()).text_color(t::fg()))
                                 .active(|a| a.bg(t::bg4()).text_color(t::fg()))
-                                .cursor_pointer()
+                                .pressable()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.context_menu = None;
                                     this.move_note_to_folder(&nid, target_f.clone(), cx);
@@ -498,7 +499,7 @@ impl MyNoteApp {
                             .text_color(t::red())
                             .hover(|s| s.bg(t::red_bg()))
                             .active(|a| a.bg(t::red_bg_hover()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.request_delete_note(id_del.clone(), title_del.clone(), cx);
                             }))
@@ -526,7 +527,7 @@ impl MyNoteApp {
                         .text_size(px(12.5))
                         .text_color(t::fg())
                         .hover(|s| s.bg(t::bg3()))
-                        .cursor_pointer()
+                        .pressable()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.context_menu = None;
                             this.create_new_note(None, None, Some(p_note.clone()), window, cx);
@@ -546,7 +547,7 @@ impl MyNoteApp {
                         .text_size(px(12.5))
                         .text_color(t::fg())
                         .hover(|s| s.bg(t::bg3()))
-                        .cursor_pointer()
+                        .pressable()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.context_menu = None;
                             this.open_folder_dialog(
@@ -571,7 +572,7 @@ impl MyNoteApp {
                         .text_color(t::fg2())
                         .hover(|s| s.bg(t::bg3()).text_color(t::fg()))
                         .active(|a| a.bg(t::bg4()).text_color(t::fg()))
-                        .cursor_pointer()
+                        .pressable()
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.context_menu = None;
                             this.open_folder_dialog(
@@ -596,7 +597,7 @@ impl MyNoteApp {
                         .text_size(px(12.5))
                         .text_color(t::fg())
                         .hover(|s| s.bg(t::bg3()))
-                        .cursor_pointer()
+                        .pressable()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.context_menu = None;
                             this.open_folder_dialog(
@@ -628,7 +629,7 @@ impl MyNoteApp {
                             .text_color(t::red())
                             .hover(|s| s.bg(t::red_bg()))
                             .active(|a| a.bg(t::red_bg_hover()))
-                            .cursor_pointer()
+                            .pressable()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.request_delete_folder(p_del.clone(), cx);
                             }))
@@ -650,7 +651,7 @@ impl MyNoteApp {
                         .text_size(px(12.5))
                         .text_color(t::fg())
                         .hover(|s| s.bg(t::bg3()))
-                        .cursor_pointer()
+                        .pressable()
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.context_menu = None;
                             this.open_folder_dialog(
@@ -678,7 +679,7 @@ impl MyNoteApp {
                         .text_size(px(12.5))
                         .text_color(t::fg())
                         .hover(|s| s.bg(t::bg3()))
-                        .cursor_pointer()
+                        .pressable()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.context_menu = None;
                             this.open_tag_dialog(
@@ -709,7 +710,7 @@ impl MyNoteApp {
                         .text_size(px(12.5))
                         .text_color(t::red())
                         .hover(|s| s.bg(t::red_bg()))
-                        .cursor_pointer()
+                        .pressable()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.request_delete_tag(t_del.clone(), cx);
                         }))
@@ -884,7 +885,7 @@ impl MyNoteApp {
                             .active(|a| a.bg(t::bg4()).text_color(t::fg()))
                     })
                     .text_size(px(12.5))
-                    .cursor_pointer()
+                    .pressable()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_folder_dropdown(cx);
                         this.move_active_to_folder(target_f.clone(), cx);
@@ -987,7 +988,7 @@ impl MyNoteApp {
                                         .text_color(t::amber())
                                         .hover(|s| s.bg(t::amber_bg()))
                                         .active(|a| a.bg(t::amber_bg_hover()))
-                                        .cursor_pointer()
+                                        .pressable()
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.folder_dropdown = None;
                                             this.open_folder_dialog(

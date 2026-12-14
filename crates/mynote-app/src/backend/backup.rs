@@ -15,7 +15,13 @@ use std::{
 pub enum Job {
     Test,
     List,
-    Backup { manual: bool },
+    Backup {
+        manual: bool,
+    },
+    Preview {
+        source: Box<Job>,
+        pick: Option<(String, String)>,
+    },
     Restore(String),
     Import(PathBuf),
     Delete(String),
@@ -23,12 +29,16 @@ pub enum Job {
 
 impl Job {
     pub fn restoring(&self) -> bool {
-        matches!(self, Self::Restore(_) | Self::Import(_))
+        matches!(
+            self,
+            Self::Restore(_) | Self::Import(_) | Self::Preview { pick: Some(_), .. }
+        )
     }
     pub fn label(&self) -> &'static str {
         match self {
             Self::Test => "正在测试连接…",
             Self::List => "正在读取快照…",
+            Self::Preview { .. } => "正在校验快照内容…",
             Self::Backup { .. } => "正在备份…",
             Self::Restore(_) | Self::Import(_) => "正在校验并恢复笔记，请稍候…",
             Self::Delete(_) => "正在删除快照…",
@@ -42,6 +52,8 @@ pub struct Outcome {
     pub history: Option<Vec<RemoteBackupItem>>,
     pub snapshot: Option<(i64, String)>,
     pub restored: bool,
+    pub preview: Option<(Job, String, Vec<mynote_core::NoteSummary>)>,
+    pub recovered: Option<String>,
 }
 
 pub fn due(cfg: &BackupConfig, now: i64, checked: Option<i64>) -> bool {
@@ -88,6 +100,24 @@ impl AppBackend {
         let config = self.config.read().unwrap().clone();
         let cloud = cfg.provider == BackupProviderKind::Cloud;
         let encrypted = config.secure || cloud || config.encrypted_backup;
+        let owner = if cloud {
+            None
+        } else if config.secure {
+            Some(mynote_core::secure_vault::header(&root)?.id)
+        } else {
+            mynote_sync::engine::plain_header(&root)
+                .ok()
+                .map(|header| header.id)
+        };
+        let visible =
+            |name: &str| mynote_core::backup::belongs_to_vault(name, &root, owner.as_deref());
+        let source = match &job {
+            Job::Preview { source, .. } => source.as_ref(),
+            other => other,
+        };
+        if !cloud && let Job::Delete(name) | Job::Restore(name) = source {
+            anyhow::ensure!(visible(name)?, "该备份不属于当前库");
+        }
         let provider = || -> Result<Box<dyn BackupProvider>> {
             if cloud {
                 Ok(Box::new(CloudVault::connect(
@@ -106,7 +136,11 @@ impl AppBackend {
                 out.message = "快照已删除".into();
             }
             Job::Test => out.message = test_backup_connection(&cfg, &root)?,
-            Job::List => out.history = Some(list_remote_backups(&cfg)?),
+            Job::List => {
+                let mut items = list_remote_backups(&cfg)?;
+                items.retain(|item| visible(&item.name).unwrap_or(false));
+                out.history = Some(items);
+            }
             Job::Backup { manual } => match if encrypted {
                 let pkg = {
                     let v = self.vault.read().unwrap();
@@ -148,6 +182,54 @@ impl AppBackend {
             Job::Delete(name) => {
                 delete_remote_backup(&cfg, &name)?;
                 out.message = "已删除快照".into();
+            }
+            Job::Preview { source, pick } => {
+                let bytes = match source.as_ref() {
+                    Job::Import(path) => std::fs::read(path)?,
+                    Job::Restore(name) => provider()?.download(name)?,
+                    _ => anyhow::bail!("快照来源无效"),
+                };
+                let fingerprint = mynote_sync::protocol::digest(&bytes);
+                if let Some((_, expected)) = &pick {
+                    anyhow::ensure!(expected == &fingerprint, "快照已变化，请重新预览");
+                }
+                let mut notes = Vec::new();
+                let mut selected = None;
+                let vault = self.vault.read().unwrap();
+                anyhow::ensure!(vault.root() == root && !vault.locked(), "笔记库已变化");
+                let mut visit = |path: &str, raw: &str| -> Result<()> {
+                    if let Some((target, _)) = &pick {
+                        if target == path {
+                            selected = Some((path.to_owned(), raw.to_owned()));
+                        }
+                    } else {
+                        let note = vault.backup_note(path, raw)?;
+                        notes.push(mynote_core::NoteSummary::from(&note));
+                    }
+                    Ok(())
+                };
+                if bytes.starts_with(b"MyNoteBackup") {
+                    let tree = with_keys(&vault, |keys| snapshot::decrypt(&bytes, keys))?;
+                    for (path, content) in tree {
+                        if mynote_core::backup::is_note_path(&path)
+                            && let Some(data) = content
+                        {
+                            visit(&path, std::str::from_utf8(&data)?)?;
+                        }
+                    }
+                } else {
+                    anyhow::ensure!(!vault.secure(), "安全库禁止导入明文 ZIP");
+                    mynote_core::backup::verified_notes(&bytes, visit)?;
+                }
+                if pick.is_some() {
+                    let (path, raw) = selected.context("找不到选中的笔记")?;
+                    let copy = vault.recover_copy(&path, &raw)?;
+                    out.recovered = Some(copy.id);
+                    out.message = "已恢复为独立副本，原笔记已保留".into();
+                } else {
+                    out.message = format!("已校验 {} 篇笔记，可选择一篇恢复为副本", notes.len());
+                    out.preview = Some((*source, fingerprint, notes));
+                }
             }
             Job::Restore(_) | Job::Import(_) => {
                 let bytes = match job {

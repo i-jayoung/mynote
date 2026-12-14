@@ -1,4 +1,5 @@
 //! About panel and hand-off to the existing save → sync → backup → quit path.
+use super::helpers::Pressable as _;
 use super::{
     MyNoteApp,
     helpers::{action_btn, section_h3, section_hint},
@@ -65,7 +66,7 @@ impl MyNoteApp {
                 .justify_between()
                 .border_b_1()
                 .border_color(t::line())
-                .cursor_pointer()
+                .pressable()
                 .hover(|s| s.bg(t::hover_subtle()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let result = {

@@ -4476,7 +4476,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "mynote"
-version = "0.3.13"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4520,7 +4520,7 @@ dependencies = [
 
 [[package]]
 name = "mynote-cloud"
-version = "0.3.13"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4537,7 +4537,7 @@ dependencies = [
 
 [[package]]
 name = "mynote-core"
-version = "0.3.13"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",
@@ -4553,6 +4553,7 @@ dependencies = [
  "rand 0.8.8",
  "reqwest",
  "roxmltree",
+ "rusqlite",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -4567,18 +4568,19 @@ dependencies = [
 
 [[package]]
 name = "mynote-mcp"
-version = "0.3.13"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "embed-resource",
  "mynote-core",
  "reqwest",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
 name = "mynote-sync"
-version = "0.3.13"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

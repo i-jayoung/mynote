@@ -26,7 +26,7 @@ for file in mynote mynote-mcp; do
   lipo "target/release/$file" -verify_arch "$arch"
   install -m 755 "target/release/$file" "$contents/MacOS/$file"
 done
-cp docs/{SECURITY,SYNC_PROTOCOL,CLOUD_DEPLOYMENT,VALIDATION,API_AND_MCP}.md "$contents/Resources/docs/"
+cp docs/{SECURITY,SYNC_PROTOCOL,CLOUD_DEPLOYMENT,VALIDATION,API_AND_MCP,V0.4.0}.md "$contents/Resources/docs/"
 iconutil -c icns "$stage/MyNote.iconset" -o "$contents/Resources/MyNote.icns"
 cat >"$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

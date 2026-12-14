@@ -2,7 +2,7 @@
 
 use gpui::{Pixels, Point};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EditorMode {
     Edit,
     Split,
@@ -13,6 +13,11 @@ pub enum EditorMode {
 pub enum ActiveOverlay {
     None,
     Palette,
+    History,
+    Reviews,
+    Table,
+    Assets,
+    Batch,
     QuickCapture,
     FolderDialog { mode: FolderDialogMode },
     TagDialog { mode: TagDialogMode },
@@ -38,6 +43,7 @@ pub enum ShortcutField {
     EncryptNote,
     NextNote,
     PrevNote,
+    Workspace(usize),
 }
 
 impl ShortcutField {
@@ -55,6 +61,26 @@ impl ShortcutField {
             Self::EncryptNote => "加密 / 锁定当前笔记",
             Self::NextNote => "下一条笔记",
             Self::PrevNote => "上一条笔记",
+            Self::Workspace(index) => [
+                "新标签页",
+                "关闭当前标签",
+                "恢复关闭的标签",
+                "下一标签页",
+                "上一标签页",
+                "最近访问",
+                "后退",
+                "前进",
+                "新标签打开搜索结果",
+                "切换到第 1 个标签",
+                "切换到第 2 个标签",
+                "切换到第 3 个标签",
+                "切换到第 4 个标签",
+                "切换到第 5 个标签",
+                "切换到第 6 个标签",
+                "切换到第 7 个标签",
+                "切换到第 8 个标签",
+                "最后一个标签",
+            ][*index],
         }
     }
 
@@ -62,7 +88,7 @@ impl ShortcutField {
         matches!(self, Self::QuickCapture | Self::DesktopCard | Self::ToggleWindow)
     }
 
-    pub fn all() -> [ShortcutField; 12] {
+    pub fn all() -> [ShortcutField; 30] {
         [
             Self::NewNote,
             Self::QuickCapture,
@@ -76,6 +102,24 @@ impl ShortcutField {
             Self::SaveNow,
             Self::EncryptNote,
             Self::OpenSettings,
+            Self::Workspace(0),
+            Self::Workspace(1),
+            Self::Workspace(2),
+            Self::Workspace(3),
+            Self::Workspace(4),
+            Self::Workspace(5),
+            Self::Workspace(6),
+            Self::Workspace(7),
+            Self::Workspace(8),
+            Self::Workspace(9),
+            Self::Workspace(10),
+            Self::Workspace(11),
+            Self::Workspace(12),
+            Self::Workspace(13),
+            Self::Workspace(14),
+            Self::Workspace(15),
+            Self::Workspace(16),
+            Self::Workspace(17),
         ]
     }
 }
@@ -103,6 +147,7 @@ pub enum DeleteTarget {
     Note { id: String, title: String },
     PurgeNote { id: String, title: String },
     EmptyTrash(usize),
+    Batch(Vec<String>),
     Folder(String),
     Tag(String),
 }

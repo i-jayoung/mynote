@@ -50,6 +50,7 @@ Source: "..\docs\API_AND_MCP.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\docs\SYNC_PROTOCOL.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\docs\CLOUD_DEPLOYMENT.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\docs\VALIDATION.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\docs\V0.4.0.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\MyNote"; Filename: "{app}\mynote.exe"; WorkingDir: "{app}"

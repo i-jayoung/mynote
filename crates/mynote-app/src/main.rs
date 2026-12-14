@@ -30,7 +30,14 @@ gpui_kit_assets::icon_assets!(
         PinOff,
         ArrowRightToLine,
         GripVertical,
-        ExternalLink
+        ExternalLink,
+        Clock,
+        Calendar,
+        ChevronLeft,
+        ChevronRight,
+        ChevronDown,
+        X,
+        Plus
     ]
 );
 
@@ -68,6 +75,7 @@ impl AssetSource for AppAssets {
 fn main() {
     let backend = AppBackend::start().expect("Failed to start MyNote backend");
 
+    let startup = ui::StartupCatalog::start(&backend);
     let app = markdown_font::application()
         .with_assets(AppAssets)
         .with_http_client(std::sync::Arc::new(
@@ -140,27 +148,28 @@ fn main() {
                 disabled: false,
             }]);
 
-            let bounds = Bounds::centered(None, size(px(1240.), px(800.)), cx);
-            let mut titlebar = TitleBar::title_bar_options();
-            titlebar.title = Some("MyNote".into());
-            titlebar.appears_transparent = true;
-            #[cfg(target_os = "macos")]
-            {
-                // Vertically center native macOS traffic lights inside the 38px custom titlebar.
-                titlebar.traffic_light_position = Some(point(px(12.), px(13.)));
-            }
-            let opts = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(titlebar),
-                ..Default::default()
-            };
+        let bounds = ui::initial_bounds(cx)
+            .unwrap_or_else(|| Bounds::centered(None, size(px(1240.), px(800.)), cx));
+        let mut titlebar = TitleBar::title_bar_options();
+        titlebar.title = Some("MyNote".into());
+        titlebar.appears_transparent = true;
+        #[cfg(target_os = "macos")]
+        {
+            // Vertically center native macOS traffic lights inside the 38px custom titlebar.
+            titlebar.traffic_light_position = Some(point(px(12.), px(13.)));
+        }
+        let opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(titlebar),
+            ..Default::default()
+        };
 
             let backend_clone = backend.clone();
             cx.open_window(opts, move |window, cx| {
                 window.set_window_title("MyNote");
                 register_main_window(window);
                 apply_window_branding();
-                let view = cx.new(|cx| MyNoteApp::new(backend_clone, window, cx));
+                let view = cx.new(|cx| MyNoteApp::with_catalog(backend_clone, startup, window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             })
             .detach();
@@ -183,6 +192,13 @@ mod tests {
             IconName::ArrowRightToLine,
             IconName::GripVertical,
             IconName::ExternalLink,
+            IconName::Clock,
+            IconName::Calendar,
+            IconName::ChevronLeft,
+            IconName::ChevronRight,
+            IconName::ChevronDown,
+            IconName::X,
+            IconName::Plus,
         ] {
             let p = icon.path();
             let bytes = AppAssets

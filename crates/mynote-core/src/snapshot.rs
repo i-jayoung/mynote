@@ -164,6 +164,11 @@ pub fn upload(
     }
     let now = Local::now();
     let name = format!("mynote-backup-{}.mnbak", now.format("%Y%m%d-%H%M%S-%9f"));
+    let name = if cfg.provider == crate::BackupProviderKind::Cloud {
+        name
+    } else {
+        crate::backup::scoped_name(&name, &split(&data)?.0.id)?
+    };
     provider.upload(&name, &data)?;
     let prune = provider.prune(cfg.keep_count, &name);
     Ok(BackupRunResult::Completed {

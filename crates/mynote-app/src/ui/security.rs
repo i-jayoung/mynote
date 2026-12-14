@@ -1,3 +1,4 @@
+use super::helpers::Pressable as _;
 use super::{
     MyNoteApp,
     editor::SmoothCaretOverlay,
@@ -273,6 +274,12 @@ impl MyNoteApp {
             if self.saving {
                 return;
             }
+            if matches!(
+                cmd,
+                Cmd::Switch | Cmd::RestoreCopy(_) | Cmd::Login | Cmd::Logout
+            ) {
+                self.checkpoint_workspace(true, cx);
+            }
             if matches!(cmd, Cmd::Switch | Cmd::RestoreCopy(_) | Cmd::Login | Cmd::Logout)
                 && !self.flush_desktop_cards(cx)
             {
@@ -395,6 +402,8 @@ impl MyNoteApp {
         if !self.config.secure || self.guard.locked {
             return;
         }
+        self.checkpoint_workspace(true, cx);
+        self.search = Default::default();
         self.backend.vault.read().unwrap().lock();
         self.backend.vault_signal("vault_locked");
         self.backend.api_log.write().unwrap().clear();
@@ -537,7 +546,12 @@ impl MyNoteApp {
                                     cx,
                                 );
                                 self.refresh_vault_data(cx);
-                                if !self.saving && self.save_inflight.is_none() {
+                                if unlocked && !result.switched && !self.saving {
+                                    self.restore_workspace(window, cx);
+                                } else if !self.saving
+                                    && self.save_inflight.is_none()
+                                    && self.active_note.is_some()
+                                {
                                     let id = self.active_note.as_ref().map(|n| n.id.clone());
                                     let pool = if self.is_trash_view() {
                                         &self.trash_notes
@@ -568,7 +582,7 @@ impl MyNoteApp {
                                         _ => true,
                                     };
                                     if need_reload {
-                                        self.select_note(target, window, cx);
+                                        self.passive_select(target, window, cx);
                                     }
                                 }
                             }
@@ -853,7 +867,7 @@ impl MyNoteApp {
                 .text_color(if selected { t::fg() } else { t::fg2() })
                 .when(selected, |s| s.border_1().border_color(t::line2()))
                 .when(!selected, |s| s.hover(|h| h.bg(t::bg3()).text_color(t::fg())))
-                .cursor_pointer()
+                .pressable()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.guard.menu = if this.guard.menu == key { "" } else { key };
                     this.modal_focus_pending = true;
@@ -1008,7 +1022,7 @@ impl MyNoteApp {
                                                 .text_color(t::red())
                                         })
                                         .active(|a| a.bg(t::red_bg_hover()))
-                                        .cursor_pointer()
+                                        .pressable()
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.dispatch_security(Cmd::Logout, window, cx)
                                         }))
@@ -1341,7 +1355,7 @@ impl MyNoteApp {
                                     .text_size(px(12.))
                                     .text_color(t::fg2())
                                     .hover(|s| s.bg(t::bg4()).text_color(t::fg()))
-                                    .cursor_pointer()
+                                    .pressable()
                                     .on_click(cx.listener(|this, _, w, cx| {
                                         this.dispatch_security(Cmd::Devices, w, cx)
                                     }))
@@ -1363,7 +1377,7 @@ impl MyNoteApp {
                                             s.bg(t::red_bg_hover())
                                                 .border_color(t::red().opacity(0.55))
                                         })
-                                        .cursor_pointer()
+                                        .pressable()
                                         .on_click(cx.listener(|this, _, w, cx| {
                                             this.dispatch_security(
                                                 Cmd::Revoke("others".into()),
@@ -1518,7 +1532,7 @@ impl MyNoteApp {
                                             .text_color(t::red())
                                     })
                                     .active(|a| a.bg(t::red_bg_hover()))
-                                    .cursor_pointer()
+                                    .pressable()
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         this.dispatch_security(Cmd::Revoke(id.clone()), w, cx)
                                     }))

@@ -1,5 +1,6 @@
 //! Middle note list column with real-time filter, native scrollbar, animations, and right-click trigger.
 
+use super::helpers::Pressable as _;
 use super::helpers::{ease_out_cubic, fmt_rel_time};
 use super::state::ContextMenuKind;
 use super::MyNoteApp;
@@ -24,6 +25,7 @@ const STRIDE: f32 = CARD_HEIGHT + GAP;
 pub(super) struct ListFollow {
     scroll: ScrollHandle,
     last: Option<Selection>,
+    viewport: (f32, f32),
     motion: Option<Reorder>,
 }
 
@@ -96,6 +98,14 @@ impl Reorder {
 }
 
 impl ListFollow {
+    pub(super) fn viewport_changed(&self) -> bool {
+        self.viewport
+            != (
+                self.scroll.offset().y.into(),
+                self.scroll.bounds().size.height.into(),
+            )
+    }
+
     pub(super) fn reset(&mut self) {
         self.last = None;
         self.motion = None;
@@ -147,10 +157,20 @@ impl MyNoteApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let list = self.filtered_notes(cx);
+        let mut follow = std::mem::take(&mut self.note_list_follow);
+        let tasks = self.view == "tasks";
+        let list = if tasks {
+            Vec::new()
+        } else {
+            self.filtered_notes(cx)
+        };
         let active_id = self.active_note.as_ref().map(|n| n.id.clone());
         let count_label = if list.is_empty() {
-            String::new()
+            if self.catalog_job.is_some() {
+                "正在索引…".to_string()
+            } else {
+                String::new()
+            }
         } else {
             format!("{} 篇", list.len())
         };
@@ -159,7 +179,7 @@ impl MyNoteApp {
             .as_deref()
             .and_then(|aid| list.iter().position(|n| n.id == aid));
 
-        let frame = self.note_list_follow.update(
+        let frame = follow.update(
             active_idx.map(|index| Selection {
                 id: list[index].id.clone(),
                 view: self.view_switch_seq,
@@ -185,7 +205,9 @@ impl MyNoteApp {
             })
             .unwrap_or_else(t::amber);
 
-        let sliding_indicator: Option<AnyElement> = active_idx.map(|curr| {
+        let recent = self.view == "recent";
+        let frame = frame.filter(|_| !recent);
+        let sliding_indicator: Option<AnyElement> = active_idx.filter(|_| !recent).map(|curr| {
             let to_y = curr as f32 * STRIDE;
             let indicator = div()
                 .absolute()
@@ -224,21 +246,26 @@ impl MyNoteApp {
             (sliding_indicator, None)
         };
         // Keep the scroll extent stable without laying out every off-screen card each frame.
-        let scroll = &self.note_list_follow.scroll;
-        let visible = if frame.is_some() {
+        let scroll = &follow.scroll;
+        follow.viewport = (scroll.offset().y.into(), scroll.bounds().size.height.into());
+        let visible = if !recent && scroll.bounds().size.height > px(0.) {
             let top = f32::from(-scroll.offset().y);
             let bottom = top + f32::from(scroll.bounds().size.height);
             let start = ((top / STRIDE) as usize).saturating_sub(2).min(list.len());
             let end = ((bottom / STRIDE).ceil() as usize + 2).min(list.len());
-            start..end
-        } else {
+            start.min(end)..end
+        } else if recent {
             0..list.len()
+        } else {
+            0..list.len().min(25)
         };
         let mut moving_card = None;
         let items: Vec<AnyElement> = list
             .iter()
             .enumerate()
-            .filter(|(idx, _)| visible.contains(idx) || Some(*idx) == active_idx)
+            .filter(|(idx, _)| {
+                visible.contains(idx) || (frame.is_some() && Some(*idx) == active_idx)
+            })
             .filter_map(|(idx, n)| {
                 let id = n.id.clone();
                 let is_active = active_id.as_deref() == Some(n.id.as_str());
@@ -255,6 +282,11 @@ impl MyNoteApp {
                     !self.is_trash_view() && self.backend.is_note_on_desktop(&n.id);
                 let show_pin_btn = !self.is_trash_view() && (is_active || is_on_desktop);
                 let pin_note_id = n.id.clone();
+                let middle_id = n.id.clone();
+                let remove_id = n.id.clone();
+                let visit = (self.view == "recent")
+                    .then(|| self.workspace.recent.iter().find(|visit| visit.id == n.id))
+                    .flatten();
 
                 let card = h_flex()
                     .id(("note-item", idx))
@@ -265,8 +297,12 @@ impl MyNoteApp {
                     .items_center()
                     .rounded(px(8.))
                     .overflow_hidden()
+                    .when(recent && is_active, |row| row.bg(t::bg3()))
+                    .when(self.batch.ids.contains(&n.id), |row| {
+                        row.bg(t::amber_bg()).border_1().border_color(t::amber())
+                    })
                     .when(!is_active, |s| s.hover(|h| h.bg(t::hover_subtle())))
-                    .cursor_pointer()
+                    .pressable()
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -311,13 +347,36 @@ impl MyNoteApp {
                             }),
                         )
                     })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.close_context_menu(cx);
-                        this.last_created_id = None;
-                        if this.active_note.as_ref().map(|n| n.id.as_str()) != Some(id.as_str()) {
-                            this.select_note(Some(id.clone()), window, cx);
-                        }
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_from_list(middle_id.clone(), true, window, cx);
+                        }),
+                    )
+                    .on_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            this.close_context_menu(cx);
+                            let modifiers = event.modifiers();
+                            if modifiers.shift
+                                || (if cfg!(target_os = "macos") {
+                                    modifiers.platform
+                                } else {
+                                    modifiers.control
+                                })
+                            {
+                                this.select_batch(id.clone(), modifiers.shift, cx);
+                            } else {
+                                this.batch = Default::default();
+                                this.open_from_list(
+                                    id.clone(),
+                                    event.click_count() >= 2,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    )
                     .child(
                         v_flex()
                             .flex_1()
@@ -419,7 +478,10 @@ impl MyNoteApp {
                                             .text_size(px(11.))
                                             .line_height(px(16.))
                                             .text_color(t::fg3())
-                                            .child(fmt_rel_time(n.updated))
+                                            .child(visit.map_or_else(
+                                                || fmt_rel_time(n.updated),
+                                                |visit| fmt_rel_time(visit.time),
+                                            ))
                                             .child(n.folder.clone())
                                             .when(n.source == "api", |s| {
                                                 s.child(
@@ -444,6 +506,24 @@ impl MyNoteApp {
                                                 )
                                             }),
                                     )
+                                    .when(visit.is_some(), |row| {
+                                        row.child(
+                                            div()
+                                                .id(("forget-note", idx))
+                                                .pressable()
+                                                .text_size(px(11.))
+                                                .text_color(t::fg3())
+                                                .hover(|hover| hover.text_color(t::amber()))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.workspace
+                                                        .recent
+                                                        .retain(|entry| entry.id != remove_id);
+                                                    cx.notify();
+                                                }))
+                                                .child("移除"),
+                                        )
+                                    })
                                     .when(show_pin_btn, |s| {
                                         let pin_anim_id = SharedString::from(format!(
                                             "note-desk-pin-{}-{}",
@@ -459,7 +539,7 @@ impl MyNoteApp {
                                                 .items_center()
                                                 .justify_center()
                                                 .flex_shrink_0()
-                                                .cursor_pointer()
+                                                .pressable()
                                                 .bg(if is_on_desktop {
                                                     t::amber_bg()
                                                 } else {
@@ -538,6 +618,40 @@ impl MyNoteApp {
             })
             .collect();
 
+        let items = if recent {
+            let mut grouped = Vec::new();
+            let mut last_group = None;
+            for (note, row) in list.iter().zip(items) {
+                let group = self
+                    .workspace
+                    .recent
+                    .iter()
+                    .find(|visit| visit.id == note.id)
+                    .map(|visit| visit.group());
+                if group != last_group {
+                    grouped.push(
+                        div()
+                            .pl(px(10.))
+                            .pt(px(8.))
+                            .pb(px(3.))
+                            .flex_shrink_0()
+                            .text_size(px(11.5))
+                            .text_color(t::fg3())
+                            .child(group.unwrap_or("更早"))
+                            .into_any_element(),
+                    );
+                    last_group = group;
+                }
+                grouped.push(row);
+            }
+            grouped
+        } else {
+            items
+        };
+
+        let list_len = list.len();
+        drop(list);
+        self.note_list_follow = follow;
         let list_anim_id: SharedString = format!("list-view-{}", self.view_switch_seq).into();
 
         let query_str = self.search_input.read(cx).value().to_string();
@@ -546,7 +660,7 @@ impl MyNoteApp {
         let search_anim_id: SharedString = format!("search-focus-{}", self.search_focus_seq).into();
 
         v_flex()
-            .w(px(304.))
+            .w(px(self.widths()[1]))
             .h_full()
             .flex_shrink_0()
             .bg(t::bg1())
@@ -580,6 +694,55 @@ impl MyNoteApp {
                                             .child(count_label),
                                     ),
                             )
+                            .when(self.view == "api", |row| {
+                                row.child(
+                                    div()
+                                        .id("review-proposals")
+                                        .pressable()
+                                        .text_size(px(12.))
+                                        .text_color(t::amber())
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.open_reviews(0, cx)),
+                                        )
+                                        .child("审阅提案"),
+                                )
+                            })
+                            .when(self.view == "recent", |row| {
+                                row.child(
+                                    h_flex()
+                                        .gap(px(10.))
+                                        .text_size(px(11.5))
+                                        .text_color(t::fg2())
+                                        .child(
+                                            div()
+                                                .id("toggle-recent")
+                                                .pressable()
+                                                .hover(|hover| hover.text_color(t::amber()))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.workspace.paused = !this.workspace.paused;
+                                                    this.checkpoint_workspace(true, cx);
+                                                    cx.notify();
+                                                }))
+                                                .child(if self.workspace.paused {
+                                                    "恢复记录"
+                                                } else {
+                                                    "暂停记录"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("clear-recent")
+                                                .pressable()
+                                                .hover(|hover| hover.text_color(t::red()))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.workspace.recent.clear();
+                                                    this.checkpoint_workspace(true, cx);
+                                                    cx.notify();
+                                                }))
+                                                .child("清空"),
+                                        ),
+                                )
+                            })
                             .when(self.is_trash_view() && !self.trash_notes.is_empty(), |s| {
                                 s.child(
                                     div()
@@ -592,7 +755,7 @@ impl MyNoteApp {
                                         .text_color(t::red())
                                         .hover(|h| h.bg(t::red_bg_hover()))
                                         .active(|a| a.bg(t::red()).text_color(t::fg()))
-                                        .cursor_pointer()
+                                        .pressable()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.request_empty_trash(cx);
                                         }))
@@ -658,7 +821,7 @@ impl MyNoteApp {
                                         .text_size(px(10.5))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(t::amber())
-                                        .child(format!("{}", list.len())),
+                                        .child(format!("{}", list_len)),
                                 )
                                 .child(
                                     div()
@@ -674,7 +837,7 @@ impl MyNoteApp {
                                         .text_color(t::fg2())
                                         .hover(|h| h.bg(t::red_bg()).text_color(t::red()))
                                         .active(|a| a.bg(t::red_bg_hover()))
-                                        .cursor_pointer()
+                                        .pressable()
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, window, cx| {
@@ -697,79 +860,96 @@ impl MyNoteApp {
                             ),
                     ),
             )
-            .child(
-                // Keep the track fixed to the viewport while the note cards scroll.
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .w_full()
-                    .child(
-                        div()
-                            .id("note-list-scroll")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .lock_scroll_axis()
-                            .track_scroll(&self.note_list_follow.scroll)
-                            .on_scroll(cx.listener(|this, _, _, cx| {
-                                if this.note_list_follow.motion.take().is_some() {
+            .when(!self.batch.ids.is_empty(), |panel| {
+                panel.child(self.batch_bar(cx))
+            })
+            .when(tasks, |panel| panel.child(self.task_panel(cx)))
+            .when(!tasks, |panel| {
+                panel.child(
+                    // Keep the track fixed to the viewport while the note cards scroll.
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .w_full()
+                        .child(
+                            div()
+                                .id("note-list-scroll")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .lock_scroll_axis()
+                                .track_scroll(&self.note_list_follow.scroll)
+                                .on_scroll(cx.listener(|this, _, _, cx| {
+                                    this.note_list_follow.motion = None;
                                     cx.notify();
-                                }
-                            }))
-                            .child(
-                                v_flex()
-                                    .relative()
-                                    .flex_shrink_0()
-                                    .w_full()
-                                    .gap(px(GAP))
-                                    .pl(px(8.))
-                                    .pr(px(16.))
-                                    .pt(px(visible.start as f32 * STRIDE))
-                                    .pb(px(24. + (list.len() - visible.end) as f32 * STRIDE))
-                                    .children(background)
-                                    .when(items.is_empty(), |s| {
-                                        s.child(
-                                            v_flex()
-                                                .flex_shrink_0()
-                                                .py(px(48.))
-                                                .items_center()
-                                                .gap(px(12.))
-                                                .text_color(t::fg3())
-                                                .text_size(px(12.5))
-                                                .child("这里还没有笔记")
-                                                .child(
-                                                    div()
-                                                        .id("empty-new-btn")
-                                                        .px(px(12.))
-                                                        .py(px(6.))
-                                                        .rounded(px(7.))
-                                                        .bg(t::bg3())
-                                                        .border_1()
-                                                        .border_color(t::line2())
-                                                        .text_color(t::fg())
-                                                        .hover(|h| h.bg(t::bg4()).border_color(t::fg3()))
-                                                        .active(|a| a.bg(t::bg2()))
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(|this, _, window, cx| {
-                                                            this.create_new_note(None, None, None, window, cx);
-                                                        }))
-                                                        .child("新建笔记"),
-                                                ),
-                                        )
-                                    })
-                                    .children(items)
-                                    .children(foreground)
-                                    .children(moving_card)
-                                    .with_animation(
-                                        list_anim_id,
-                                        Animation::new(Duration::from_millis(180))
-                                            .with_easing(ease_out_cubic),
-                                        |el, d| el.opacity(0.35 + 0.65 * d),
-                                    ),
-                            ),
-                    )
-                    .vertical_scrollbar(&self.note_list_follow.scroll),
-            )
+                                }))
+                                .child(
+                                    v_flex()
+                                        .relative()
+                                        .flex_shrink_0()
+                                        .w_full()
+                                        .gap(px(GAP))
+                                        .pl(px(8.))
+                                        .pr(px(16.))
+                                        .pt(px(visible.start as f32 * STRIDE))
+                                        .pb(px(24. + (list_len - visible.end) as f32 * STRIDE))
+                                        .children(background)
+                                        .when(items.is_empty(), |s| {
+                                            s.child(
+                                                v_flex()
+                                                    .flex_shrink_0()
+                                                    .py(px(48.))
+                                                    .items_center()
+                                                    .gap(px(12.))
+                                                    .text_color(t::fg3())
+                                                    .text_size(px(12.5))
+                                                    .child(if self.catalog_job.is_some() {
+                                                        "正在读取笔记…"
+                                                    } else {
+                                                        "这里还没有笔记"
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .id("empty-new-btn")
+                                                            .px(px(12.))
+                                                            .py(px(6.))
+                                                            .rounded(px(7.))
+                                                            .bg(t::bg3())
+                                                            .border_1()
+                                                            .border_color(t::line2())
+                                                            .text_color(t::fg())
+                                                            .hover(|h| {
+                                                                h.bg(t::bg4())
+                                                                    .border_color(t::fg3())
+                                                            })
+                                                            .active(|a| a.bg(t::bg2()))
+                                                            .pressable()
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.create_new_note(
+                                                                        None, None, None, window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("新建笔记"),
+                                                    ),
+                                            )
+                                        })
+                                        .children(items)
+                                        .children(foreground)
+                                        .children(moving_card)
+                                        .with_animation(
+                                            list_anim_id,
+                                            Animation::new(Duration::from_millis(180))
+                                                .with_easing(ease_out_cubic),
+                                            |el, d| el.opacity(0.35 + 0.65 * d),
+                                        ),
+                                ),
+                        )
+                        .vertical_scrollbar(&self.note_list_follow.scroll),
+                )
+            })
     }
 }
 

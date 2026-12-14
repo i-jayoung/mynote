@@ -27,7 +27,12 @@ mynote/
    │     ├─ models.rs             # Note / NoteSummary / FolderInfo / TagInfo / VaultEvent
    │     ├─ frontmatter.rs        # YAML Frontmatter 解析与序列化
    │     ├─ vault.rs              # .md 原子读写、多级文件夹 CRUD、标签全局增删改、回收站删除
-   │     └─ mcp.rs                # 共享 MCP JSON-RPC 2.0 处理器（10 Tools + Resources + Prompts）
+   │     ├─ locations.rs          # 普通库本机 SQLite 目录和路径索引
+   │     ├─ history.rs            # 本机版本与异常草稿
+   │     ├─ clients.rs            # MCP 客户端凭据校验和目录授权
+   │     ├─ review.rs             # 外部写入提案
+   │     ├─ knowledge.rs          # 任务、链接、模板与每日笔记
+   │     └─ mcp.rs                # 共享 MCP JSON-RPC 2.0 处理器
    ├─ mynote-mcp/                 # 独立 Stdio MCP Server 二进制
    │  └─ src/main.rs              # 读取 stdin/stdout JSON-RPC，无需打开桌面端即可读写笔记
    └─ mynote-app/                 # GPUI 原生桌面端
@@ -71,15 +76,17 @@ MCP (HTTP / Stdio) ┘            │
    实时刷新列表 + 弹窗提示                 推送给外部自动化脚本
 ```
 
-- **单一写入源**：桌面端 UI、本地 REST API、Streamable HTTP MCP 均通过 `AppBackend.vault` 操作同一份本地 `.md` 文件，避免状态分裂。
+- **写入协调**　桌面端、便签、本地 REST 和 HTTP MCP 共享 `AppBackend.vault`。独立 Stdio MCP 可离线打开已有普通库。各进程通过按库划分的文件锁协调笔记写入，使用预期版本检查和原子文件替换。外部编辑器不会遵守该文件锁。编辑冲突优先尝试三方合并，有歧义时另存副本。
+- **访问与修改**　工作区只在用户打开或激活笔记时更新最近访问。文件监听、后台同步、提案审批和索引刷新不记录访问。标签固定与笔记置顶分别保存。
 - **外部编辑感知**：`backend/watcher.rs` 递归监听笔记目录，外部编辑器（如 VS Code）或网盘同步修改文件后自动触发刷新。
-- **配置与数据隔离**：`AppConfig`（含 API Token）保存在系统配置目录，不写入笔记文件夹，防止 Git / 网盘同步泄露令牌。
+- **配置与数据隔离**　应用配置保存凭据引用。每库的设备目录另存工作区、目录索引、历史、客户端授权和提案。安全库用库密钥保护工作区、历史与授权记录，锁定后不读取正文。
+- **启动和搜索**　普通库在 GPUI 初始化时并行读取本机 SQLite 目录和路径缓存。核对库根路径后，恢复活动文档及其选区。后台独立打开普通库并重建内存正文、待办和引用信息。启动期间的已保存改动优先于扫描快照。常规保存只替换单篇目录和搜索记录。
 
 ---
 
 ## 3. UI 布局与性能原则
 
-- **零 WebView**：全部 UI 与 Markdown 渲染均由 GPUI 通过 DirectX GPU 原生绘制。
+- **原生绘制**　GPUI 在 Windows 和 macOS 上使用平台图形后端绘制界面与 Markdown。标签栏和普通列表只构造视口附近的条目。
 - **防挤压滚动**：所有滚动区域统一采用「外层 `overflow_y_scrollbar()` + 内层 `v_flex().w_full()` + 子项 `flex_shrink_0()`」，确保列表条目、侧边栏与弹窗在任意内容量下都不会挤压裁切。
 - **独立拖拽区**：自定义标题栏将交互控件（路径按钮、搜索框）与 `WindowControlArea::Drag` 隔离，避免 Windows 拖拽热区吞掉点击事件。
-- **防误删保护**：笔记、文件夹、全局标签的删除均经过 `ConfirmDelete` 二次确认弹窗，文件删除优先进入系统回收站（`trash` crate）。
+- **删除与恢复**　删除笔记时移入库内回收站。批量删除需确认，清理最近访问只修改本地访问记录。

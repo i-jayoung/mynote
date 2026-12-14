@@ -4,6 +4,11 @@ pub mod credentials;
 pub mod crypto;
 pub mod frontmatter;
 pub mod key_manager;
+pub mod knowledge;
+pub mod history;
+pub mod clients;
+pub mod review;
+mod locations;
 pub mod mcp;
 pub mod models;
 pub mod secure_vault;
@@ -22,7 +27,7 @@ pub use config::{
     normalize_shortcut,
 };
 pub use crypto::{decrypt_note_body, encrypt_note_body, is_encrypted_payload};
-pub use mcp::{handle_mcp_payload, handle_mcp_request};
+pub use mcp::handle_mcp_payload;
 pub use models::{
     ApiLogEntry, CreateNoteInput, FolderInfo, Note, NoteSummary, SearchFilter, TagInfo,
     UpdateNoteInput, VaultEvent,

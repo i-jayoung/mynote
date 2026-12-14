@@ -1,0 +1,514 @@
+use super::state::EditorMode;
+use chrono::{DateTime, Local};
+use mynote_core::Vault;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+// A tab keeps its visual identity when a preview is reused or reordered.
+// Session-local keys also distinguish multiple empty home tabs.
+#[derive(Clone)]
+pub(super) struct TabKey(pub usize);
+
+impl Default for TabKey {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct Tab {
+    #[serde(skip)]
+    pub key: TabKey,
+    pub id: Option<String>,
+    pub pinned: bool,
+    pub temporary: bool,
+    back: Vec<String>,
+    forward: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Position {
+    pub mode: EditorMode,
+    pub selection: std::ops::Range<usize>,
+    pub scroll: f32,
+    pub preview: f32,
+    pub outline: [bool; 2],
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Visit {
+    pub id: String,
+    pub time: i64,
+}
+
+impl Visit {
+    pub fn group(&self) -> &'static str {
+        let Some(time) = DateTime::from_timestamp_millis(self.time) else {
+            return "更早";
+        };
+        match (Local::now().date_naive() - time.with_timezone(&Local).date_naive()).num_days() {
+            ..=0 => "今天",
+            1 => "昨天",
+            2..=6 => "最近 7 天",
+            _ => "更早",
+        }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Workspace {
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub closed: Vec<Tab>,
+    pub recent: Vec<Visit>,
+    pub paused: bool,
+    pub typewriter: bool,
+    pub positions: HashMap<String, Position>,
+    pub collapsed: HashSet<String>,
+    pub widths: Option<[f32; 2]>,
+}
+
+fn push(stack: &mut Vec<String>, id: String) {
+    stack.push(id);
+    if stack.len() > 100 {
+        stack.remove(0);
+    }
+}
+
+impl Workspace {
+    pub fn id(&self) -> Option<&str> {
+        self.tabs.get(self.active)?.id.as_deref()
+    }
+
+    pub fn record(&mut self, id: &str, time: i64) {
+        if self.paused {
+            return;
+        }
+        self.recent.retain(|visit| visit.id != id);
+        self.recent.insert(
+            0,
+            Visit {
+                id: id.to_owned(),
+                time,
+            },
+        );
+        self.recent.truncate(100);
+    }
+
+    pub fn retain(&mut self, ids: &HashSet<&str>) {
+        let valid = |tab: &Tab| tab.id.as_deref().is_none_or(|id| ids.contains(id));
+        let before = self
+            .tabs
+            .iter()
+            .take(self.active)
+            .filter(|tab| valid(tab))
+            .count();
+        self.tabs.retain(valid);
+        self.closed.retain(valid);
+        for tab in self.tabs.iter_mut().chain(&mut self.closed) {
+            tab.back.retain(|id| ids.contains(id.as_str()));
+            tab.forward.retain(|id| ids.contains(id.as_str()));
+        }
+        self.active = before.min(self.tabs.len().saturating_sub(1));
+        self.recent.retain(|visit| ids.contains(visit.id.as_str()));
+        self.positions.retain(|id, _| ids.contains(id.as_str()));
+    }
+
+    pub fn home(&mut self) {
+        self.active = self.tabs.len();
+        self.tabs.push(Tab::default());
+    }
+
+    pub fn open(&mut self, id: &str, keep: bool) {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.id.as_deref() == Some(id))
+        {
+            self.active = index;
+            if keep {
+                self.promote();
+            }
+            return;
+        }
+        let previous = self.id().map(str::to_owned);
+        let preview = self.tabs.iter().position(|tab| tab.temporary);
+        let replace_home = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.id.is_none());
+        let replace = if !keep && preview.is_some() {
+            preview
+        } else if replace_home {
+            Some(self.active)
+        } else {
+            None
+        };
+        if replace.is_none() {
+            self.home();
+        }
+        self.active = replace.unwrap_or(self.active);
+        let temporary = !keep;
+        let tab = &mut self.tabs[self.active];
+        if let Some(old) = tab.id.take().or(previous) {
+            push(&mut tab.back, old);
+        }
+        tab.forward.clear();
+        tab.id = Some(id.to_owned());
+        tab.temporary = temporary;
+    }
+
+    /// An explicit link or search jump has a source even when the destination
+    /// is already open or a preview in another tab is being reused.
+    pub fn jump(&mut self, id: &str, keep: bool) {
+        let origin = self.id().filter(|old| *old != id).map(String::from);
+        if origin.is_some() {
+            self.tabs[self.active].forward.clear();
+        }
+        self.open(id, keep);
+        if let Some(origin) = origin {
+            let destination = &mut self.tabs[self.active];
+            if destination.back.last() != Some(&origin) {
+                push(&mut destination.back, origin);
+            }
+            destination.forward.clear();
+        }
+    }
+
+    pub fn promote(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.temporary = false;
+        }
+    }
+
+    pub fn can_navigate(&self, back: bool) -> bool {
+        self.tabs.get(self.active).is_some_and(|tab| {
+            if back {
+                !tab.back.is_empty()
+            } else {
+                !tab.forward.is_empty()
+            }
+        })
+    }
+
+    pub fn navigate(&mut self, back: bool, valid: impl Fn(&str) -> bool) -> bool {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return false;
+        };
+        let from = if back {
+            &mut tab.back
+        } else {
+            &mut tab.forward
+        };
+        while let Some(id) = from.pop() {
+            if !valid(&id) || Some(&id) == tab.id.as_ref() {
+                continue;
+            }
+            let previous = tab.id.clone();
+            let pinned = tab.pinned;
+            if let Some(index) = self
+                .tabs
+                .iter()
+                .position(|other| other.id.as_ref() == Some(&id))
+            {
+                self.active = index;
+                let other = &mut self.tabs[index];
+                if let Some(previous) = previous {
+                    push(
+                        if back {
+                            &mut other.forward
+                        } else {
+                            &mut other.back
+                        },
+                        previous,
+                    );
+                }
+            } else {
+                if pinned {
+                    let remaining = if back {
+                        std::mem::take(&mut self.tabs[self.active].back)
+                    } else {
+                        std::mem::take(&mut self.tabs[self.active].forward)
+                    };
+                    self.home();
+                    let target = &mut self.tabs[self.active];
+                    if back {
+                        target.back = remaining;
+                    } else {
+                        target.forward = remaining;
+                    }
+                }
+                let tab = &mut self.tabs[self.active];
+                if let Some(previous) = previous {
+                    push(
+                        if back {
+                            &mut tab.forward
+                        } else {
+                            &mut tab.back
+                        },
+                        previous,
+                    );
+                }
+                tab.id = Some(id);
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn close(&mut self, index: usize) {
+        if self.tabs.get(index).is_none_or(|tab| tab.pinned) {
+            return;
+        }
+        let tab = self.tabs.remove(index);
+        if tab.id.is_some() {
+            self.closed.push(tab);
+            if self.closed.len() > 20 {
+                self.closed.remove(0);
+            }
+        }
+        if index < self.active || self.active >= self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+    }
+
+    pub fn reopen(&mut self) {
+        if let Some(mut tab) = self.closed.pop() {
+            if let Some(index) = self.tabs.iter().position(|other| other.id == tab.id) {
+                self.active = index;
+                self.promote();
+            } else {
+                tab.temporary = false;
+                self.active = self.tabs.len();
+                self.tabs.push(tab);
+            }
+        }
+    }
+
+    pub fn pin(&mut self, index: usize) {
+        if self.tabs.get(index).is_none_or(|tab| tab.id.is_none()) {
+            return;
+        }
+        let target = self.tabs.iter().filter(|tab| tab.pinned).count();
+        let tab = &mut self.tabs[index];
+        tab.temporary = false;
+        tab.pinned = !tab.pinned;
+        let to = if tab.pinned { target } else { target - 1 };
+        self.reorder(index, to);
+    }
+
+    pub fn move_to(&mut self, from: usize, to: usize) {
+        if from == to
+            || from >= self.tabs.len()
+            || to >= self.tabs.len()
+            || self.tabs[from].pinned != self.tabs[to].pinned
+        {
+            return;
+        }
+        self.reorder(from, to);
+    }
+
+    fn reorder(&mut self, from: usize, to: usize) {
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        if from == self.active {
+            self.active = to;
+        } else if from < self.active && self.active <= to {
+            self.active -= 1;
+        } else if to <= self.active && self.active < from {
+            self.active += 1;
+        }
+    }
+
+    pub fn path(vault: &Vault) -> anyhow::Result<PathBuf> {
+        Ok(vault.data_dir()?.join(if vault.secure() {
+            "workspace.enc"
+        } else {
+            "workspace.json"
+        }))
+    }
+
+    pub fn load(vault: &Vault) -> anyhow::Result<Option<Self>> {
+        let path = Self::path(vault)?;
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let data = std::fs::read(path)?;
+        let workspace = if vault.secure() {
+            vault.with_keys(|keys| {
+                let plain = keys.open("desktop-workspace", &keys.header.id, &data)?;
+                Ok(serde_json::from_slice(&plain)?)
+            })?
+        } else {
+            serde_json::from_slice(&data)?
+        };
+        Ok(Some(workspace))
+    }
+
+    pub fn save(&self, vault: &Vault) -> anyhow::Result<()> {
+        let path = Self::path(vault)?;
+        let data = zeroize::Zeroizing::new(serde_json::to_vec(self)?);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        if vault.secure() {
+            let blob =
+                vault.with_keys(|keys| keys.seal("desktop-workspace", &keys.header.id, &data))?;
+            mynote_core::secure_vault::atomic(&path, &blob)
+        } else {
+            mynote_core::secure_vault::atomic(&path, &data)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_promotes_without_duplicate_or_replacing_kept_tabs() {
+        let mut workspace = Workspace::default();
+        for index in 0..100 {
+            workspace.open(&index.to_string(), false);
+        }
+        assert_eq!(workspace.tabs.len(), 1);
+        workspace.promote();
+        workspace.open("second", false);
+        workspace.open("99", true);
+        workspace.open("third", false);
+        assert_eq!(workspace.tabs.len(), 2);
+        assert_eq!(workspace.tabs[0].id.as_deref(), Some("99"));
+        assert_eq!(workspace.id(), Some("third"));
+        workspace.home();
+        workspace.open("fourth", false);
+        assert_eq!(workspace.tabs.iter().filter(|tab| tab.temporary).count(), 1);
+    }
+
+    #[test]
+    fn recency_is_local_deduplicated_bounded_and_optional() {
+        let mut workspace = Workspace::default();
+        for index in 0..101 {
+            workspace.record(&index.to_string(), index);
+        }
+        assert_eq!(workspace.recent.len(), 100);
+        assert_eq!(workspace.recent.last().unwrap().id, "1");
+        workspace.record("5", 104);
+        workspace.paused = true;
+        workspace.record("6", 105);
+        assert_eq!(workspace.recent[0].id, "5");
+        workspace.open("6", true);
+        workspace.recent.clear();
+        assert_eq!(workspace.id(), Some("6"));
+    }
+
+    #[test]
+    fn navigation_skips_missing_and_clears_future() {
+        let mut workspace = Workspace::default();
+        for id in ["a", "b", "c"] {
+            workspace.open(id, false);
+        }
+        assert!(workspace.navigate(true, |id| id != "b"));
+        assert_eq!(workspace.id(), Some("a"));
+        assert!(workspace.navigate(false, |_| true));
+        assert_eq!(workspace.id(), Some("c"));
+        workspace.navigate(true, |_| true);
+        workspace.open("d", false);
+        assert!(!workspace.can_navigate(false));
+    }
+
+    #[test]
+    fn jumping_to_an_existing_tab_returns_to_the_actual_source() {
+        let mut ws = Workspace::default();
+        ws.open("target", true);
+        ws.open("source", true);
+        ws.jump("target", false);
+        assert_eq!(ws.tabs.len(), 2);
+        assert!(ws.navigate(true, |_| true));
+        assert_eq!(ws.id(), Some("source"));
+        assert!(ws.can_navigate(false));
+        ws.jump("new", false);
+        assert!(!ws.can_navigate(false));
+        assert!(ws.navigate(true, |_| true));
+        assert_eq!(ws.id(), Some("source"));
+        assert!(ws.navigate(false, |_| true));
+        assert_eq!(ws.id(), Some("new"));
+    }
+
+    #[test]
+    fn pinned_navigation_preserves_identity_and_forward_path() {
+        let mut workspace = Workspace::default();
+        for id in ["a", "b", "c"] {
+            workspace.open(id, false);
+        }
+        workspace.pin(0);
+        assert!(workspace.navigate(true, |_| true));
+        assert_eq!(workspace.id(), Some("b"));
+        assert!(workspace.navigate(true, |_| true));
+        assert_eq!(workspace.id(), Some("a"));
+        assert_eq!(workspace.tabs[0].id.as_deref(), Some("c"));
+        assert!(workspace.tabs[0].pinned);
+        assert!(workspace.navigate(false, |_| true));
+        assert!(workspace.navigate(false, |_| true));
+        assert_eq!(workspace.active, 0);
+    }
+
+    #[test]
+    fn workspace_is_isolated_and_secure_state_is_unreadable_when_locked() -> anyhow::Result<()> {
+        use mynote_core::{
+            key_manager::{KeyManager, VaultMode},
+            secure_vault::Tree,
+        };
+        let dir = tempfile::tempdir()?;
+        let (key, _) = KeyManager::create(VaultMode::Secure, "vault-password")?;
+        let vault = Vault::create_secure(&dir.path().join("secure"), key, &Tree::new())?;
+        let mut space = Workspace::default();
+        space.open("private-note-id", true);
+        space.record("private-note-id", 100);
+        space.positions.insert(
+            "private-note-id".into(),
+            Position {
+                mode: EditorMode::Split,
+                selection: 6..9,
+                scroll: -53.,
+                preview: -70.,
+                outline: [true, false],
+            },
+        );
+        space.save(&vault)?;
+        let bytes = std::fs::read(Workspace::path(&vault)?)?;
+        assert!(!String::from_utf8_lossy(&bytes).contains("private-note-id"));
+        vault.lock();
+        assert!(Workspace::load(&vault).is_err());
+        vault.unlock("vault-password")?;
+        let restored = Workspace::load(&vault)?.unwrap();
+        assert_eq!(restored.id(), Some("private-note-id"));
+        assert_eq!(restored.positions["private-note-id"].selection, 6..9);
+        assert_eq!(restored.positions["private-note-id"].scroll, -53.);
+        let other = Vault::open(dir.path().join("other"))?;
+        assert!(Workspace::load(&other)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn pins_close_and_restore_keep_selection() {
+        let mut workspace = Workspace::default();
+        for index in 0..50 {
+            workspace.open(&index.to_string(), true);
+        }
+        workspace.pin(49);
+        assert_eq!(workspace.active, 0);
+        for index in (0..50).rev() {
+            workspace.close(index);
+        }
+        assert_eq!(workspace.tabs.len(), 1);
+        assert_eq!(workspace.closed.len(), 20);
+        let mut restored: Workspace =
+            serde_json::from_slice(&serde_json::to_vec(&workspace).unwrap()).unwrap();
+        restored.reopen();
+        assert_eq!(restored.id(), Some("0"));
+        restored.retain(&HashSet::from(["49"]));
+        assert_eq!(restored.id(), Some("49"));
+    }
+}

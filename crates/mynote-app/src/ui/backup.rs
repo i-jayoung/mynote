@@ -31,6 +31,8 @@ pub(super) struct Panel {
     message: String,
     error: bool,
     confirm: Option<Job>,
+    preview: Option<(Job, String, Vec<mynote_core::NoteSummary>)>,
+    page: usize,
     running: Option<(Job, mpsc::Receiver<anyhow::Result<Outcome>>)>,
     checked: Option<i64>,
     next_tick: i64,
@@ -103,6 +105,8 @@ impl Panel {
             message: String::new(),
             error: false,
             confirm: None,
+            preview: None,
+            page: 0,
             running: None,
             checked: None,
             next_tick: 0,
@@ -251,6 +255,8 @@ impl MyNoteApp {
         } else {
             self.config.backup.clone()
         };
+        self.backup.preview = None;
+        self.backup.page = 0;
         let rx = self.backend.spawn_backup(job.clone(), cfg);
         self.backup.running = Some((job, rx));
         cx.notify();
@@ -329,6 +335,19 @@ impl MyNoteApp {
         let mut message = match result {
             Err(e) => format!("操作失败，{e}"),
             Ok(out) => {
+                if !self.guard.locked
+                    && self.overlay == ActiveOverlay::Settings(SettingsTab::Backup)
+                {
+                    self.backup.preview = out.preview;
+                }
+                if let Some(id) = out.recovered {
+                    self.guard.local_change(&self.config, true);
+                    self.refresh_vault_data(cx);
+                    self.show_toast("已恢复为独立副本，原笔记已保留", false, cx);
+                    if !self.guard.locked {
+                        self.open_from_list(id, true, window, cx);
+                    }
+                }
                 if let Some(items) = out.history {
                     self.backup.history = Some(items);
                 }
@@ -443,7 +462,26 @@ impl MyNoteApp {
                         Some(Job::Import(p)) => p.extension().is_some_and(|s| s == "mnbak"),
                         _ => false,
                     };
-                    p.when(encrypted, |p| {
+                    p.child(
+                        action_btn("preview-backup", "预览并选择单篇恢复", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(source) = this.backup.confirm.take() {
+                                    this.open_overlay(
+                                        ActiveOverlay::Settings(SettingsTab::Backup),
+                                        cx,
+                                    );
+                                    this.start_backup_job(
+                                        Job::Preview {
+                                            source: Box::new(source),
+                                            pick: None,
+                                        },
+                                        cx,
+                                    );
+                                }
+                            }),
+                        ),
+                    )
+                    .when(encrypted, |p| {
                         p.child(section_hint(
                             "恢复为新库时，填写原库密码或恢复密钥（本库可留空），再设置新主密码。",
                         ))
@@ -803,6 +841,74 @@ impl MyNoteApp {
             );
         if dirty {
             panel = panel.child(section_hint("保存设置后可查看所选目标的快照。"));
+        } else if let Some((source, fingerprint, notes)) = &p.preview {
+            let pages = notes.len().div_ceil(15).max(1);
+            panel =
+                panel.child(
+                    row()
+                        .justify_between()
+                        .child(section_hint(&format!(
+                            "恢复预览 · {} 篇 · 第 {} / {} 页",
+                            notes.len(),
+                            p.page + 1,
+                            pages
+                        )))
+                        .child(action_btn("hide-preview", "关闭预览", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.backup.preview = None;
+                                cx.notify();
+                            }),
+                        )),
+                );
+            for (index, note) in notes.iter().enumerate().skip(p.page * 15).take(15) {
+                let source = source.clone();
+                let fingerprint = fingerprint.clone();
+                let path = note.rel_path.clone();
+                panel = panel.child(
+                    row()
+                        .justify_between()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(4.))
+                                .child(section_h3(&path))
+                                .child(section_hint(&note.snippet)),
+                        )
+                        .child(
+                            action_btn(("recover-note", index), "恢复副本", false).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.start_backup_job(
+                                        Job::Preview {
+                                            source: Box::new(source.clone()),
+                                            pick: Some((path.clone(), fingerprint.clone())),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            ),
+                        ),
+                );
+            }
+            panel = panel.child(
+                row()
+                    .when(p.page > 0, |buttons| {
+                        buttons.child(action_btn("preview-prev", "上一页", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.backup.page = this.backup.page.saturating_sub(1);
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .when(p.page + 1 < pages, |buttons| {
+                        buttons.child(action_btn("preview-next", "下一页", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.backup.page += 1;
+                                cx.notify();
+                            }),
+                        ))
+                    }),
+            );
         } else if let Some(items) = &p.history {
             if items.is_empty() {
                 panel = panel.child(section_hint("此目录还没有备份。"));

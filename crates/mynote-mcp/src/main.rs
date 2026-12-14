@@ -29,6 +29,11 @@ fn main() {
         eprintln!("mynote-mcp: {e}");
         std::process::exit(1)
     });
+    let token = std::env::var("MYNOTE_MCP_TOKEN").unwrap_or_default();
+    if token.is_empty() || !vault_path.is_dir() {
+        eprintln!("mynote-mcp: 请在 MyNote 的 AI 与 MCP 设置中重新授权");
+        std::process::exit(1);
+    }
     let secure = require_secure || mynote_core::secure_vault::is_secure(&vault_path);
     if secure {
         let client = reqwest::blocking::Client::builder()
@@ -66,7 +71,7 @@ fn main() {
                 let id = mynote_core::secure_vault::header(&vault_path)?.id;
                 let r = client
                     .post(format!("http://127.0.0.1:{}/mcp", cfg.api_port))
-                    .bearer_auth(cfg.api_token)
+                    .bearer_auth(&token)
                     .header("X-MyNote-Vault", id)
                     .json(&req)
                     .send()?;
@@ -118,7 +123,7 @@ fn main() {
         }
         return;
     }
-    let mut vault = match Vault::open(vault_path.clone()) {
+    let vault = match Vault::open_existing_plain(vault_path.clone()) {
         Ok(v) => v,
         Err(e) => {
             eprintln!(
@@ -156,7 +161,10 @@ fn main() {
             }
         };
 
-        let (resp_opt, _events) = handle_mcp_payload(&mut vault, &req);
+        let Ok((resp_opt, _events)) = handle_mcp_payload(&vault, &req, &token) else {
+            eprintln!("mynote-mcp: 客户端未授权或授权已撤销");
+            break;
+        };
         if let Some(resp) = resp_opt {
             let _ = writeln!(stdout, "{}", resp);
             let _ = stdout.flush();

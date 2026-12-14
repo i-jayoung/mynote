@@ -164,6 +164,7 @@ const SKILL_TEMPLATE: &str = include_str!("../../../../skills/mynote/SKILL.md");
 /// Metadata rendered in the Settings -> AI & MCP panel.
 #[derive(Debug, Clone)]
 pub struct McpInfo {
+    pub clients: Vec<(String, String)>,
     pub stdio_config_json: String,
     pub http_config_json: String,
     pub skill_target_path: String,
@@ -231,7 +232,7 @@ impl AppBackend {
         Ok(backend)
     }
 
-    fn new(config: AppConfig, vault: Vault) -> Self {
+    pub(crate) fn new(config: AppConfig, vault: Vault) -> Self {
         let (tx, _) = broadcast::channel(128);
         let (card_tx, card_rx) = mpsc::channel::<CardToMainAction>();
         Self {
@@ -543,7 +544,8 @@ impl AppBackend {
             "mcpServers": {
                 "mynote": {
                     "command": stdio_bin,
-                    "args": args
+                    "args": args,
+                    "env":{"MYNOTE_MCP_TOKEN":"<client-token>"}
                 }
             }
         });
@@ -552,13 +554,38 @@ impl AppBackend {
                 "mynote": {
                     "url": http_url,
                     "headers": {
-                        "Authorization": format!("Bearer {}", cfg.api_token)
+                        "Authorization": "Bearer <client-token>"
                     }
                 }
             }
         });
         let skill_path = default_skill_path();
         McpInfo {
+            clients: self
+                .vault
+                .read()
+                .unwrap()
+                .clients()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|client| {
+                    let stamp = chrono::DateTime::from_timestamp_millis(client.created)
+                        .map(|time| {
+                            time.with_timezone(&chrono::Local)
+                                .format("%m-%d %H:%M")
+                                .to_string()
+                        })
+                        .unwrap_or_default();
+                    let caption = format!(
+                        "{} · {} · {} · {}",
+                        client.transport,
+                        client.id.chars().take(8).collect::<String>(),
+                        client.scope.as_deref().unwrap_or("全库"),
+                        stamp
+                    );
+                    (client.id, caption)
+                })
+                .collect(),
             stdio_config_json: serde_json::to_string_pretty(&stdio_config).unwrap_or_default(),
             http_config_json: serde_json::to_string_pretty(&http_config).unwrap_or_default(),
             skill_installed: skill_path.exists(),

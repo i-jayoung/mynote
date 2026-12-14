@@ -228,7 +228,9 @@ impl Vault {
     }
     pub fn lock(&self) {
         if let Some(m) = &self.secure {
-            *m.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let mut store = m.lock().unwrap_or_else(|e| e.into_inner());
+            *store = None;
+            self.locations.lock().unwrap().clear();
         }
     }
     pub fn open_cache(path: &Path, mut keys: KeyManager) -> Result<Self> {
@@ -356,6 +358,7 @@ impl Vault {
         verified.root = root.into();
         Ok(Vault {
             root: root.into(),
+            locations: Default::default(),
             last_markdown: Default::default(),
             secure: Some(Mutex::new(Some(verified))),
         })
