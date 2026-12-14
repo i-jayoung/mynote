@@ -6,7 +6,10 @@ use std::time::Instant;
 #[derive(Default)]
 pub(super) struct TabUi {
     pub passive: bool,
-    pub center_caret: bool,
+    pub typing: super::typewriter::Follow,
+    pub task_scroll: ScrollHandle,
+    pub task_viewport: (f32, f32),
+    pub knowledge_scroll: ScrollHandle,
     pub reveal: bool,
     pub scroll: ScrollHandle,
     pub rail: super::tab_view::Rail,
@@ -429,8 +432,24 @@ impl MyNoteApp {
         let active = self.workspace.active;
         match command {
             0 => self.tab_change(window, cx, Workspace::home),
+            1 if self
+                .workspace
+                .tabs
+                .get(active)
+                .is_some_and(|tab| tab.pinned) =>
+            {
+                self.show_toast("请先取消固定标签页", false, cx)
+            }
             1 => self.tab_change(window, cx, |space| space.close(active)),
-            2 => self.tab_change(window, cx, Workspace::reopen),
+            2 if self.workspace.closed.is_empty() => {
+                self.show_toast("没有可恢复的标签页", false, cx)
+            }
+            2 => {
+                self.tab_change(window, cx, Workspace::reopen);
+                if self.workspace.tabs.len() > len {
+                    self.show_toast("已重新打开标签页", false, cx);
+                }
+            }
             3 | 4 if len > 0 => self.activate_tab(
                 (active + if command == 3 { 1 } else { len - 1 }) % len,
                 false,

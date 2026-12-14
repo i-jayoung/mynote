@@ -1,6 +1,6 @@
+use crate::clients::Client;
 use crate::models::{CreateNoteInput, Note, SearchFilter, UpdateNoteInput, VaultEvent};
 use crate::vault::Vault;
-use crate::clients::Client;
 use serde_json::{Value, json};
 
 const ENCRYPTED_NOTICE: &str = "[已加密笔记] 正文已在本地加密保护，无法通过 MCP 直接读取或修改正文；可查看标题、文件夹、标签及置顶状态。";
@@ -478,16 +478,10 @@ fn query_knowledge(
                     && !note.encrypted
             })
             .ok_or_else(|| anyhow::anyhow!("未找到可访问的目标笔记"))?;
-        let unique = notes
-            .iter()
-            .filter(|note| {
-                client.allows(&note.folder)
-                    && note.title.to_lowercase() == target.title.to_lowercase()
-            })
-            .count()
-            == 1;
+        let links =
+            crate::knowledge::LinkMap::new(notes.iter().filter(|note| client.allows(&note.folder)));
         for (id, title, document) in references {
-            if id != target.id && document.references(target, unique) {
+            if id != target.id && links.references(&document, &target.id) {
                 results.push(json!({"id":id,"title":title}));
                 if results.len() >= limit {
                     break;

@@ -290,6 +290,7 @@ impl MyNoteApp {
             input.focus(window, cx);
         });
         self.on_editor_keystroke(false, true, cx);
+        self.show_toast("已应用表格修改", false, cx);
     }
 
     pub(super) fn table_modal(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {

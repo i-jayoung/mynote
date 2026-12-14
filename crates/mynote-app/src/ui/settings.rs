@@ -199,7 +199,7 @@ impl MyNoteApp {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .gap(px(2.))
-                                    .child(section_h3("快捷键（点击按键直接录制）"))
+                                    .child(section_h3("快捷键"))
                                     .child(section_hint(
                                         "点击右侧快捷键胶囊，然后直接按下新的组合键即可生效；标记「全局」的快捷键在后台也有效。",
                                     )),

@@ -6,11 +6,18 @@
 
 **已有 v0.3.10 或更高版本**，点击左下角版本号，选择「检查更新」。也可以从「设置 → 关于与更新」进入。这里能开启自动检查、自动下载和 Windows 退出时安装。用户不需要安装编译工具或下载源码。
 
-**首次安装或从更早版本升级**，请选择对应的 v0.4.0 安装包。
+**首次安装或从更早版本升级**，请选择对应的 v0.4.1 安装包。
 
-[Windows x64 安装向导](https://mynote.demoo.org/v1/updates/0.4.0/MyNote-0.4.0-windows-x64-Setup.exe) · [Mac Apple Silicon](https://mynote.demoo.org/v1/updates/0.4.0/MyNote-0.4.0-macos-arm64.pkg) · [Mac Intel](https://mynote.demoo.org/v1/updates/0.4.0/MyNote-0.4.0-macos-x86_64.pkg)
+[Windows x64 安装向导](https://mynote.demoo.org/v1/updates/0.4.1/MyNote-0.4.1-windows-x64-Setup.exe) · [Mac Apple Silicon](https://mynote.demoo.org/v1/updates/0.4.1/MyNote-0.4.1-macos-arm64.pkg) · [Mac Intel](https://mynote.demoo.org/v1/updates/0.4.1/MyNote-0.4.1-macos-x86_64.pkg)
 
 更新清单使用 Ed25519 签名。本版安装包尚无 Windows 代码签名和 Apple 签名、公证。详见[安装步骤](#安装桌面版)和[更新说明与故障排查](docs/UPDATES.md)。
+
+## v0.4.1 更新内容
+
+- 优化打字机模式的连续输入、换行和文末跟随，手动滚动时暂停自动居中。
+- 待办列表增加右侧滚动条。修复关联笔记的同名、路径和反向链接识别，窄窗口使用浮动面板。
+- 修复表格圆角外的黑色方角，简化「钉到桌面」与快捷键文案，登录后隐藏「复制笔记路径」。
+- 为固定标签页、复制、勾选待办和桌面卡片等操作补充消息气泡，优化按压和面板动效。
 
 ## v0.4.0 更新内容
 

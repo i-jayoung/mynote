@@ -193,14 +193,18 @@ impl DesktopCardManager {
         }
     }
 
-    fn notify_main_registry_changed(cx: &mut App) {
+    fn notify_main_registry_changed(cx: &mut App, message: Option<&'static str>) {
         let target = cx.try_global::<Self>().and_then(|m| m.main_window.clone());
         if let Some((win, weak_app)) = target {
             cx.spawn(async move |cx| {
                 cx.update(|cx| {
                     let _ = win.update(cx, |_, _, cx| {
-                        let _ = weak_app.update(cx, |_, cx| {
-                            cx.notify();
+                        let _ = weak_app.update(cx, |app, cx| {
+                            if let Some(message) = message {
+                                app.show_toast(message, false, cx);
+                            } else {
+                                cx.notify();
+                            }
                         });
                     });
                 });
@@ -396,7 +400,7 @@ impl DesktopCardManager {
             backend.save_desktop_cards_config(Vec::new());
         }
         let _ = backend.card_action_tx.send(CardToMainAction::CardRegistryChanged);
-        Self::notify_main_registry_changed(cx);
+        Self::notify_main_registry_changed(cx, None);
     }
 
     /// Propagates vault changes (edits, encryption, deletions) from the main window or sync
@@ -468,11 +472,16 @@ impl DesktopCardManager {
                 .find(|c| c.note_id.as_deref() == Some(nid.as_str()))
                 .map(|c| (c.window, c.view.clone()));
             if let Some((win, view)) = existing {
-                let _ = win.update(cx, |_, window, cx| {
-                    let _ = view.update(cx, |card, cx| {
-                        card.expand_and_focus(window, cx);
-                    });
-                });
+                let focused = win.update(cx, |_, window, cx| {
+                    view.update(cx, |card, cx| card.expand_and_focus(window, cx))
+                }).is_ok_and(|result| result.is_ok());
+                if focus_on_open {
+                    Self::notify_main_registry_changed(cx, Some(if focused {
+                        "已聚焦桌面卡片"
+                    } else {
+                        "无法聚焦桌面卡片"
+                    }));
+                }
                 return;
             }
         }
@@ -509,6 +518,14 @@ impl DesktopCardManager {
             }
             Some(raw)
         });
+
+        if note_id.is_some() && initial_note.is_none() {
+            cx.global_mut::<Self>().opening_cards.remove(&card_id);
+            if focus_on_open {
+                Self::notify_main_registry_changed(cx, Some("无法读取笔记，未钉到桌面"));
+            }
+            return;
+        }
 
         let preview_title = initial_note
             .as_ref()
@@ -607,6 +624,9 @@ impl DesktopCardManager {
                 );
             }
             DesktopCardManager::persist_all(&backend_for_open, cx);
+            if focus_on_open {
+                Self::notify_main_registry_changed(cx, Some("已钉到桌面"));
+            }
             // Return DesktopCardView directly (without gpui_component::Root) so the window
             // surface stays 100% alpha-transparent outside our rounded corners on Windows & macOS.
             view
@@ -616,10 +636,11 @@ impl DesktopCardManager {
             if let Err(err) = open_task.await {
                 eprintln!("[MyNote] Failed to open desktop card window: {err:?}");
                 cx.update(|cx| {
-                    if cx.has_global::<DesktopCardManager>() {
-                        cx.global_mut::<DesktopCardManager>()
-                            .opening_cards
-                            .remove(&card_id);
+                    if cx.has_global::<DesktopCardManager>()
+                        && cx.global_mut::<DesktopCardManager>().opening_cards.remove(&card_id).is_some()
+                        && focus_on_open
+                    {
+                        Self::notify_main_registry_changed(cx, Some("打开桌面卡片失败"));
                     }
                 });
             }
@@ -655,7 +676,7 @@ impl DesktopCardManager {
         let _ = backend
             .card_action_tx
             .send(CardToMainAction::CardRegistryChanged);
-        Self::notify_main_registry_changed(cx);
+        Self::notify_main_registry_changed(cx, None);
     }
 
     fn persist_all(backend: &Arc<AppBackend>, cx: &mut App) {

@@ -519,7 +519,8 @@ impl MyNoteApp {
                                                     this.workspace
                                                         .recent
                                                         .retain(|entry| entry.id != remove_id);
-                                                    cx.notify();
+                                                    this.checkpoint_workspace(true, cx);
+                                                    this.show_toast("已从最近访问移除", false, cx);
                                                 }))
                                                 .child("移除"),
                                         )
@@ -720,6 +721,7 @@ impl MyNoteApp {
                                                 .hover(|hover| hover.text_color(t::amber()))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.workspace.paused = !this.workspace.paused;
+                                                    this.show_toast(if this.workspace.paused {"已暂停访问记录"} else {"已恢复访问记录"},false,cx);
                                                     this.checkpoint_workspace(true, cx);
                                                     cx.notify();
                                                 }))
@@ -736,6 +738,7 @@ impl MyNoteApp {
                                                 .hover(|hover| hover.text_color(t::red()))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.workspace.recent.clear();
+                                                    this.show_toast("已清空最近访问",false,cx);
                                                     this.checkpoint_workspace(true, cx);
                                                     cx.notify();
                                                 }))

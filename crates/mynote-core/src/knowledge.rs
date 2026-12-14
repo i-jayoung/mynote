@@ -2,7 +2,7 @@ use crate::{Note, NoteSummary, Vault};
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Datelike, Local};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -29,9 +29,9 @@ impl Document {
             return None;
         }
         let mut spans = Vec::new();
-        let old = old.to_lowercase();
+        let old = link_key(old);
         Self::scan(note, |name, span| {
-            if name.to_lowercase() == old {
+            if link_key(name) == old {
                 spans.push(span);
             }
         });
@@ -102,7 +102,7 @@ impl Document {
                     if !target.is_empty() {
                         let index = target.as_ptr() as usize - note.body.as_ptr() as usize;
                         visit(target, index..index + target.len());
-                        result.links.insert(target.to_lowercase());
+                        result.links.insert(link_key(target));
                     }
                     remaining = after;
                 } else {
@@ -112,16 +112,80 @@ impl Document {
         }
         result
     }
+}
 
-    pub fn references(&self, target: &NoteSummary, unique_title: bool) -> bool {
-        let title = target.title.to_lowercase();
-        let path = target.rel_path.trim_end_matches(".md").to_lowercase();
-        (unique_title && self.links.contains(&title))
-            || (path.contains('/') && self.links.contains(&path))
-            || (!target.folder.is_empty()
-                && self
-                    .links
-                    .contains(&format!("{}/{}", target.folder.to_lowercase(), title)))
+// Resolve paths and titles identically in desktop links and scoped MCP backlinks.
+// A conflicting title must be disambiguated by a path, never by list order.
+fn link_key(value: &str) -> String {
+    let mut key = value.trim().replace('\\', "/").to_lowercase();
+    if key.ends_with(".md") {
+        key.truncate(key.len() - 3);
+    }
+    key
+}
+
+#[derive(Default)]
+pub struct LinkMap<'a> {
+    aliases: HashMap<String, Option<&'a str>>,
+    files: HashMap<String, Option<&'a str>>,
+}
+
+impl<'a> LinkMap<'a> {
+    pub fn new(notes: impl IntoIterator<Item = &'a NoteSummary>) -> Self {
+        fn add<'a>(map: &mut HashMap<String, Option<&'a str>>, key: String, id: &'a str) {
+            if key.is_empty() {
+                return;
+            }
+            map.entry(key)
+                .and_modify(|prior| {
+                    if *prior != Some(id) {
+                        *prior = None
+                    }
+                })
+                .or_insert(Some(id));
+        }
+        let mut result = Self::default();
+        for note in notes {
+            let path = link_key(&note.rel_path);
+            add(&mut result.files, path.clone(), &note.id);
+            add(&mut result.aliases, link_key(&note.title), &note.id);
+            if !note.folder.is_empty() {
+                add(
+                    &mut result.aliases,
+                    link_key(&format!("{}/{}", note.folder, note.title)),
+                    &note.id,
+                );
+            }
+            if !path.contains('/') {
+                add(&mut result.aliases, path, &note.id);
+            }
+        }
+        result
+    }
+
+    pub fn resolve(&self, key: &str) -> Option<&'a str> {
+        let explicit = key.starts_with("./") || key.starts_with('/');
+        let path = key
+            .strip_prefix("./")
+            .unwrap_or(key)
+            .trim_start_matches('/');
+        if explicit || path.contains('/') {
+            if let Some(id) = self.files.get(path) {
+                return *id;
+            }
+            if explicit {
+                return None;
+            }
+        }
+        self.aliases.get(path).copied().flatten()
+    }
+
+    pub fn ambiguous(&self, key: &str) -> bool {
+        self.resolve(key).is_none() && self.aliases.get(key).is_some_and(Option::is_none)
+    }
+
+    pub fn references(&self, doc: &Document, id: &str) -> bool {
+        doc.links.iter().any(|key| self.resolve(key) == Some(id))
     }
 }
 
@@ -305,6 +369,34 @@ mod tests {
                 .contains("- [x] 任务")
         );
         assert!(vault.toggle_task(&note.id, &doc.tasks[0]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn links_preserve_ambiguity_and_resolve_paths_and_extensions() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let vault = Vault::open(temp.path().into())?;
+        let make = |folder: &str| {
+            vault.create_note(crate::CreateNoteInput {
+                title: Some("Plan".into()),
+                folder: Some(folder.into()),
+                ..Default::default()
+            })
+        };
+        let first = make("项目")?;
+        let second = make("归档")?;
+        let notes = vault.list_notes(&Default::default())?;
+        let map = LinkMap::new(&notes);
+        assert!(map.ambiguous("plan"));
+        let mut source = first.clone();
+        source.body = "[[项目\\PLAN.MD#标题|查看]] [[Plan]] `[[归档/Plan]]`".into();
+        let doc = Document::parse(&source);
+        assert!(map.references(&doc, &first.id));
+        assert!(!map.references(&doc, &second.id));
+        assert_eq!(
+            Document::retarget(&source, "项目/plan", "新建/目标").unwrap(),
+            "[[新建/目标#标题|查看]] [[Plan]] `[[归档/Plan]]`"
+        );
         Ok(())
     }
 

@@ -355,6 +355,7 @@ impl MyNoteApp {
                     .child(if has_children {
                         div()
                             .id(("f-chev", idx))
+                            .pressable()
                             .w(px(16.))
                             .h(px(16.))
                             .flex()

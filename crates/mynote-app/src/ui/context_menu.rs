@@ -175,7 +175,7 @@ impl MyNoteApp {
                             .child(if is_on_desktop {
                                 "聚焦桌面卡片"
                             } else {
-                                "钉到桌面卡片"
+                                "钉到桌面"
                             })
                             .into_any_element(),
                     );

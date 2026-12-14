@@ -514,6 +514,8 @@ impl MyNoteApp {
         };
         if let Some(index) = target {
             let tab = self.workspace.tabs.get(index)?;
+            let key = tab.key.0;
+            let pinned = tab.pinned;
             for (action, text) in [
                 if tab.pinned {
                     "取消固定标签"
@@ -534,6 +536,7 @@ impl MyNoteApp {
             .enumerate()
             {
                 if (action < 5 && tab.id.is_none())
+                    || (action == 3 && !show_local_storage(&self.config))
                     || (action == 1 && !tab.temporary)
                     || (action == 5 && tab.pinned)
                     || (action == 9 && self.workspace.closed.is_empty())
@@ -543,6 +546,12 @@ impl MyNoteApp {
                 rows.push(entry(action, text.into()).on_click(cx.listener(
                     move |this, _, window, cx| {
                         this.tab_ui.menu = None;
+                        let Some(index) =
+                            this.workspace.tabs.iter().position(|tab| tab.key.0 == key)
+                        else {
+                            cx.notify();
+                            return;
+                        };
                         if (2..=4).contains(&action) {
                             if let Some(note) = this
                                 .workspace
@@ -564,14 +573,10 @@ impl MyNoteApp {
                                             input.set_value("", window, cx)
                                         });
                                     }
-                                } else {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        if action == 2 {
-                                            note.title.clone()
-                                        } else {
-                                            note.file_path.clone()
-                                        },
-                                    ));
+                                } else if action == 2 {
+                                    this.copy_str(note.title.clone(), "已复制笔记标题", cx);
+                                } else if show_local_storage(&this.config) {
+                                    this.copy_str(note.file_path.clone(), "已复制笔记路径", cx);
                                 }
                             }
                             cx.notify();
@@ -580,6 +585,7 @@ impl MyNoteApp {
                         if action == 0 && this.workspace.active == index {
                             this.tab_ui.reveal = true;
                         }
+                        let before = this.workspace.tabs.len();
                         this.tab_change(window, cx, |space| match action {
                             0 => space.pin(index),
                             1 => {
@@ -601,6 +607,31 @@ impl MyNoteApp {
                             9 => space.reopen(),
                             _ => (),
                         });
+                        if this.saving {
+                            return;
+                        }
+                        match action {
+                            0 => this.show_toast(
+                                if pinned {
+                                    "已取消固定标签页"
+                                } else {
+                                    "已固定标签页"
+                                },
+                                false,
+                                cx,
+                            ),
+                            1 => this.show_toast("已保留标签页", false, cx),
+                            6..=8 => {
+                                let n = before.saturating_sub(this.workspace.tabs.len());
+                                if n > 0 {
+                                    this.show_toast(format!("已关闭 {n} 个标签页"), false, cx);
+                                }
+                            }
+                            9 if this.workspace.tabs.len() > before => {
+                                this.show_toast("已重新打开标签页", false, cx)
+                            }
+                            _ => (),
+                        }
                     },
                 )));
             }

@@ -256,6 +256,16 @@ fn run_window(
                                         switches.push(start.elapsed());
                                     }
                                     window.draw(cx).clear(cx);
+                                    if step == 4 {
+                                        let app = view.read(cx);
+                                        let scroll = &app.tab_ui.task_scroll;
+                                        assert!(scroll.bounds().size.height > px(0.));
+                                        assert!(scroll.max_offset().y > px(0.));
+                                        assert!(
+                                            app.tab_ui.knowledge_scroll.bounds().size.width
+                                                > px(0.)
+                                        );
+                                    }
                                     if step == 9 {
                                         eprintln!(
                                             "viewport {:?}, tab region {:?}",
@@ -336,6 +346,143 @@ fn run_window(
                             })
                             .unwrap();
                         });
+                        if !stress {
+                            let initial = cx.update(|cx| {
+                                cx.update_window(handle.into(), |_, window, cx| {
+                                    view.update(cx, |app, cx| {
+                                        let text = "打字机滚动和中文换行\n".repeat(80);
+                                        let end = text.len();
+                                        app.body_input.update(cx, |input, cx| {
+                                            input.set_value(text, window, cx);
+                                            input.set_selected_range(end..end, cx);
+                                        });
+                                        app.toggle_typewriter(window, cx);
+                                    });
+                                    window.draw(cx).clear(cx);
+                                    let initial = view
+                                        .read(cx)
+                                        .body_input
+                                        .read(cx)
+                                        .input_bounds()
+                                        .size
+                                        .height;
+                                    let mut previous = 0.;
+                                    // The easing is time-based. Hidden release windows can draw
+                                    // hundreds of frames per second without waiting for vsync.
+                                    let started = std::time::Instant::now();
+                                    while view.read(cx).tab_ui.typing.pending {
+                                        assert!(
+                                            started.elapsed() < Duration::from_secs(1),
+                                            "follow did not settle"
+                                        );
+                                        view.update(cx, |app, cx| {
+                                            app.advance_typewriter(window, cx)
+                                        });
+                                        window.draw(cx).clear(cx);
+                                        let input = view.read(cx).body_input.read(cx);
+                                        let y = f32::from(input.scroll_offset().y);
+                                        assert!(
+                                            y <= previous + 1.0,
+                                            "typewriter reversed direction"
+                                        );
+                                        previous = y;
+                                    }
+                                    let app = view.read(cx);
+                                    let geom =
+                                        app.body_input.read(cx).prepaint_caret_geometry().unwrap();
+                                    let error = f32::from(
+                                        geom.cursor_bounds().center().y
+                                            - geom.input_bounds().top()
+                                            - initial * 0.5,
+                                    );
+                                    println!(
+                                        "typewriter caret error {error} px, inset {}",
+                                        app.tab_ui.typing.inset
+                                    );
+                                    assert!(error.abs() < 3., "typewriter caret error {error}");
+                                    for _ in 0..3 {
+                                        view.update(cx, |app, cx| {
+                                            app.body_input.update(cx, |input, cx| {
+                                                input.replace("\n继续输入", window, cx)
+                                            });
+                                            app.on_editor_keystroke(false, true, cx);
+                                        });
+                                        window.draw(cx).clear(cx);
+                                        let started = std::time::Instant::now();
+                                        while view.read(cx).tab_ui.typing.pending {
+                                            assert!(
+                                                started.elapsed() < Duration::from_secs(1),
+                                                "newline did not settle"
+                                            );
+                                            view.update(cx, |app, cx| {
+                                                app.advance_typewriter(window, cx)
+                                            });
+                                            window.draw(cx).clear(cx);
+                                        }
+                                        let geom = view
+                                            .read(cx)
+                                            .body_input
+                                            .read(cx)
+                                            .prepaint_caret_geometry()
+                                            .unwrap();
+                                        let error = f32::from(
+                                            geom.cursor_bounds().center().y
+                                                - geom.input_bounds().top()
+                                                - initial * 0.5,
+                                        );
+                                        assert!(error.abs() < 3., "newline caret error {error}");
+                                    }
+                                    view.update(cx, |app, cx| app.tab_ui.typing.request(cx));
+                                    let input = view.read(cx).body_input.read(cx);
+                                    let wheel = gpui::ScrollEvent {
+                                        position: input.input_bounds().center(),
+                                        delta: gpui::ScrollDelta::Pixels(gpui::point(
+                                            px(0.),
+                                            px(-120. - input.scroll_y_f64() as f32),
+                                        )),
+                                        ..Default::default()
+                                    };
+                                    window.dispatch_event(gpui::PlatformInput::Scroll(wheel), cx);
+                                    assert!(!view.read(cx).tab_ui.typing.pending, "wheel ignored");
+                                    initial
+                                })
+                                .unwrap()
+                            });
+                            cx.update(|cx| {
+                                cx.update_window(handle.into(), |_, window, cx| {
+                                    window.draw(cx).clear(cx);
+                                    assert_eq!(view.read(cx).tab_ui.typing.inset, 0.);
+                                    let after_wheel =
+                                        view.read(cx).body_input.read(cx).scroll_y_f64();
+                                    assert!(
+                                        (after_wheel + 120.).abs() < 1.,
+                                        "wheel bounced to {after_wheel}"
+                                    );
+                                    view.update(cx, |app, cx| app.toggle_typewriter(window, cx));
+                                    window.draw(cx).clear(cx);
+                                    assert_eq!(
+                                        view.read(cx)
+                                            .body_input
+                                            .read(cx)
+                                            .input_bounds()
+                                            .size
+                                            .height,
+                                        initial
+                                    );
+                                    view.update(cx, |app, cx| {
+                                        app.toggle_typewriter(window, cx);
+                                        assert!(app.tab_ui.typing.pending);
+                                        let next =
+                                            (app.workspace.active + 1) % app.workspace.tabs.len();
+                                        app.activate_tab(next, false, window, cx);
+                                        assert_eq!(app.workspace.active, next);
+                                        assert!(!app.tab_ui.typing.pending);
+                                        assert_eq!(app.tab_ui.typing.inset, 0.);
+                                    });
+                                })
+                                .unwrap();
+                            });
+                        }
                         reached.store(samples + 10, Ordering::Release);
                         times.sort();
                         switches.sort();

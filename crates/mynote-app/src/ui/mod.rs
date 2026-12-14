@@ -25,6 +25,7 @@ pub mod state;
 mod titlebar;
 mod updates;
 mod workspace;
+mod typewriter;
 mod tabs;
 mod tab_view;
 pub(crate) use tabs::initial_bounds;
@@ -365,6 +366,7 @@ impl MyNoteApp {
                 InputEvent::Change => {
                     this.prev_selected_idx = None;
                     this.note_list_follow.reset();
+                    this.tab_ui.task_scroll.set_offset(Default::default());
                     this.batch = Default::default();
                     cx.notify();
                 }
@@ -656,7 +658,11 @@ impl MyNoteApp {
                             }
                             return;
                         }
-                        if this.note_list_follow.viewport_changed() {
+                        let viewport_changed = if this.view=="tasks" {
+                            let scroll=&this.tab_ui.task_scroll;
+                            this.tab_ui.task_viewport != (-f32::from(scroll.offset().y), f32::from(scroll.bounds().size.height))
+                        } else {this.note_list_follow.viewport_changed()};
+                        if viewport_changed {
                             cx.notify();
                         }
                         if !cfg!(test) {
@@ -1180,6 +1186,7 @@ impl MyNoteApp {
         cx: &mut Context<Self>,
     ) {
         if self.mode != next {
+            self.tab_ui.typing.reset();
             self.capture_position(cx);
             self.pull_editor_draft_into_active(cx);
             self.prev_mode = self.mode;
@@ -1503,7 +1510,7 @@ impl MyNoteApp {
         }
         self.workspace.promote();
         if body_changed {
-            self.tab_ui.center_caret = self.workspace.typewriter;
+            if self.workspace.typewriter { self.follow_edit(cx); }
             let query = self.link_prefix(cx);
             if query != self.tab_ui.suggestions {
                 self.tab_ui.suggestions = query;
@@ -1921,15 +1928,9 @@ impl MyNoteApp {
             note_id,
             cx,
         );
-        self.show_toast(
-            if opened {
-                "已钉到桌面卡片（失焦将自动收起至右侧）"
-            } else {
-                "已从桌面移除卡片"
-            },
-            false,
-            cx,
-        );
+        if !opened {
+            self.show_toast("已从桌面移除卡片", false, cx);
+        }
         cx.notify();
     }
 
@@ -1937,8 +1938,8 @@ impl MyNoteApp {
         if self.active_note.as_ref().map(|n| n.id.as_str()) == Some(note_id.as_str()) {
             self.flush_save_sync(cx);
         }
+        if self.saving {return;}
         desktop_card::DesktopCardManager::open_note_and_focus(self.backend.clone(), note_id, cx);
-        cx.notify();
     }
 
     pub(super) fn open_note_from_card(
@@ -2036,6 +2037,10 @@ impl MyNoteApp {
         }
         self.tab_ui.suggestions = None;
         self.tab_ui.repair = None;
+        self.tab_ui.typing.reset();
+        if old_id.as_deref() != loaded.as_ref().map(|note|note.id.as_str()) {
+            self.tab_ui.knowledge_scroll.set_offset(Default::default());
+        }
         self.active_note = loaded;
         if !in_trash && !requested && self.workspace.id().is_some() {
             self.workspace.home();
@@ -2285,6 +2290,7 @@ impl MyNoteApp {
                 self.suppress_editor_events = false;
                 self.active_note_base = Some(decrypted.clone());
                 self.active_note = Some(decrypted);
+                self.tab_ui.typing.reset();
                 self.note_switch_seq = self.note_switch_seq.wrapping_add(1);
                 self.sync_preview_and_stats(false, cx);
                 desktop_card::DesktopCardManager::sync_note(&note_id, cx);
@@ -2608,6 +2614,9 @@ impl MyNoteApp {
             self.select_note(Some(note.id), window, cx);
             self.workspace.promote();
             self.title_input.update(cx, |s, cx| s.focus(window, cx));
+            self.show_toast("已新建笔记",false,cx);
+        } else {
+            self.show_toast("新建失败，请检查笔记库写入权限",false,cx);
         }
     }
 
@@ -2684,6 +2693,8 @@ impl MyNoteApp {
                 false,
                 cx,
             );
+        } else {
+            self.show_toast("恢复笔记失败，请检查笔记是否存在及写入权限",false,cx);
         }
     }
 
@@ -2709,6 +2720,8 @@ impl MyNoteApp {
                 false,
                 cx,
             );
+        } else {
+            self.show_toast("彻底删除失败，请检查笔记是否存在及写入权限",false,cx);
         }
     }
 
@@ -2726,6 +2739,8 @@ impl MyNoteApp {
             self.refresh_vault_data(cx);
             self.select_note(None, window, cx);
             self.show_toast(format!("已清空回收站（共 {} 篇笔记）", n), false, cx);
+        } else {
+            self.show_toast("清空回收站失败，请检查笔记是否存在及写入权限",false,cx);
         }
     }
 
@@ -2792,6 +2807,8 @@ impl MyNoteApp {
                 false,
                 cx,
             );
+        } else {
+            self.show_toast("移入回收站失败，请检查笔记是否存在及写入权限",false,cx);
         }
     }
 
@@ -2853,6 +2870,8 @@ impl MyNoteApp {
                 false,
                 cx,
             );
+        } else {
+            self.show_toast("修改置顶状态失败",false,cx);
         }
     }
 
@@ -2868,6 +2887,7 @@ impl MyNoteApp {
             return;
         };
         if note.tags.iter().any(|x| x.eq_ignore_ascii_case(&tag)) {
+            self.show_toast("该标签已存在",false,cx);
             return;
         }
         let id = note.id.clone();
@@ -2886,7 +2906,9 @@ impl MyNoteApp {
             self.apply_active_meta_update(updated);
             self.guard.local_change(&self.config, true);
             self.refresh_vault_data(cx);
-            cx.notify();
+            self.show_toast("已添加标签",false,cx);
+        } else {
+            self.show_toast("添加标签失败",false,cx);
         }
     }
 
@@ -2920,7 +2942,9 @@ impl MyNoteApp {
             self.apply_active_meta_update(updated);
             self.guard.local_change(&self.config, true);
             self.refresh_vault_data(cx);
-            cx.notify();
+            self.show_toast("已移除标签",false,cx);
+        } else {
+            self.show_toast("移除标签失败",false,cx);
         }
     }
 
@@ -2966,6 +2990,8 @@ impl MyNoteApp {
             self.guard.local_change(&self.config, true);
             self.refresh_vault_data(cx);
             self.show_toast(format!("已移动到「{}」", folder), false, cx);
+        } else {
+            self.show_toast("移动失败，请检查目标文件夹", false, cx);
         }
     }
 
@@ -3552,8 +3578,10 @@ impl MyNoteApp {
                 .update(cx, |s, cx| s.set_value(new_body, window, cx));
             self.suppress_editor_events = false;
             self.dirty_body = false;
+            self.workspace.promote();
             self.sync_preview_and_stats(true, cx);
             self.schedule_save(cx);
+            self.show_toast(if checked { "已完成待办" } else { "已重新打开待办" },false,cx);
         }
     }
 
@@ -3958,27 +3986,7 @@ impl Render for MyNoteApp {
             self.batch = Default::default();
         }
         self.follow_outline(window.viewport_size().height);
-        if std::mem::take(&mut self.tab_ui.center_caret) {
-            let generation = self.save_gen;
-            cx.on_next_frame(window, move |app, _, cx| {
-                if app.save_gen == generation
-                    && app.workspace.typewriter
-                    && !app.guard.locked
-                    && !app.is_active_note_locked()
-                    && app.mode != EditorMode::Preview
-                {
-                    app.body_input.update(cx, |input, cx| {
-                        if let Some(geometry) = input.prepaint_caret_geometry() {
-                            let delta = geometry.input_bounds().center().y
-                                - geometry.cursor_bounds().center().y;
-                            let mut offset = input.scroll_offset();
-                            offset.y = (offset.y + delta).min(px(0.));
-                            input.set_scroll_offset(offset, cx);
-                        }
-                    });
-                }
-            });
-        }
+        self.schedule_typewriter(window, cx);
         if self.backup.blocked() {
             window.focus(&self.focus_handle, cx);
             return v_flex()
@@ -4223,6 +4231,10 @@ impl Render for MyNoteApp {
                     this.close_context_menu(cx);
                 } else if this.overlay != ActiveOverlay::None {
                     this.close_overlay(cx);
+                } else if this.tab_ui.suggestions.take().is_some() {
+                    cx.notify();
+                } else if this.tab_ui.knowledge && !this.focus_mode {
+                    this.toggle_knowledge(cx);
                 } else if !this.batch.ids.is_empty() {
                     this.batch = Default::default();
                     cx.notify();
@@ -4288,21 +4300,18 @@ impl Render for MyNoteApp {
                             .when(!self.focus_mode, |column| {
                                 column.child(self.render_tabs(window, cx))
                             })
-                            .when(
-                                self.tab_ui.suggestions.is_some()
-                                    && !self.is_trash_view()
-                                    && self.mode != EditorMode::Preview
-                                    && !self.is_active_note_locked(),
-                                |column| column.child(self.link_suggestions(cx)),
-                            )
                             .child(if self.active_note.is_none() && !self.is_trash_view() {
                                 self.render_home(cx).into_any_element()
                             } else {
                                 h_flex()
+                                    .relative()
                                     .flex_1()
                                     .min_h(px(0.))
                                     .w_full()
                                     .child(self.render_editor(cx))
+                                    .when(self.tab_ui.suggestions.is_some() && !self.is_trash_view()
+                                        && self.mode != EditorMode::Preview && !self.is_active_note_locked(),
+                                        |row| row.child(self.link_suggestions(cx)))
                                     .when(
                                         self.tab_ui.knowledge
                                             && !self.is_trash_view()
@@ -4311,7 +4320,7 @@ impl Render for MyNoteApp {
                                                 .active_note
                                                 .as_ref()
                                                 .is_some_and(|note| !note.encrypted),
-                                        |row| row.child(self.knowledge_panel(cx)),
+                                        |row| row.child(self.knowledge_panel(window, cx)),
                                     )
                                     .into_any_element()
                             }),
@@ -4329,12 +4338,14 @@ impl Render for MyNoteApp {
                         div()
                             .absolute()
                             .bottom(px(40.))
+                            .px(px(18.))
                             .left_0()
                             .right_0()
                             .flex()
                             .justify_center()
                             .child(
                                 div()
+                                    .max_w(px(520.).min(window.viewport_size().width - px(40.)))
                                     .px(px(14.))
                                     .py(px(8.))
                                     .rounded(px(9.))

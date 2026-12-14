@@ -1049,6 +1049,7 @@ impl MyNoteApp {
                                                     .flex_1()
                                                     .min_h(px(0.))
                                                     .w_full()
+                                                    .on_mouse_down(gpui::MouseButton::Left,cx.listener(|this,_,_,_|this.tab_ui.typing.interrupt()))
                                                     .child(
                                                         Textarea::new(&self.body_input)
                                                             .on_paste(move |item,window,cx|{
@@ -1082,9 +1083,22 @@ impl MyNoteApp {
                                                             .bordered(false)
                                                             .pl(px(32.))
                                                             .pr(px(32.))
-                                                            .pb(px(16.))
+                                                            .pb(px(16. + self.tab_ui.typing.inset))
                                                             .h_full(),
                                                     )
+                                                    // The textarea consumes wheel events. Observe them above it,
+                                                    // then read its actual offset after native scrolling finishes.
+                                                    .when(self.workspace.typewriter, |area| area.child(
+                                                        div().absolute().inset_0().on_scroll(cx.listener(|this, _, window, cx| {
+                                                            this.tab_ui.typing.interrupt();
+                                                            if this.tab_ui.typing.inset > 0. {
+                                                                let app = cx.weak_entity();
+                                                                window.defer(cx, move |_, cx| {
+                                                                    let _ = app.update(cx, |app, cx| app.manual_scroll(cx));
+                                                                });
+                                                            }
+                                                        }))
+                                                    ))
                                                     .children(self.caret_for(&self.body_input)),
                                             ),
                                     )
@@ -1229,7 +1243,7 @@ impl MyNoteApp {
                                         .min_w(px(0.))
                                         .h_full()
                                         .when(!is_full_preview, |s| {
-                                            s.border_l_1().border_color(t::line()).bg(t::bg1())
+                                            s.border_l_1().border_color(t::line()).bg(t::bg2())
                                         })
                                         .child(
                                             div()
@@ -1356,27 +1370,24 @@ impl MyNoteApp {
                     .h(px(28.))
                     .flex_shrink_0()
                     .px(px(16.))
-                    .gap(px(16.))
+                    .gap(px(10.))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
                     .items_center()
                     .border_t_1()
                     .border_color(t::line())
                     .text_size(px(11.5))
                     .text_color(t::fg3())
                     .when(has_note && !is_locked, |s| {
-                        s.child(format!("{} 字", words))
-                            .child(format!("{} 行", lines))
-                            .child(format!("阅读约 {} 分钟", words.div_ceil(350).max(1)))
+                        s.child(div().flex_1().min_w(px(0.)).overflow_hidden().text_ellipsis()
+                            .child(format!("{words} 字  ·  {lines} 行  ·  阅读约 {} 分钟",words.div_ceil(350).max(1))))
                     })
                     .when(has_note && is_locked, |s| s.child("已加密锁定"))
                     .when(has_note && !is_locked && !in_trash && self.mode != EditorMode::Preview, |row| {
                         row.child(div().id("typewriter-mode").pressable()
                             .text_color(if self.workspace.typewriter { t::amber() } else { t::fg2() })
                             .hover(|hover| hover.text_color(t::amber()))
-                            .on_click(cx.listener(|this,_,_,cx| {
-                                this.workspace.typewriter = !this.workspace.typewriter;
-                                this.tab_ui.center_caret = this.workspace.typewriter;
-                                cx.notify();
-                            })).child("打字机"))
+                            .on_click(cx.listener(|this,_,window,cx| this.toggle_typewriter(window,cx))).child("打字机"))
                     })
                     .when(has_note && !is_locked && !in_trash && !self.focus_mode, |row| {
                         row.child(div().id("note-history").pressable().text_color(t::fg2())
@@ -1389,12 +1400,15 @@ impl MyNoteApp {
                             .on_click(cx.listener(|this,_,_,cx|this.open_assets(cx))).child("附件"))
                         .child(div().id("knowledge-toggle").pressable()
                             .text_color(if self.tab_ui.knowledge { t::amber() } else { t::fg2() })
-                            .on_click(cx.listener(|this,_,_,cx| { this.tab_ui.knowledge = !this.tab_ui.knowledge; cx.notify(); }))
+                            .on_click(cx.listener(|this,_,_,cx|this.toggle_knowledge(cx)))
                             .child("关联笔记"))
                     })
-                    .child(div().flex_1())
+                    .when(!has_note || is_locked, |s|s.child(div().flex_1()))
                     .child(
                         h_flex()
+                            .flex_shrink_0()
+                            .w(px(84.))
+                            .justify_end()
                             .gap(px(6.))
                             .items_center()
                             .child({
@@ -1419,9 +1433,9 @@ impl MyNoteApp {
                                 div()
                                     .text_color(if self.saving { t::amber() } else { t::fg3() })
                                     .child(if self.save_failed {
-                                        "保存失败 · 请重试"
+                                        "保存失败"
                                     } else if self.saving {
-                                        "正在输入 · 自动保存"
+                                        "保存中"
                                     } else {
                                         "已保存"
                                     }),

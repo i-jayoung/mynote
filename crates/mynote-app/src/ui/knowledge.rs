@@ -2,9 +2,95 @@ use super::helpers::Pressable as _;
 use super::*;
 use chrono::Local;
 use gpui::{AnyElement, StatefulInteractiveElement};
+use gpui_component::scroll::ScrollableElement as _;
 use mynote_core::knowledge::{TaskLine, template};
 
+#[derive(Default)]
+pub(super) struct Relations {
+    target: String,
+    links: Vec<usize>,
+    duplicates: Vec<usize>,
+    references: Vec<usize>,
+    related: Vec<usize>,
+    missing: Vec<(String, bool)>,
+}
+
+impl Relations {
+    fn build(notes: &[NoteSummary], search: &search::Index, target: &NoteSummary) -> Self {
+        use mynote_core::knowledge::LinkMap;
+        let map = LinkMap::new(notes);
+        let mut result = Self {
+            target: target.id.clone(),
+            ..Default::default()
+        };
+        let mut outgoing = HashSet::new();
+        if let Some(doc) = search.knowledge.get(&target.id) {
+            for key in &doc.links {
+                if let Some(id) = map.resolve(key) {
+                    outgoing.insert(id);
+                } else {
+                    result.missing.push((key.clone(), map.ambiguous(key)));
+                }
+            }
+        }
+        result.missing.sort();
+        let mut related = Vec::new();
+        for (i, n) in notes.iter().enumerate() {
+            if n.id == target.id || n.encrypted {
+                continue;
+            }
+            let incoming = search
+                .knowledge
+                .get(&n.id)
+                .is_some_and(|doc| map.references(doc, &target.id));
+            let linked = outgoing.contains(n.id.as_str());
+            if linked {
+                result.links.push(i);
+            }
+            if incoming {
+                result.references.push(i);
+            }
+            if search.same_body(&target.id, &n.id) {
+                result.duplicates.push(i);
+                continue;
+            }
+            if linked || incoming {
+                continue;
+            }
+            let tags = n
+                .tags
+                .iter()
+                .filter(|tag| target.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)))
+                .count();
+            let score =
+                tags * 2 + usize::from(!target.folder.is_empty() && n.folder == target.folder);
+            if score > 0 {
+                related.push((score, i));
+            }
+        }
+        related.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        result.related = related.into_iter().take(8).map(|(_, i)| i).collect();
+        result
+    }
+}
+
+fn wiki_path(note: &NoteSummary) -> String {
+    let path = note.rel_path.replace('\\', "/");
+    let path = path.strip_suffix(".md").unwrap_or(&path);
+    if path.contains('/') {
+        path.into()
+    } else {
+        format!("./{path}")
+    }
+}
+
 impl MyNoteApp {
+    pub(super) fn toggle_knowledge(&mut self, cx: &mut Context<Self>) {
+        self.tab_ui.knowledge = !self.tab_ui.knowledge;
+        self.tab_ui.repair = None;
+        self.tab_ui.knowledge_scroll.set_offset(Default::default());
+        cx.notify();
+    }
     pub(super) fn link_prefix(&self, cx: &App) -> Option<String> {
         let input = self.body_input.read(cx);
         let end = input.cursor();
@@ -27,6 +113,12 @@ impl MyNoteApp {
         };
         let lower = query.to_lowercase();
         let mut row = h_flex()
+            .id("wiki-suggestions")
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(px(28.))
+            .occlude()
             .gap(px(6.))
             .w_full()
             .overflow_hidden()
@@ -44,12 +136,13 @@ impl MyNoteApp {
                         .active_note
                         .as_ref()
                         .is_none_or(|active| active.id != note.id)
-                    && note.rel_path.to_lowercase().contains(&lower)
+                    && (note.rel_path.to_lowercase().contains(&lower)
+                        || note.title.to_lowercase().contains(&lower))
             })
             .take(5)
             .enumerate()
         {
-            let path = note.rel_path.trim_end_matches(".md").replace('\\', "/");
+            let path = wiki_path(note);
             let label = path.clone();
             let expected = query.clone();
             row = row.child(
@@ -95,6 +188,11 @@ impl MyNoteApp {
                 }))
                 .child("收起"),
         )
+        .with_animation(
+            "wiki-appear",
+            Animation::new(Duration::from_millis(115)).with_easing(ease_out_cubic),
+            |row, p| row.opacity(p),
+        )
         .into_any_element()
     }
 
@@ -139,6 +237,9 @@ impl MyNoteApp {
         match saved {
             Ok(updated) => {
                 self.guard.local_change(&self.config, true);
+                if self.catalog_job.is_some() {
+                    self.catalog_edits.insert(updated.id.clone());
+                }
                 self.search.update(&updated);
                 if let Some(entry) = self.notes.iter_mut().find(|note| note.id == id) {
                     *entry = NoteSummary::from(&updated);
@@ -147,6 +248,15 @@ impl MyNoteApp {
                     self.passive_select(Some(id.to_owned()), window, cx);
                 }
                 desktop_card::DesktopCardManager::sync_note(id, cx);
+                self.show_toast(
+                    if task.checked {
+                        "已重新打开待办"
+                    } else {
+                        "已完成待办"
+                    },
+                    false,
+                    cx,
+                );
             }
             Err(_) => {
                 self.refresh_vault_data(cx);
@@ -156,8 +266,13 @@ impl MyNoteApp {
         cx.notify();
     }
 
-    pub(super) fn task_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let mut rows = Vec::new();
+    pub(super) fn task_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        const ROW: f32 = 62.;
+        let scroll = &self.tab_ui.task_scroll;
+        let height = f32::from(scroll.bounds().size.height);
+        let top = -f32::from(scroll.offset().y);
+        self.tab_ui.task_viewport = (top, height);
+        let mut matches = Vec::new();
         let today = Local::now().date_naive().to_string();
         let query = self.search_input.read(cx).value().trim().to_lowercase();
         for note in &self.notes {
@@ -186,124 +301,178 @@ impl MyNoteApp {
                 {
                     continue;
                 }
-                let id = note.id.clone();
-                let toggle_id = id.clone();
-                let toggle = task.clone();
-                let offset = task.offset;
-                let index = rows.len();
-                rows.push(
-                    h_flex()
-                        .id(("task", index))
-                        .items_center()
-                        .gap(px(9.))
-                        .flex_shrink_0()
-                        .p(px(9.))
-                        .rounded(px(7.))
-                        .pressable()
-                        .hover(|hover| hover.bg(t::bg3()))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_from_list(id.clone(), false, window, cx);
-                            if !this.saving
-                                && this.active_note.as_ref().is_some_and(|note| {
-                                    note.id == id
-                                        && !note.encrypted
-                                        && note.body.is_char_boundary(offset)
-                                })
-                            {
-                                this.set_editor_mode(EditorMode::Edit, window, cx);
-                                this.body_input.update(cx, |input, cx| {
-                                    input.set_selected_range(offset..offset, cx);
-                                    input.focus(window, cx);
-                                });
-                            }
-                        }))
-                        .child(
-                            div()
-                                .id(("task-check", index))
-                                .size(px(18.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .border_1()
-                                .border_color(t::amber())
-                                .rounded(px(4.))
-                                .text_color(t::amber())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.change_task(&toggle_id, &toggle, window, cx);
-                                }))
-                                .child(if task.checked { "✓" } else { "" }),
-                        )
-                        .child(
-                            v_flex()
-                                .min_w(px(0.))
-                                .flex_1()
-                                .gap(px(5.))
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .text_color(if task.checked { t::fg3() } else { t::fg() })
-                                        .child(if task.text.is_empty() {
-                                            "未命名任务".into()
-                                        } else {
-                                            task.text.clone()
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .text_size(px(11.))
-                                        .text_color(t::fg3())
-                                        .child(format!("{} · 第 {} 行", note.title, task.line)),
-                                ),
-                        ),
-                );
+                matches.push((note, task));
             }
+        }
+        let len = matches.len();
+        let top = top.min((len as f32 * ROW - height).max(0.));
+        let start = ((top / ROW).floor() as usize).saturating_sub(3).min(len);
+        let end = (start + (height / ROW).ceil() as usize + 8).min(len);
+        let mut rows = Vec::new();
+        for (index, (note, task)) in matches.into_iter().enumerate().take(end).skip(start) {
+            let id = note.id.clone();
+            let toggle_id = id.clone();
+            let toggle = task.clone();
+            let offset = task.offset;
+            let checked = task.checked;
+            let hint = task.text.clone();
+            rows.push(
+                h_flex()
+                    .id(SharedString::from(format!("task-{}-{offset}", note.id)))
+                    .h(px(ROW))
+                    .overflow_hidden()
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| super::tab_view::TabBadge(index, hint.clone()))
+                            .into()
+                    })
+                    .items_center()
+                    .gap(px(9.))
+                    .flex_shrink_0()
+                    .p(px(9.))
+                    .rounded(px(7.))
+                    .pressable()
+                    .hover(|hover| hover.bg(t::bg3()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_from_list(id.clone(), false, window, cx);
+                        if !this.saving
+                            && this.active_note.as_ref().is_some_and(|note| {
+                                note.id == id
+                                    && !note.encrypted
+                                    && note.body.is_char_boundary(offset)
+                            })
+                        {
+                            this.set_editor_mode(EditorMode::Edit, window, cx);
+                            this.body_input.update(cx, |input, cx| {
+                                input.set_selected_range(offset..offset, cx);
+                                input.focus(window, cx);
+                            });
+                        }
+                    }))
+                    .child(
+                        div()
+                            .id(("task-check", index))
+                            .flex_shrink_0()
+                            .pressable()
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .border_1()
+                            .border_color(t::amber())
+                            .rounded(px(4.))
+                            .text_color(t::amber())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.change_task(&toggle_id, &toggle, window, cx);
+                            }))
+                            .child(if checked { "✓" } else { "" })
+                            .with_spring(
+                                "task-status",
+                                gpui::SpringAnimation::new(gpui::SpringConfig::new(970., 60., 1.))
+                                    .to(px(if checked { 1. } else { 0. }))
+                                    .with_epsilon(0.01),
+                                |item, p| item.bg(t::amber().opacity(f32::from(p) * 0.16)),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .min_w(px(0.))
+                            .flex_1()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(if task.checked { t::fg3() } else { t::fg() })
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(if task.text.is_empty() {
+                                        "未命名任务".into()
+                                    } else {
+                                        task.text.clone()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_size(px(11.))
+                                    .text_color(t::fg3())
+                                    .child(format!("{} · 第 {} 行", note.title, task.line)),
+                            ),
+                    ),
+            );
         }
         v_flex()
             .flex_1()
             .min_h(px(0.))
             .w_full()
-            .px(px(10.))
             .child(
-                h_flex().flex_wrap().gap(px(6.)).children(
-                    ["全部", "未完成", "已完成", "今天"]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, label)| {
-                            helpers::action_btn(
-                                ("task-filter", index),
-                                label,
-                                self.tab_ui.task_filter == index,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.tab_ui.task_filter = index;
-                                    cx.notify();
-                                },
-                            ))
-                        }),
-                ),
+                h_flex()
+                    .px(px(10.))
+                    .flex_shrink_0()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(
+                        ["全部", "未完成", "已完成", "今天"]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, label)| {
+                                helpers::action_btn(
+                                    ("task-filter", index),
+                                    label,
+                                    self.tab_ui.task_filter == index,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.tab_ui.task_filter = index;
+                                        this.tab_ui.task_scroll.set_offset(Default::default());
+                                        cx.notify();
+                                    },
+                                ))
+                            }),
+                    ),
             )
             .child(
-                v_flex()
-                    .id("tasks-list")
+                div()
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .pt(px(8.))
-                    .when(rows.is_empty(), |list| {
-                        list.child(
-                            div()
-                                .p(px(14.))
-                                .text_color(t::fg3())
-                                .text_size(px(12.))
-                                .child("没有匹配的任务"),
-                        )
-                    })
-                    .children(rows),
+                    .w_full()
+                    .child(
+                        v_flex()
+                            .id("tasks-list")
+                            .size_full()
+                            .px(px(10.))
+                            .track_scroll(&self.tab_ui.task_scroll)
+                            .overflow_y_scroll()
+                            .pt(px(8.))
+                            .when(start > 0, |list| {
+                                list.child(div().h(px(start as f32 * ROW)).flex_shrink_0())
+                            })
+                            .when(len == 0, |list| {
+                                list.child(
+                                    div()
+                                        .p(px(14.))
+                                        .text_color(t::fg3())
+                                        .text_size(px(12.))
+                                        .child("没有匹配的任务"),
+                                )
+                            })
+                            .children(rows)
+                            .when(end < len, |list| {
+                                list.child(div().h(px((len - end) as f32 * ROW)).flex_shrink_0())
+                            })
+                            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                            .with_animation(
+                                ("task-filter-enter", self.tab_ui.task_filter),
+                                Animation::new(Duration::from_millis(130))
+                                    .with_easing(ease_out_cubic),
+                                |list, p| list.opacity(0.60 + p * 0.40),
+                            ),
+                    )
+                    .vertical_scrollbar(&self.tab_ui.task_scroll),
             )
     }
 
@@ -332,9 +501,13 @@ impl MyNoteApp {
         });
         self.tab_ui.repair = None;
         self.on_editor_keystroke(false, true, cx);
+        self.flush_save_sync(cx);
+        if !self.saving {
+            self.show_toast("已更新本文中的链接", false, cx);
+        }
     }
 
-    pub(super) fn knowledge_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn knowledge_panel(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(target) = self
             .active_note
             .as_ref()
@@ -342,89 +515,60 @@ impl MyNoteApp {
         else {
             return div().into_any_element();
         };
-        let unique = self
-            .notes
-            .iter()
-            .filter(|note| note.title.eq_ignore_ascii_case(&target.title))
-            .count()
-            == 1;
-        let mut duplicates = Vec::new();
-        let mut links = Vec::new();
-        let mut related = Vec::new();
-        let mut references = Vec::new();
-        let outgoing = self.search.knowledge.get(&target.id);
-        let mut missing = outgoing.map(|doc| doc.links.clone()).unwrap_or_default();
-        let mut titles = std::collections::HashMap::new();
-        for note in &self.notes {
-            *titles.entry(note.title.to_lowercase()).or_insert(0usize) += 1;
-            missing.remove(&note.title.to_lowercase());
-            missing.remove(&note.rel_path.trim_end_matches(".md").to_lowercase());
-            missing.remove(&format!("{}/{}", note.folder, note.title).to_lowercase());
+        // Rebuild only on note/index changes, never for each animation frame.
+        let mut cache = self.search.relations.borrow_mut();
+        if cache.as_ref().is_none_or(|r| r.target != target.id) {
+            *cache = Some(Relations::build(&self.notes, &self.search, target));
         }
-        for note in &self.notes {
-            if note.id == target.id || note.encrypted {
-                continue;
-            }
-            let incoming = self
-                .search
-                .knowledge
-                .get(&note.id)
-                .is_some_and(|doc| doc.references(target, unique));
-            let linked = outgoing.is_some_and(|doc| {
-                doc.references(note, titles.get(&note.title.to_lowercase()) == Some(&1))
-            });
-            if self.search.same_body(&target.id, &note.id) {
-                duplicates.push(note);
-            }
-            if incoming {
-                references.push(note);
-            }
-            if linked {
-                links.push(note);
-            }
-            let tags = note
-                .tags
-                .iter()
-                .filter(|tag| target.tags.contains(tag))
-                .count();
-            let score = 4 * usize::from(incoming || linked)
-                + 2 * tags
-                + usize::from(note.folder == target.folder);
-            if score > 0 {
-                related.push((score, note));
-            }
-        }
-        related.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        let data = cache.as_ref().unwrap();
+        let available =
+            f32::from(window.viewport_size().width) - self.widths().iter().sum::<f32>() - 4.;
+        let overlay = available
+            < if self.mode == EditorMode::Split {
+                940.
+            } else {
+                750.
+            };
+        let width = (available * 0.31).clamp(238., 320.).min(available.max(1.));
         let mut panel = v_flex()
             .id("knowledge-panel")
-            .h_full()
-            .w(px(218.))
-            .flex_shrink_0()
-            .bg(t::bg1())
-            .border_l_1()
-            .border_color(t::line())
+            .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.tab_ui.knowledge_scroll)
             .p(px(12.))
             .gap(px(6.));
+        if self.catalog_job.is_some() {
+            panel = panel.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(t::fg3())
+                    .child("正在整理链接…"),
+            );
+        }
         for (section, items) in [
-            ("文内链接", links),
-            ("重复正文", duplicates),
-            ("反向链接", references),
-            (
-                "相关笔记",
-                related.into_iter().take(8).map(|(_, note)| note).collect(),
-            ),
+            ("文内链接", &data.links),
+            ("反向链接", &data.references),
+            ("重复正文", &data.duplicates),
+            ("相关笔记", &data.related),
         ] {
             panel = panel.child(
                 div()
                     .py(px(8.))
                     .text_size(px(12.))
                     .text_color(t::amber())
+                    .flex_shrink_0()
                     .child(format!("{section} · {}", items.len())),
             );
-            for (index, note) in items.into_iter().enumerate() {
+            for (index, &position) in items.iter().enumerate() {
+                let Some(note) = self.notes.get(position) else {
+                    continue;
+                };
                 let id = note.id.clone();
-                let hint = note.snippet.clone();
+                let hint = if note.snippet.is_empty() {
+                    note.rel_path.clone()
+                } else {
+                    note.snippet.clone()
+                };
                 panel = panel.child(
                     v_flex()
                         .id((section, index))
@@ -439,13 +583,23 @@ impl MyNoteApp {
                         .gap(px(3.))
                         .hover(|hover| hover.bg(t::bg3()))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.tab_change(window, cx, |space| space.jump(&id, false))
+                            this.tab_change(window, cx, |space| space.jump(&id, false));
+                            if overlay && this.workspace.id() == Some(&id) && !this.saving {
+                                this.toggle_knowledge(cx);
+                            }
                         }))
                         .child(
                             div()
                                 .text_size(px(13.))
                                 .text_color(t::fg())
-                                .child(note.title.clone()),
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(if note.title.is_empty() {
+                                    "无标题".into()
+                                } else {
+                                    note.title.clone()
+                                }),
                         )
                         .child(
                             div()
@@ -454,26 +608,31 @@ impl MyNoteApp {
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .text_ellipsis()
-                                .child(note.folder.clone()),
+                                .child(if note.folder.is_empty() {
+                                    "根目录".into()
+                                } else {
+                                    note.folder.clone()
+                                }),
                         ),
                 );
             }
         }
-        if !missing.is_empty() {
-            let mut broken = missing.into_iter().collect::<Vec<_>>();
-            broken.sort();
+        if !data.missing.is_empty() {
+            let broken = &data.missing;
             panel = panel.child(
                 div()
                     .py(px(8.))
                     .text_size(px(12.))
                     .text_color(t::amber())
-                    .child(format!("失效链接 · {}", broken.len())),
+                    .flex_shrink_0()
+                    .child(format!("待修复链接 · {}", broken.len())),
             );
-            for (i, link) in broken.into_iter().enumerate() {
+            for (i, (link, ambiguous)) in broken.iter().enumerate() {
                 let key = link.clone();
                 panel = panel.child(
                     div()
                         .id(("repair", i))
+                        .flex_shrink_0()
                         .text_size(px(12.))
                         .text_color(t::fg2())
                         .pressable()
@@ -483,9 +642,16 @@ impl MyNoteApp {
                                 (app.tab_ui.repair.as_ref() != Some(&key)).then(|| key.clone());
                             cx.notify();
                         }))
-                        .child(format!("修复 · {link}")),
+                        .child(format!(
+                            "{} · {link}",
+                            if *ambiguous {
+                                "选择同名笔记"
+                            } else {
+                                "修复"
+                            }
+                        )),
                 );
-                if self.tab_ui.repair.as_ref() == Some(&link) {
+                if self.tab_ui.repair.as_ref() == Some(link) {
                     let query = self.search_input.read(cx).value().trim().to_lowercase();
                     panel = panel.child(
                         div()
@@ -499,16 +665,18 @@ impl MyNoteApp {
                         .filter(|n| {
                             !n.encrypted
                                 && n.id != target.id
-                                && n.rel_path.to_lowercase().contains(&query)
+                                && (n.rel_path.to_lowercase().contains(&query)
+                                    || n.title.to_lowercase().contains(&query))
                         })
                         .take(8)
                         .enumerate()
                     {
-                        let path = dest.rel_path.trim_end_matches(".md").to_owned();
+                        let path = wiki_path(dest);
                         let old = link.clone();
                         panel = panel.child(
                             div()
-                                .id(("repair-destination", j))
+                                .id(("repair-destination", i * 8 + j))
+                                .flex_shrink_0()
                                 .pressable()
                                 .text_size(px(12.))
                                 .text_color(t::amber())
@@ -521,6 +689,100 @@ impl MyNoteApp {
                 }
             }
         }
-        panel.into_any_element()
+        v_flex()
+            .id("relations-drawer")
+            .flex_shrink_0()
+            .h_full()
+            .w(px(width))
+            .when(overlay, |col| {
+                col.absolute().right_0().top_0().occlude().shadow_md()
+            })
+            .bg(t::bg1())
+            .border_l_1()
+            .border_color(t::line())
+            .child(
+                h_flex()
+                    .h(px(42.))
+                    .flex_shrink_0()
+                    .px(px(12.))
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(t::line())
+                    .text_size(px(13.))
+                    .text_color(t::fg())
+                    .child("关联笔记")
+                    .child(
+                        div()
+                            .id("close-relations")
+                            .size(px(24.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|h| h.bg(t::bg3()))
+                            .pressable()
+                            .on_click(cx.listener(|app, _, _, cx| app.toggle_knowledge(cx)))
+                            .child(
+                                gpui_component::Icon::new(gpui_kit_assets::IconName::X)
+                                    .size(px(14.)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .child(panel)
+                    .vertical_scrollbar(&self.tab_ui.knowledge_scroll),
+            )
+            .with_animation(
+                "relations-enter",
+                Animation::new(Duration::from_millis(155)).with_easing(ease_out_cubic),
+                |panel, p| panel.opacity(p).right(px(-10. * (1. - p))),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relations_are_directional_and_invalidated_on_edit() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = mynote_core::Vault::open(dir.path().into())?;
+        let mut index = search::Index::default();
+        let mut notes = Vec::new();
+        for (title, body) in [
+            ("项目", "[[计划]] [[已移除]]"),
+            ("计划", "[[项目#说明|查看]]"),
+            ("重复", "[[计划]] [[已移除]]"),
+            ("附件", "[[项目]]"),
+        ] {
+            let note = vault.create_note(CreateNoteInput {
+                title: Some(title.into()),
+                body: Some(body.into()),
+                ..Default::default()
+            })?;
+            index.update(&note);
+            notes.push(NoteSummary::from(&note));
+        }
+        let data = Relations::build(&notes, &index, &notes[0]);
+        assert_eq!(data.links, [1]);
+        assert_eq!(data.references, [1, 3]);
+        assert_eq!(data.duplicates, [2]);
+        assert_eq!(data.missing, [("已移除".to_string(), false)]);
+        *index.relations.get_mut() = Some(data);
+        let mut changed = vault.get_note(&notes[1].id)?;
+        changed.body.clear();
+        index.update(&changed);
+        assert!(index.relations.borrow().is_none());
+        let updated = Relations::build(&notes, &index, &notes[0]);
+        assert_eq!(updated.references, [3]);
+        assert_eq!(updated.links, [1]);
+        Ok(())
     }
 }

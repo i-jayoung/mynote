@@ -61,6 +61,7 @@ impl StartupCatalog {
 pub(super) struct Index {
     documents: HashMap<String, (String, String, String)>,
     pub knowledge: HashMap<String, Document>,
+    pub relations: std::cell::RefCell<Option<super::knowledge::Relations>>,
 }
 
 impl Index {
@@ -76,6 +77,7 @@ impl Index {
     }
 
     pub fn update(&mut self, note: &Note) {
+        self.relations.get_mut().take();
         self.knowledge
             .insert(note.id.clone(), Document::parse(note));
         self.documents.insert(

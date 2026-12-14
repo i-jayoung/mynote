@@ -97,6 +97,8 @@ fn main() {
             Theme::change(ThemeMode::Dark, None, cx);
             Theme::update(cx, |theme| {
                 theme.highlight_theme = HighlightTheme::default_dark();
+                // The horizontal table viewport masks corners with the theme background.
+                theme.colors.background = crate::theme::bg2();
                 theme.colors.foreground = crate::theme::fg();
                 theme.colors.muted_foreground = crate::theme::fg2();
                 theme.colors.muted = crate::theme::bg0();
