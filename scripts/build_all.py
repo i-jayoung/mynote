@@ -278,7 +278,13 @@ def publish(version, sha, kit, powershell):
     if release is None:
         output('gh', 'release', 'create', tag, '--verify-tag', '--draft', '--title', 'MyNote ' + tag,
                '--notes-file', str(note_file), '-R', REPO)
-        release = next(item for item in api('releases?per_page=100') if item['tag_name'] == tag)
+        for _ in range(10):
+            release = next((item for item in api('releases?per_page=100') if item['tag_name'] == tag), None)
+            if release is not None:
+                break
+            time.sleep(2)
+        if release is None:
+            raise ValueError('已创建 GitHub 草稿但未能立即读取，请稍后重试')
     remote = {item['name']: item.get('digest') for item in release['assets']}
     if any(expected.get(name) != value or not value for name, value in remote.items()):
         raise ValueError('GitHub 已有不同内容，拒绝覆盖')

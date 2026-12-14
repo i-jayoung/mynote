@@ -102,16 +102,18 @@ function cfStore(work) {
     join(cwd, "node_modules/cf/bin/cf"), "r2", "objects", action,
     "--bucket-name", "mynote-updates", ...args,
   ], {cwd, windowsHide:true, timeout:300000, maxBuffer:8*1024*1024});
-  const list = () => JSON.parse(cf("list")).map(o => ({Key:o.key, ETag:o.etag}));
+  const list = (prefix = "desktop/") =>
+    JSON.parse(cf("list", "--prefix", prefix, "--per-page", "1000"))
+      .map(o => ({Key:o.key, ETag:o.etag}));
   return {
-    list,
+    list: () => list("desktop/"),
     get(k) {
       if (k.endsWith("/manifest.json")) return cf("get", k);
       return download(k.slice("desktop/".length));
     },
     put(k, data, etag) {
       writeFileSync(work, data);
-      const current = list().find(o => o.Key === k);
+      const current = list(k).find(o => o.Key === k);
       if (etag) assert.equal(current?.ETag, etag, "Remote version changed");
       else assert(!current, "Object already exists");
       cf("put", k, "--file", work, "--content-type",
