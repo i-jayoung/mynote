@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/mynote-core", "crates/mynote-mcp", "crates/mynote-app","crates/mynote-sync","crates/mynote-cloud"]
+members = [
+    "crates/mynote-core",
+    "crates/mynote-mcp",
+    "crates/mynote-sync",
+    "crates/mynote-cloud",
+    "crates/mynote-app",
+]
 
 [workspace.package]
 version = "0.4.5"
@@ -20,13 +26,13 @@ sha2 = "0.11"
 [profile.dev]
 debug = "line-tables-only"
 
-[profile.dev.package.pbkdf2]
+[profile.dev.package.argon2]
 opt-level = 3
 
-[profile.dev.package.sha2]
+[profile.dev.package.blake2]
 opt-level = 3
 
-[profile.dev.package.hmac]
+[profile.dev.package.block-buffer]
 opt-level = 3
 
 [profile.dev.package.chacha20]
@@ -35,7 +41,13 @@ opt-level = 3
 [profile.dev.package.digest]
 opt-level = 3
 
-[profile.dev.package.block-buffer]
+[profile.dev.package.hmac]
+opt-level = 3
+
+[profile.dev.package.pbkdf2]
+opt-level = 3
+
+[profile.dev.package.sha2]
 opt-level = 3
 
 [profile.release]
@@ -43,8 +55,3 @@ codegen-units = 1
 lto = "thin"
 opt-level = "s"
 strip = true
-
-[profile.dev.package.argon2]
-opt-level=3
-[profile.dev.package.blake2]
-opt-level=3

@@ -3,19 +3,20 @@
 //! expand back to remembered coordinates, pin-to-stay-open, and inline per-note
 //! encryption / decryption / unlocking — natively supported on Windows and macOS.
 
-use super::helpers::Pressable as _;
 use super::editor::SmoothCaretOverlay;
+use super::helpers::Pressable as _;
 use super::helpers::{FormInput, ease_out_cubic};
-use crate::backend::card_window::{DesktopRect, NativeCardWindow, active_work_area, is_mouse_button_down};
+use crate::backend::card_window::{
+    DesktopRect, NativeCardWindow, active_work_area, is_mouse_button_down,
+};
 use crate::backend::{AppBackend, AuthRateLimiter, CardToMainAction};
 use crate::theme as t;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context,
-    Entity, FocusHandle, Focusable, Global, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement, Render, StatefulInteractiveElement,
-    Styled, Subscription, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, div, point, px, size,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
+    Focusable, Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point, px, size,
 };
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
@@ -325,7 +326,13 @@ impl DesktopCardManager {
             if Self::is_note_open(&st.note_id, cx) {
                 continue;
             }
-            Self::open_or_focus_note(backend.clone(), Some(st.note_id.clone()), Some(st), false, cx);
+            Self::open_or_focus_note(
+                backend.clone(),
+                Some(st.note_id.clone()),
+                Some(st),
+                false,
+                cx,
+            );
         }
         Self::persist_all(&backend, cx);
     }
@@ -349,20 +356,27 @@ impl DesktopCardManager {
     }
 
     pub(super) fn protect_unsaved(backend: &AppBackend, cx: &mut App) {
-        let Some(mgr) = cx.try_global::<Self>() else { return };
+        let Some(mgr) = cx.try_global::<Self>() else {
+            return;
+        };
         let cards: Vec<_> = mgr.cards.values().map(|c| c.view.clone()).collect();
         for view in cards {
             let draft = view.update(cx, |card, cx| {
-                if !card.dirty { return None; }
+                if !card.dirty {
+                    return None;
+                }
                 let password = if card.encrypted {
                     Some(backend.unlocked_password(card.note_id.as_deref()?)?)
-                } else { None };
+                } else {
+                    None
+                };
                 LockedDraft::seal(
                     &backend.vault.read().unwrap(),
                     &card.title_input.read(cx).value(),
                     &card.body_input.read(cx).value(),
                     password.as_deref(),
-                ).ok()
+                )
+                .ok()
             });
             if let Ok(Some(draft)) = draft {
                 cx.global_mut::<Self>().pending_drafts.push(draft);
@@ -384,9 +398,9 @@ impl DesktopCardManager {
         let cards: Vec<_> = mgr.cards.values().map(|c| c.view.clone()).collect();
         let mut wrote = false;
         for view in cards {
-            if let Ok((saved, dirty)) = view.update(cx, |card, cx| {
-                (card.flush_save(cx), card.dirty)
-            }) {
+            if let Ok((saved, dirty)) =
+                view.update(cx, |card, cx| (card.flush_save(cx), card.dirty))
+            {
                 if dirty {
                     return Err(());
                 }
@@ -417,7 +431,9 @@ impl DesktopCardManager {
         if clear_persisted {
             backend.save_desktop_cards_config(Vec::new());
         }
-        let _ = backend.card_action_tx.send(CardToMainAction::CardRegistryChanged);
+        let _ = backend
+            .card_action_tx
+            .send(CardToMainAction::CardRegistryChanged);
         Self::notify_main_registry_changed(cx, None);
     }
 
@@ -490,15 +506,20 @@ impl DesktopCardManager {
                 .find(|c| c.note_id.as_deref() == Some(nid.as_str()))
                 .map(|c| (c.window, c.view.clone()));
             if let Some((win, view)) = existing {
-                let focused = win.update(cx, |_, window, cx| {
-                    view.update(cx, |card, cx| card.expand_and_focus(window, cx))
-                }).is_ok_and(|result| result.is_ok());
+                let focused = win
+                    .update(cx, |_, window, cx| {
+                        view.update(cx, |card, cx| card.expand_and_focus(window, cx))
+                    })
+                    .is_ok_and(|result| result.is_ok());
                 if focus_on_open {
-                    Self::notify_main_registry_changed(cx, Some(if focused {
-                        "已聚焦桌面卡片"
-                    } else {
-                        "无法聚焦桌面卡片"
-                    }));
+                    Self::notify_main_registry_changed(
+                        cx,
+                        Some(if focused {
+                            "已聚焦桌面卡片"
+                        } else {
+                            "无法聚焦桌面卡片"
+                        }),
+                    );
                 }
                 return;
             }
@@ -510,12 +531,12 @@ impl DesktopCardManager {
             mgr.next_id += 1;
             let cid = mgr.next_id;
             mgr.opening_cards.insert(cid, note_id.clone());
-            let slots: Vec<(f32, f32)> = mgr
-                .cards
-                .values()
-                .map(|c| (c.dock_y, c.dock_h))
-                .collect();
-            (cid, mgr.cards.len() + mgr.opening_cards.len().saturating_sub(1), slots)
+            let slots: Vec<(f32, f32)> = mgr.cards.values().map(|c| (c.dock_y, c.dock_h)).collect();
+            (
+                cid,
+                mgr.cards.len() + mgr.opening_cards.len().saturating_sub(1),
+                slots,
+            )
         };
 
         let initial_note: Option<Note> = note_id.as_deref().and_then(|nid| {
@@ -599,7 +620,11 @@ impl DesktopCardManager {
         let backend_for_open = backend.clone();
         let note_id_for_reg = note_id.clone();
         let open_task = cx.open_window(opts, move |window, cx| {
-            let cancelled = cx.global_mut::<DesktopCardManager>().opening_cards.remove(&card_id).is_none();
+            let cancelled = cx
+                .global_mut::<DesktopCardManager>()
+                .opening_cards
+                .remove(&card_id)
+                .is_none();
             let occupied = DesktopCardManager::other_dock_slots(card_id, cx);
             let dock_y = fit_dock_y(work, dock_y, dock_h, &occupied);
             let view = cx.new(|cx| {
@@ -655,7 +680,11 @@ impl DesktopCardManager {
                 eprintln!("[MyNote] Failed to open desktop card window: {err:?}");
                 cx.update(|cx| {
                     if cx.has_global::<DesktopCardManager>()
-                        && cx.global_mut::<DesktopCardManager>().opening_cards.remove(&card_id).is_some()
+                        && cx
+                            .global_mut::<DesktopCardManager>()
+                            .opening_cards
+                            .remove(&card_id)
+                            .is_some()
                         && focus_on_open
                     {
                         Self::notify_main_registry_changed(cx, Some("打开桌面卡片失败"));
@@ -743,7 +772,10 @@ impl DesktopCardManager {
 fn fit_dock_y(area: DesktopRect, preferred: f32, height: f32, occupied: &[(f32, f32)]) -> f32 {
     let top = area.y + 10.0;
     let y = preferred.clamp(top, (area.bottom() - height - 10.0).max(top));
-    if occupied.iter().any(|&(oy, oh)| y < oy + oh + DOCK_GAP && y + height + DOCK_GAP > oy) {
+    if occupied
+        .iter()
+        .any(|&(oy, oh)| y < oy + oh + DOCK_GAP && y + height + DOCK_GAP > oy)
+    {
         compute_non_overlapping_dock_y(area, height, occupied)
     } else {
         y
@@ -755,16 +787,17 @@ fn compute_non_overlapping_dock_y(area: DesktopRect, tab_h: f32, occupied: &[(f3
     let max_y = (area.bottom() - tab_h - 14.0).max(min_y);
     let mut candidate = min_y;
     for _ in 0..32 {
-        let overlaps = occupied.iter().any(|&(oy, oh)| {
-            candidate < oy + oh + DOCK_GAP && candidate + tab_h + DOCK_GAP > oy
-        });
+        let overlaps = occupied
+            .iter()
+            .any(|&(oy, oh)| candidate < oy + oh + DOCK_GAP && candidate + tab_h + DOCK_GAP > oy);
         if !overlaps {
             return candidate.clamp(min_y, max_y);
         }
         // Jump just below the conflicting slot
-        if let Some(&(_, _)) = occupied.iter().find(|&&(oy, oh)| {
-            candidate < oy + oh + DOCK_GAP && candidate + tab_h + DOCK_GAP > oy
-        }) {
+        if let Some(&(_, _)) = occupied
+            .iter()
+            .find(|&&(oy, oh)| candidate < oy + oh + DOCK_GAP && candidate + tab_h + DOCK_GAP > oy)
+        {
             let next_y = occupied
                 .iter()
                 .filter(|&&(oy, oh)| {
@@ -890,7 +923,11 @@ impl DesktopCardView {
         cx: &mut Context<Self>,
     ) -> Self {
         window.set_rem_size(cx.theme().font_size);
-        let native = if cancelled { None } else { NativeCardWindow::from_window(window) };
+        let native = if cancelled {
+            None
+        } else {
+            NativeCardWindow::from_window(window)
+        };
         let init_target = if let Some(n) = native {
             if start_docked {
                 let work = n.work_area();
@@ -937,36 +974,32 @@ impl DesktopCardView {
             s.set_value(init_title.clone(), window, cx);
             s
         });
-        let title_caret =
-            cx.new(|cx| SmoothCaretOverlay::for_input(&title_input, t::bg1(), cx));
+        let title_caret = cx.new(|cx| SmoothCaretOverlay::for_input(&title_input, t::bg1(), cx));
 
         let body_input = cx.new(|cx| {
-            let mut s = TextareaState::new(window, cx)
-                .placeholder("直接输入内容，自动保存至收件箱…");
+            let mut s =
+                TextareaState::new(window, cx).placeholder("直接输入内容，自动保存至收件箱…");
             let end = init_body.len();
             s.set_value(init_body, window, cx);
             s.set_selected_range(end..end, cx);
             s
         });
-        let body_caret =
-            cx.new(|cx| SmoothCaretOverlay::for_textarea(&body_input, t::bg2(), cx));
+        let body_caret = cx.new(|cx| SmoothCaretOverlay::for_textarea(&body_input, t::bg2(), cx));
 
         let pwd_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("输入密码…");
             s.set_masked(true, window, cx);
             s
         });
-        let pwd_caret =
-            cx.new(|cx| SmoothCaretOverlay::for_input(&pwd_input, t::bg2(), cx));
+        let pwd_caret = cx.new(|cx| SmoothCaretOverlay::for_input(&pwd_input, t::bg2(), cx));
 
         let pwd_confirm_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("再次确认密码…");
             s.set_masked(true, window, cx);
             s
         });
-        let pwd_confirm_caret = cx.new(|cx| {
-            SmoothCaretOverlay::for_input(&pwd_confirm_input, t::bg2(), cx)
-        });
+        let pwd_confirm_caret =
+            cx.new(|cx| SmoothCaretOverlay::for_input(&pwd_confirm_input, t::bg2(), cx));
 
         let mut subs = Vec::new();
         subs.push(cx.observe(&body_input, |_, entity, cx| {
@@ -1031,7 +1064,8 @@ impl DesktopCardView {
                 } else if matches!(ev, InputEvent::PressEnter { .. }) {
                     match this.crypto_panel {
                         CardCryptoPanel::Encrypt => {
-                            this.pwd_confirm_input.update(cx, |s, cx| s.focus(window, cx));
+                            this.pwd_confirm_input
+                                .update(cx, |s, cx| s.focus(window, cx));
                         }
                         CardCryptoPanel::DecryptRemove => {
                             this.submit_remove_encryption(window, cx);
@@ -1077,10 +1111,13 @@ impl DesktopCardView {
         let backend_close = backend.clone();
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
-            if weak.update(cx, |card, cx| {
-                card.flush_save(cx);
-                card.dirty
-            }).unwrap_or(false) {
+            if weak
+                .update(cx, |card, cx| {
+                    card.flush_save(cx);
+                    card.dirty
+                })
+                .unwrap_or(false)
+            {
                 return false;
             }
             DesktopCardManager::unregister_card(card_id, &backend_close, true, cx);
@@ -1348,7 +1385,11 @@ impl DesktopCardView {
             }
         } else if !self.pwd_input.read(cx).focus_handle(cx).is_focused(window)
             && (self.crypto_panel != CardCryptoPanel::Encrypt
-                || !self.pwd_confirm_input.read(cx).focus_handle(cx).is_focused(window))
+                || !self
+                    .pwd_confirm_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window))
         {
             self.pwd_input.update(cx, |s, cx| s.focus(window, cx));
         }
@@ -1366,7 +1407,10 @@ impl DesktopCardView {
             if card.mode != CardMode::Expanded
                 || card.crypto_panel != panel
                 || !(card.is_locked()
-                    || matches!(panel, CardCryptoPanel::Encrypt | CardCryptoPanel::DecryptRemove))
+                    || matches!(
+                        panel,
+                        CardCryptoPanel::Encrypt | CardCryptoPanel::DecryptRemove
+                    ))
             {
                 return;
             }
@@ -1636,7 +1680,10 @@ impl DesktopCardView {
                 return;
             }
         }
-        let work = self.native.map(|n| n.work_area()).unwrap_or_else(active_work_area);
+        let work = self
+            .native
+            .map(|n| n.work_area())
+            .unwrap_or_else(active_work_area);
         let from_rect = self
             .native
             .and_then(|n| n.frame())
@@ -1657,10 +1704,16 @@ impl DesktopCardView {
 
     pub fn expand_and_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.blur_gen = self.blur_gen.wrapping_add(1);
-        if matches!(self.transition, CardTransition::ExpandingOut | CardTransition::ExpandingIn) {
+        if matches!(
+            self.transition,
+            CardTransition::ExpandingOut | CardTransition::ExpandingIn
+        ) {
             return;
         }
-        let work = self.native.map(|n| n.work_area()).unwrap_or_else(active_work_area);
+        let work = self
+            .native
+            .map(|n| n.work_area())
+            .unwrap_or_else(active_work_area);
         self.expanded_rect = self.expanded_rect.clamp_into(work, 10.0);
 
         if self.mode == CardMode::DockedRight
@@ -1721,7 +1774,13 @@ impl DesktopCardView {
         }
     }
 
-    fn start_drag(&mut self, kind: DragKind, right_button: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_drag(
+        &mut self,
+        kind: DragKind,
+        right_button: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(native) = self.native else {
             return;
         };
@@ -1829,7 +1888,9 @@ impl DesktopCardView {
                     }
                     Some(Some(Some(DragStep::Resize(rect)))) => {
                         let changed = last_size
-                            .map(|(lw, lh)| (lw - rect.w).abs() >= 1.0 || (lh - rect.h).abs() >= 1.0)
+                            .map(|(lw, lh)| {
+                                (lw - rect.w).abs() >= 1.0 || (lh - rect.h).abs() >= 1.0
+                            })
                             .unwrap_or(true);
                         if changed && last_resize_at.elapsed() >= Duration::from_millis(24) {
                             last_size = Some((rect.w, rect.h));
@@ -1902,10 +1963,13 @@ impl DesktopCardView {
             title: Some(created.title.clone()),
             source: Some("user".into()),
         });
-        let _ = self.backend.card_action_tx.send(CardToMainAction::VaultMutated {
-            note_id: created.id.clone(),
-            immediate_sync: true,
-        });
+        let _ = self
+            .backend
+            .card_action_tx
+            .send(CardToMainAction::VaultMutated {
+                note_id: created.id.clone(),
+                immediate_sync: true,
+            });
         Some(created.id)
     }
 
@@ -1974,11 +2038,8 @@ impl DesktopCardView {
             let note_id = updated.id.clone();
             self.folder.clone_from(&updated.folder);
             if self.encrypted && self.backend.is_note_unlocked(&note_id) {
-                self.backend.cache_decrypted_body(
-                    &note_id,
-                    updated.updated,
-                    updated.body.clone(),
-                );
+                self.backend
+                    .cache_decrypted_body(&note_id, updated.updated, updated.body.clone());
             }
             self.note_title_cache = updated.title.clone();
             self.edit_base = if merged || conflict {
@@ -2008,10 +2069,13 @@ impl DesktopCardView {
                 source: Some("user".into()),
             });
             if notify_main_async {
-                let _ = self.backend.card_action_tx.send(CardToMainAction::VaultMutated {
-                    note_id,
-                    immediate_sync: false,
-                });
+                let _ = self
+                    .backend
+                    .card_action_tx
+                    .send(CardToMainAction::VaultMutated {
+                        note_id,
+                        immediate_sync: false,
+                    });
             }
             self.sync_manager_meta(cx);
             cx.notify();
@@ -2120,13 +2184,15 @@ impl DesktopCardView {
             self.sync_manager_meta(cx);
             let generation = self.anim_gen;
             cx.spawn_in(window, async move |this, cx| {
-                let valid = this.read_with(cx, |card, _| {
-                    card.anim_gen == generation
-                        && card.mode == CardMode::DockedRight
-                        && card.transition == CardTransition::Idle
-                        && card.drag_mode.is_none()
-                        && card.dock_y == next_rect.y
-                }).unwrap_or(false);
+                let valid = this
+                    .read_with(cx, |card, _| {
+                        card.anim_gen == generation
+                            && card.mode == CardMode::DockedRight
+                            && card.transition == CardTransition::Idle
+                            && card.drag_mode.is_none()
+                            && card.dock_y == next_rect.y
+                    })
+                    .unwrap_or(false);
                 if !valid || native.frame() == Some(next_rect) {
                     return;
                 }
@@ -2224,10 +2290,13 @@ impl DesktopCardView {
                     title: Some(updated.title),
                     source: Some("user".into()),
                 });
-                let _ = self.backend.card_action_tx.send(CardToMainAction::VaultMutated {
-                    note_id: nid,
-                    immediate_sync: true,
-                });
+                let _ = self
+                    .backend
+                    .card_action_tx
+                    .send(CardToMainAction::VaultMutated {
+                        note_id: nid,
+                        immediate_sync: true,
+                    });
                 cx.notify();
             }
             Err(e) => {
@@ -2264,11 +2333,8 @@ impl DesktopCardView {
                 self.edit_base = Some(decrypted.clone());
                 self.backend.auth_limiter.record_success(&rate_scope);
                 self.backend.set_unlocked_password(&nid, pwd);
-                self.backend.cache_decrypted_body(
-                    &nid,
-                    decrypted.updated,
-                    decrypted.body.clone(),
-                );
+                self.backend
+                    .cache_decrypted_body(&nid, decrypted.updated, decrypted.body.clone());
                 self.dirty = false;
                 self.is_saving = false;
                 self.clear_crypto_inputs(window, cx);
@@ -2283,10 +2349,13 @@ impl DesktopCardView {
                 });
                 self.suppress_input_events = false;
                 self.status_text = "已解锁 · 加密保存".into();
-                let _ = self.backend.card_action_tx.send(CardToMainAction::VaultMutated {
-                    note_id: nid,
-                    immediate_sync: false,
-                });
+                let _ = self
+                    .backend
+                    .card_action_tx
+                    .send(CardToMainAction::VaultMutated {
+                        note_id: nid,
+                        immediate_sync: false,
+                    });
                 self.focus_body_at_end(window, cx);
                 cx.notify();
             }
@@ -2324,10 +2393,13 @@ impl DesktopCardView {
         self.suppress_input_events = false;
         self.status_text = "已锁定".into();
         self.focus_password(window, cx);
-        let _ = self.backend.card_action_tx.send(CardToMainAction::VaultMutated {
-            note_id: nid,
-            immediate_sync: false,
-        });
+        let _ = self
+            .backend
+            .card_action_tx
+            .send(CardToMainAction::VaultMutated {
+                note_id: nid,
+                immediate_sync: false,
+            });
         cx.notify();
     }
 
@@ -2393,10 +2465,13 @@ impl DesktopCardView {
                     title: Some(plain.title),
                     source: Some("user".into()),
                 });
-                let _ = self.backend.card_action_tx.send(CardToMainAction::VaultMutated {
-                    note_id: nid,
-                    immediate_sync: true,
-                });
+                let _ = self
+                    .backend
+                    .card_action_tx
+                    .send(CardToMainAction::VaultMutated {
+                        note_id: nid,
+                        immediate_sync: true,
+                    });
                 self.focus_body_at_end(window, cx);
                 cx.notify();
             }
@@ -2425,88 +2500,63 @@ impl DesktopCardView {
         let locked = self.is_locked();
         let unlocked_enc = self.encrypted && !locked;
 
-        let accent = if unlocked_enc {
-            t::teal()
-        } else {
-            t::amber()
-        };
+        let accent = if unlocked_enc { t::teal() } else { t::amber() };
 
         let native_hover = cfg!(target_os = "macos") && self.native.is_some();
-        let tab = div()
-            .id(("desktop-dock-tab", self.card_id as usize))
-            .font_family(cx.theme().font_family.clone())
-            .text_color(t::fg())
-            .size_full()
-            .relative()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(4.))
-            .py(px(10.))
-            .pl(px(4.))
-            .pr(px(2.))
-            .rounded_tl(px(11.))
-            .rounded_bl(px(11.))
-            .rounded_tr(px(0.))
-            .rounded_br(px(0.))
-            .overflow_hidden()
-            .bg(if is_dragging || self.dock_hovered {
-                t::bg3()
-            } else {
-                t::bg2()
-            })
-            .border_t_1()
-            .border_b_1()
-            .border_l_1()
-            .border_color(t::line2())
-            .pressable()
-            .when(native_hover, |tab| {
-                // Do not feed GPUI's hover invalidations back into the hover
-                // state of an inactive AppKit panel.
-                tab.on_mouse_move(cx.listener(|this, _, window, cx| {
-                    if !this.dock_hovered
-                        && this.native.and_then(|n| n.pointer_inside(0.0)) == Some(true)
-                    {
-                        this.set_dock_hovered(true, window, cx);
-                    }
-                }))
-            })
-            .when(!native_hover, |tab| {
-                tab.on_hover(cx.listener(|this, &hovered, window, cx| {
-                    this.set_dock_hovered(hovered, window, cx);
-                }))
-            })
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    let Some(native) = this.native else {
-                        return;
-                    };
-                    if let Some((_, cy)) = native.cursor_pos() {
-                        let dh = this.current_dock_height(cx);
-                        this.start_drag(
-                            DragKind::MoveDockY {
-                                start_cursor_y: cy,
-                                start_dock_y: this.dock_y,
-                                dock_h: dh,
-                            },
-                            true,
-                            window,
-                            cx,
-                        );
-                    }
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    if cfg!(target_os = "macos") && ev.modifiers.control {
-                        if let Some(native) = this.native
-                            && let Some((_, cy)) = native.cursor_pos()
+        let tab =
+            div()
+                .id(("desktop-dock-tab", self.card_id as usize))
+                .font_family(cx.theme().font_family.clone())
+                .text_color(t::fg())
+                .size_full()
+                .relative()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .py(px(10.))
+                .pl(px(4.))
+                .pr(px(2.))
+                .rounded_tl(px(11.))
+                .rounded_bl(px(11.))
+                .rounded_tr(px(0.))
+                .rounded_br(px(0.))
+                .overflow_hidden()
+                .bg(if is_dragging || self.dock_hovered {
+                    t::bg3()
+                } else {
+                    t::bg2()
+                })
+                .border_t_1()
+                .border_b_1()
+                .border_l_1()
+                .border_color(t::line2())
+                .pressable()
+                .when(native_hover, |tab| {
+                    // Do not feed GPUI's hover invalidations back into the hover
+                    // state of an inactive AppKit panel.
+                    tab.on_mouse_move(cx.listener(|this, _, window, cx| {
+                        if !this.dock_hovered
+                            && this.native.and_then(|n| n.pointer_inside(0.0)) == Some(true)
                         {
+                            this.set_dock_hovered(true, window, cx);
+                        }
+                    }))
+                })
+                .when(!native_hover, |tab| {
+                    tab.on_hover(cx.listener(|this, &hovered, window, cx| {
+                        this.set_dock_hovered(hovered, window, cx);
+                    }))
+                })
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        let Some(native) = this.native else {
+                            return;
+                        };
+                        if let Some((_, cy)) = native.cursor_pos() {
                             let dh = this.current_dock_height(cx);
                             this.start_drag(
                                 DragKind::MoveDockY {
@@ -2514,61 +2564,79 @@ impl DesktopCardView {
                                     start_dock_y: this.dock_y,
                                     dock_h: dh,
                                 },
-                                false,
+                                true,
                                 window,
                                 cx,
                             );
                         }
-                        return;
-                    }
-                    this.expand_and_focus(window, cx);
-                }),
-            )
-            // Left glowing accent rail
-            .child(
-                div()
-                    .absolute()
-                    .left(px(1.))
-                    .top(px(12.))
-                    .bottom(px(12.))
-                    .w(px(3.))
-                    .rounded_r(px(2.))
-                    .bg(accent),
-            )
-            // Top indicator (lock icon for encrypted notes, warm dot for plain notes)
-            .child(if locked {
-                Icon::new(LucideIcon::Lock)
-                    .size(px(12.))
-                    .text_color(t::amber())
-                    .into_any_element()
-            } else if unlocked_enc {
-                Icon::new(LucideIcon::LockOpen)
-                    .size(px(12.))
-                    .text_color(t::teal())
-                    .into_any_element()
-            } else {
-                div()
-                    .w(px(6.))
-                    .h(px(6.))
-                    .rounded_full()
-                    .bg(t::amber())
-                    .into_any_element()
-            })
-            // Vertical title stack
-            .child(
-                v_flex()
-                    .items_center()
-                    .gap(px(1.))
-                    .mt(px(3.))
-                    .children(chars.into_iter().map(|ch| {
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        if cfg!(target_os = "macos") && ev.modifiers.control {
+                            if let Some(native) = this.native
+                                && let Some((_, cy)) = native.cursor_pos()
+                            {
+                                let dh = this.current_dock_height(cx);
+                                this.start_drag(
+                                    DragKind::MoveDockY {
+                                        start_cursor_y: cy,
+                                        start_dock_y: this.dock_y,
+                                        dock_h: dh,
+                                    },
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            return;
+                        }
+                        this.expand_and_focus(window, cx);
+                    }),
+                )
+                // Left glowing accent rail
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(1.))
+                        .top(px(12.))
+                        .bottom(px(12.))
+                        .w(px(3.))
+                        .rounded_r(px(2.))
+                        .bg(accent),
+                )
+                // Top indicator (lock icon for encrypted notes, warm dot for plain notes)
+                .child(if locked {
+                    Icon::new(LucideIcon::Lock)
+                        .size(px(12.))
+                        .text_color(t::amber())
+                        .into_any_element()
+                } else if unlocked_enc {
+                    Icon::new(LucideIcon::LockOpen)
+                        .size(px(12.))
+                        .text_color(t::teal())
+                        .into_any_element()
+                } else {
+                    div()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(t::amber())
+                        .into_any_element()
+                })
+                // Vertical title stack
+                .child(v_flex().items_center().gap(px(1.)).mt(px(3.)).children(
+                    chars.into_iter().map(|ch| {
                         div()
                             .text_size(px(12.))
                             .line_height(px(15.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(t::fg())
                             .child(ch)
-                    })),
-            );
+                    }),
+                ));
 
         tab.opacity(self.current_opacity()).into_any_element()
     }
@@ -2734,7 +2802,11 @@ impl DesktopCardView {
                                 div()
                                     .relative()
                                     .w_full()
-                                    .child(FormInput::new(&self.pwd_confirm_input).small().mask_toggle())
+                                    .child(
+                                        FormInput::new(&self.pwd_confirm_input)
+                                            .small()
+                                            .mask_toggle(),
+                                    )
                                     .child(self.pwd_confirm_caret.clone()),
                             ),
                     )
@@ -2869,7 +2941,9 @@ impl DesktopCardView {
                                     .pressable()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.crypto_panel = CardCryptoPanel::DecryptRemove;
-                                        this.panel_start = (this.transition == CardTransition::Idle).then(Instant::now);
+                                        this.panel_start = (this.transition
+                                            == CardTransition::Idle)
+                                            .then(Instant::now);
                                         this.clear_crypto_inputs(window, cx);
                                         this.focus_password(window, cx);
                                         cx.notify();
@@ -3155,7 +3229,8 @@ impl DesktopCardView {
                                     .pressable()
                                     .bg(if unlocked_enc {
                                         t::teal_bg()
-                                    } else if locked || self.crypto_panel == CardCryptoPanel::Encrypt
+                                    } else if locked
+                                        || self.crypto_panel == CardCryptoPanel::Encrypt
                                     {
                                         t::amber_bg()
                                     } else {
@@ -3226,11 +3301,9 @@ impl DesktopCardView {
                                             LucideIcon::PinOff
                                         })
                                         .size(px(13.5))
-                                        .text_color(if self.pinned {
-                                            t::amber()
-                                        } else {
-                                            t::fg2()
-                                        }),
+                                        .text_color(
+                                            if self.pinned { t::amber() } else { t::fg2() },
+                                        ),
                                     ),
                             )
                             // Dock to right edge immediately (grayed out & non-clickable when pinned)
@@ -3245,11 +3318,11 @@ impl DesktopCardView {
                                     .justify_center()
                                     .when(self.pinned, |s| s.cursor_default())
                                     .when(!self.pinned, |s| {
-                                        s.pressable()
-                                            .hover(|h| h.bg(t::bg3()))
-                                            .on_click(cx.listener(|this, _, window, cx| {
+                                        s.pressable().hover(|h| h.bg(t::bg3())).on_click(
+                                            cx.listener(|this, _, window, cx| {
                                                 this.dock_to_right(window, cx);
-                                            }))
+                                            }),
+                                        )
                                     })
                                     .child(
                                         Icon::new(LucideIcon::ArrowRightToLine)
@@ -3446,7 +3519,10 @@ impl DesktopCardView {
 
 impl Render for DesktopCardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.panel_start.is_some_and(|t| t.elapsed() >= Duration::from_millis(165)) {
+        if self
+            .panel_start
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(165))
+        {
             self.panel_start = None;
         }
         if self.transition != CardTransition::Idle || self.panel_start.is_some() {
@@ -3488,7 +3564,14 @@ mod tests {
     #[test]
     fn dock_hover_survives_jitter_and_missing_samples() {
         let mut outside = false;
-        for sample in [Some(true), Some(false), None, Some(false), Some(true), Some(false)] {
+        for sample in [
+            Some(true),
+            Some(false),
+            None,
+            Some(false),
+            Some(true),
+            Some(false),
+        ] {
             assert!(!confirmed_dock_exit(&mut outside, sample));
         }
         assert!(confirmed_dock_exit(&mut outside, Some(false)));

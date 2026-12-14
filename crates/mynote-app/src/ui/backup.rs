@@ -92,8 +92,7 @@ impl Panel {
                     }
                 }),
             );
-            let caret =
-                cx.new(|cx| SmoothCaretOverlay::for_input(&input, t::bg2(), cx));
+            let caret = cx.new(|cx| SmoothCaretOverlay::for_input(&input, t::bg2(), cx));
             inputs.insert(key, input);
             carets.insert(key, caret);
         }

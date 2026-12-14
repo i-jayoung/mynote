@@ -3,15 +3,15 @@
 //! Encrypted note bodies are stored inside a clean Markdown fenced block so `.md` files remain
 //! valid, portable, and Git-friendly while keeping zero plaintext on disk.
 
-use anyhow::{anyhow, Result};
-use base64::engine::general_purpose::STANDARD as B64;
+use anyhow::{Result, anyhow};
 use base64::Engine as _;
-use chacha20::cipher::{KeyIvInit, StreamCipher};
+use base64::engine::general_purpose::STANDARD as B64;
 use chacha20::ChaCha20;
+use chacha20::cipher::{KeyIvInit, StreamCipher};
 use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
-use rand::rngs::OsRng;
 use rand::RngCore;
+use rand::rngs::OsRng;
 use sha2::Sha256;
 use zeroize::Zeroize;
 
@@ -82,7 +82,12 @@ pub fn encrypt_note_body(plaintext: &str, password: &str) -> Result<String> {
     blob.extend_from_slice(&ciphertext);
 
     let encoded = B64.encode(&blob);
-    Ok(format!("{}{}{}", BLOCK_HEADER, wrap_lines(&encoded, 76), BLOCK_FOOTER))
+    Ok(format!(
+        "{}{}{}",
+        BLOCK_HEADER,
+        wrap_lines(&encoded, 76),
+        BLOCK_FOOTER
+    ))
 }
 
 /// Verifies the HMAC tag in constant time and decrypts an encrypted note payload.
@@ -170,7 +175,10 @@ mod tests {
         let enc2 = encrypt_note_body(plain, "my-secret-pass").unwrap();
 
         assert!(is_encrypted_payload(&enc1));
-        assert_ne!(enc1, enc2, "fresh salt & nonce must produce distinct ciphertexts");
+        assert_ne!(
+            enc1, enc2,
+            "fresh salt & nonce must produce distinct ciphertexts"
+        );
         assert!(!enc1.contains("绝密计划"));
         assert_eq!(decrypt_note_body(&enc1, "my-secret-pass").unwrap(), plain);
         assert!(decrypt_note_body(&enc1, "wrong-password").is_err());

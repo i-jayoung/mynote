@@ -1,18 +1,18 @@
 //! Floating right-click context menus (notes, folders, tags) and folder dropdown picker.
 
+use super::MyNoteApp;
 use super::helpers::Pressable as _;
 use super::helpers::ease_out_cubic;
 use super::state::{ContextMenuKind, CryptoDialogMode, FolderDialogMode, TagDialogMode};
-use super::MyNoteApp;
 use crate::backend::open_in_explorer;
 use crate::theme as t;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    deferred, div, px, Animation, AnimationExt, AnyElement, Context, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    Animation, AnimationExt, AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::{h_flex, v_flex, Icon, IconName, Sizable as _};
+use gpui_component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName as LucideIcon;
 use std::time::Duration;
 
@@ -110,7 +110,11 @@ impl MyNoteApp {
                     let title_del = title.clone();
                     let fp_copy = file_path.clone();
                     let fp_open = file_path.clone();
-                    let pin_label = if *pinned { "取消置顶" } else { "置顶笔记" };
+                    let pin_label = if *pinned {
+                        "取消置顶"
+                    } else {
+                        "置顶笔记"
+                    };
 
                     rows.push(
                         h_flex()
@@ -256,9 +260,7 @@ impl MyNoteApp {
                                         this.lock_note(&id_lock, window, cx);
                                     }))
                                     .child(
-                                        Icon::new(LucideIcon::Lock)
-                                            .xsmall()
-                                            .text_color(t::amber()),
+                                        Icon::new(LucideIcon::Lock).xsmall().text_color(t::amber()),
                                     )
                                     .child("立即锁定")
                                     .into_any_element(),
@@ -730,7 +732,8 @@ impl MyNoteApp {
             }
             ContextMenuKind::Note { encrypted, .. } => {
                 // open + pin + (1 encrypt OR 3 encrypted actions) + (2 local path actions if local)
-                let action_rows = 2 + if *encrypted { 3 } else { 1 } + if local_storage { 2 } else { 0 };
+                let action_rows =
+                    2 + if *encrypted { 3 } else { 1 } + if local_storage { 2 } else { 0 };
                 for _ in 0..action_rows {
                     add_row(&mut est_h, 30.0);
                 }
@@ -890,11 +893,11 @@ impl MyNoteApp {
                         this.close_folder_dropdown(cx);
                         this.move_active_to_folder(target_f.clone(), cx);
                     }))
-                    .child(
-                        Icon::new(IconName::Folder)
-                            .xsmall()
-                            .text_color(if is_cur { t::amber() } else { t::fg3() }),
-                    )
+                    .child(Icon::new(IconName::Folder).xsmall().text_color(if is_cur {
+                        t::amber()
+                    } else {
+                        t::fg3()
+                    }))
                     .child(
                         div()
                             .flex_1()
@@ -947,36 +950,32 @@ impl MyNoteApp {
                                     .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                                     .on_scroll(|_, _, cx| cx.stop_propagation())
                             })
-                        .child(
-                            div()
-                                .px(px(12.))
-                                .py(px(7.))
-                                .border_b_1()
-                                .border_color(t::line())
-                                .text_size(px(11.5))
-                                .text_color(t::fg3())
-                                .child("选择所属分组"),
-                        )
-                        .child(
-                            div()
-                                .id("fdd-scroll")
-                                .max_h(px(210.))
-                                .overflow_y_scrollbar()
-                                .child(
-                                    v_flex()
-                                        .w_full()
-                                        .p(px(5.))
-                                        .pr(px(14.))
-                                        .gap(px(2.))
-                                        .children(rows),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .p(px(5.))
-                                .border_t_1()
-                                .border_color(t::line())
-                                .child(
+                            .child(
+                                div()
+                                    .px(px(12.))
+                                    .py(px(7.))
+                                    .border_b_1()
+                                    .border_color(t::line())
+                                    .text_size(px(11.5))
+                                    .text_color(t::fg3())
+                                    .child("选择所属分组"),
+                            )
+                            .child(
+                                div()
+                                    .id("fdd-scroll")
+                                    .max_h(px(210.))
+                                    .overflow_y_scrollbar()
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .p(px(5.))
+                                            .pr(px(14.))
+                                            .gap(px(2.))
+                                            .children(rows),
+                                    ),
+                            )
+                            .child(
+                                div().p(px(5.)).border_t_1().border_color(t::line()).child(
                                     h_flex()
                                         .id("fdd-new-folder")
                                         .h(px(30.))
@@ -1004,21 +1003,25 @@ impl MyNoteApp {
                                         )
                                         .child("新建分组"),
                                 ),
-                        )
-                        .with_animation(
-                            anim_id,
-                            Animation::new(Duration::from_millis(if closing { 150 } else { 200 }))
-                                .with_easing(ease_out_cubic),
-                            move |el, d| {
-                                if closing {
-                                    let k = 1.0 - d;
-                                    el.opacity(k).mt(px(d * -10.0))
+                            )
+                            .with_animation(
+                                anim_id,
+                                Animation::new(Duration::from_millis(if closing {
+                                    150
                                 } else {
-                                    el.opacity(d).mt(px((1.0 - d) * -10.0))
-                                }
-                            },
-                        ),
-                ),
+                                    200
+                                }))
+                                .with_easing(ease_out_cubic),
+                                move |el, d| {
+                                    if closing {
+                                        let k = 1.0 - d;
+                                        el.opacity(k).mt(px(d * -10.0))
+                                    } else {
+                                        el.opacity(d).mt(px((1.0 - d) * -10.0))
+                                    }
+                                },
+                            ),
+                    ),
             )
             .with_priority(15)
             .into_any_element(),

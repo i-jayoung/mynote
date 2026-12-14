@@ -216,8 +216,8 @@ fn sd_nib(px: f32, py: f32) -> f32 {
 
     let inside_outer = nib_half_width(py).is_some_and(|hw| ax <= hw);
 
-    let mut min_d = sd_segment(ax, py, 0.72, 12.2, 2.05, 12.2)
-        .min(sd_segment(ax, py, 9.4, 45.2, 0.0, 49.8));
+    let mut min_d =
+        sd_segment(ax, py, 0.72, 12.2, 2.05, 12.2).min(sd_segment(ax, py, 9.4, 45.2, 0.0, 49.8));
 
     let y0 = (py - 4.2).max(12.2);
     let y1 = (py + 4.2).min(45.2);

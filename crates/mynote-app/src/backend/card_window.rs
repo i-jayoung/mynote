@@ -89,9 +89,7 @@ impl NativeCardWindow {
         let handle = HasWindowHandle::window_handle(window).ok()?;
         match handle.as_raw() {
             #[cfg(windows)]
-            RawWindowHandle::Win32(h) => Some(Self {
-                hwnd: h.hwnd.get(),
-            }),
+            RawWindowHandle::Win32(h) => Some(Self { hwnd: h.hwnd.get() }),
             #[cfg(target_os = "macos")]
             RawWindowHandle::AppKit(h) => Some(Self {
                 ns_view: h.ns_view.as_ptr() as usize,
@@ -250,7 +248,9 @@ mod win_impl {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow,
         GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, SW_SHOW,
@@ -285,9 +285,9 @@ mod win_impl {
         if user32.is_null() {
             return;
         }
-        let Some(proc) = (unsafe {
-            GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr().cast())
-        }) else {
+        let Some(proc) =
+            (unsafe { GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr().cast()) })
+        else {
             return;
         };
         let set_wca: SetWcaFn = unsafe { core::mem::transmute(proc) };
@@ -307,11 +307,7 @@ mod win_impl {
 
     fn dpi_scale(hwnd: HWND) -> f32 {
         let dpi = unsafe { GetDpiForWindow(hwnd) };
-        if dpi >= 96 {
-            dpi as f32 / 96.0
-        } else {
-            1.0
-        }
+        if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 }
     }
 
     fn monitor_dpi_scale(mon: HMONITOR) -> f32 {
@@ -510,8 +506,8 @@ mod win_impl {
             } else {
                 0
             };
-            let attached = fg_tid != 0 && fg_tid != cur_tid
-                && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached =
+                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
             BringWindowToTop(hwnd);
             SetForegroundWindow(hwnd);
             if attached {
@@ -618,8 +614,7 @@ mod mac_impl {
         // Strip NSWindowStyleMask::Titled so macOS Sequoia/Tahoe does NOT apply its native
         // ~18px titled-window corner clipping mask (which would chop off the 4 corners of our
         // 12px pinned border and round the top/bottom of our 36px right-edge docked pill).
-        let desired_mask =
-            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+        let desired_mask = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
         if win.styleMask() != desired_mask {
             win.setStyleMask(desired_mask);
             // A style change can detach the GPUI content view from the key
@@ -689,7 +684,12 @@ mod mac_impl {
         let win = ns_window_from_view(ns_view_raw)?;
         let point = win.mouseLocationOutsideOfEventStream();
         let size = win.frame().size;
-        Some((point.x as f32, point.y as f32, size.width as f32, size.height as f32))
+        Some((
+            point.x as f32,
+            point.y as f32,
+            size.width as f32,
+            size.height as f32,
+        ))
     }
 
     pub fn cursor_pos() -> Option<(f32, f32)> {
@@ -700,8 +700,12 @@ mod mac_impl {
     }
 
     pub fn restore_input_responder(ns_view_raw: usize) {
-        let Some(_mtm) = MainThreadMarker::new() else { return };
-        let Some(win) = ns_window_from_view(ns_view_raw) else { return };
+        let Some(_mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(win) = ns_window_from_view(ns_view_raw) else {
+            return;
+        };
         // The window handle points at the GPUI NSView, which implements
         // NSTextInputClient. Its NSWindow owns it for this synchronous call.
         let view = unsafe { &*(ns_view_raw as *const NSView) };

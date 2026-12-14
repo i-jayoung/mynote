@@ -113,7 +113,10 @@ impl MyNoteHttpClient {
         None
     }
 
-    fn fetch_uri(&self, raw_uri: String) -> BoxFuture<'static, anyhow::Result<Response<AsyncBody>>> {
+    fn fetch_uri(
+        &self,
+        raw_uri: String,
+    ) -> BoxFuture<'static, anyhow::Result<Response<AsyncBody>>> {
         let trimmed = raw_uri.trim().to_string();
 
         // Normalize protocol-relative URLs like `//example.com/img.png`
@@ -127,9 +130,8 @@ impl MyNoteHttpClient {
         if !is_http {
             let resolved = self.resolve_local_path(&normalized);
             return Box::pin(async move {
-                let path = resolved.ok_or_else(|| {
-                    anyhow::anyhow!("本地图片文件不存在：{}", normalized)
-                })?;
+                let path = resolved
+                    .ok_or_else(|| anyhow::anyhow!("本地图片文件不存在：{}", normalized))?;
                 let bytes = read_image(std::fs::File::open(&path)?, MAX_IMAGE_BYTES)?;
                 let mime = guess_mime(&path);
                 let resp = Response::builder()
@@ -195,8 +197,8 @@ impl MyNoteHttpClient {
             let (status, ct, bytes) = rx
                 .await
                 .map_err(|_| anyhow::anyhow!("image fetch worker terminated"))??;
-            let mut builder = Response::builder()
-                .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK));
+            let mut builder =
+                Response::builder().status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK));
             if let Some(ct_val) = ct
                 && let Ok(hv) = HeaderValue::from_str(&ct_val)
             {
@@ -296,7 +298,10 @@ mod tests {
 
     #[test]
     fn percent_decode_handles_spaces_and_cjk() {
-        assert_eq!(percent_decode_str("assets/my%20photo.png"), "assets/my photo.png");
+        assert_eq!(
+            percent_decode_str("assets/my%20photo.png"),
+            "assets/my photo.png"
+        );
         assert_eq!(
             percent_decode_str("assets/%E6%B5%8B%E8%AF%95.png"),
             "assets/测试.png"

@@ -1,83 +1,103 @@
 # MyNote
 
-一个 **100% 纯 Rust** 编写的暗色系桌面端 Markdown 笔记应用 —— 基于 Zed 的 **GPUI** 原生 GPU 渲染引擎（零 WebView、无 Node/Electron），支持本地 `.md` 自定义存储位置、多级文件夹与标签管理、全局快捷键、原生 GPU 交互动画，以及开箱即用的 **本地 HTTP API**、**MCP Server** 与 **AI Skill**。
+一个 **100% 纯 Rust** 编写的暗色系原生桌面 Markdown 笔记应用 —— 基于 Zed 开源的 **GPUI** GPU 渲染引擎（零 WebView、无 Node / Electron 运行时）。
 
-## 安装与更新
+MyNote 坚持**本地优先**与**隐私保护**：不登录即可直接管理任意本地 `.md` 目录，登录云端后自动切换到端到端加密的专属云空间；内置多标签工作区、双向链接、悬浮桌面便签、多平台加密备份，以及开箱即用的 **本地 HTTP API**、**MCP Server** 与 **AI Skill**。
 
-**已有 v0.3.10 或更高版本**，点击左下角版本号，选择「检查更新」。也可以从「设置 → 关于与更新」进入。这里能开启自动检查、自动下载和 Windows 退出时安装。用户不需要安装编译工具或下载源码。
+- **当前正式版本**：`v0.4.5`（[GitHub Releases](https://github.com/i-jayoung/mynote/releases/latest) · [历次更新](docs/CHANGELOG.md)）
+- **云端同步服务**：[mynote.demoo.org](https://mynote.demoo.org/v1/health)
+- **开源协议**：[MIT License](LICENSE)
 
-**首次安装或从更早版本升级**，请选择对应的 v0.4.0 安装包。安装后可通过「检查更新」获取已发布的新版本。
+---
 
-[Windows x64 安装向导](https://mynote.demoo.org/v1/updates/0.4.0/MyNote-0.4.0-windows-x64-Setup.exe) · [Mac Apple Silicon](https://mynote.demoo.org/v1/updates/0.4.0/MyNote-0.4.0-macos-arm64.pkg) · [Mac Intel](https://mynote.demoo.org/v1/updates/0.4.0/MyNote-0.4.0-macos-x86_64.pkg)
+## 下载与安装（v0.4.5）
 
-更新清单使用 Ed25519 签名。本版安装包尚无 Windows 代码签名和 Apple 签名、公证。详见[安装步骤](#安装桌面版)和[更新说明与故障排查](docs/UPDATES.md)。
+### 方式一：应用内一键更新（推荐）
 
-## v0.4.5 日常构建
+**已有 v0.3.10 或更高版本**，点击左下角版本号或打开 **设置 → 关于与更新 → 检查更新** 即可自动获取并校验 `v0.4.5`。安装版支持自动下载与退出时升级；便携版下载同架构压缩包后手动解压替换。无需安装编译工具或下载源码。
 
-[在 GitHub Actions 下载日常包](https://github.com/i-jayoung/mynote/actions/runs/49364451567) · [查看全部日常构建](https://github.com/i-jayoung/mynote/actions/workflows/build-daily.yml)
+### 方式二：直接下载 v0.4.5 安装包或便携版
 
-登录 GitHub 后，在任务页的 **Artifacts** 区域选择 `mynote-windows-x64` 或 `mynote-macos-arm64`。解压外层归档后，可选安装向导或单独解压便携 ZIP。日常包有保留期限，应用内更新渠道仍为 v0.4.0。
+所有官方构建均包含桌面应用 `MyNote` 与同架构 `mynote-mcp`：
 
-- 修复加密桌面卡片展开时密码面板重复淡入的问题，避免后台刷新打断展开和拖动。
-- 中文组词下划线对齐当前输入位置。打字机模式下移到正文右边缘可显示和拖动滚动条。
-- 关联笔记各分组使用独立图标，区分文内链接、反向链接、相关笔记和重复正文。
-- 完整构建支持 Windows x64、Windows ARM64、Mac Intel 和 Mac Apple Silicon 四种目标，日常构建只打包上述两种常用版本。
-- 正文 `[[收件箱/zerotier]]` 可单击跳转；Alt / Option 单击编辑，Ctrl / ⌘ 单击或中键保留目标标签。失效链接可在右侧修复。
-- 关联笔记与正文并排，附件和版本历史弹窗同尺寸。修复打字机模式滚动闪退，完善滚动条与加密笔记删除保护。
+| 平台与架构 | 安装向导（推荐） | 免安装便携版 |
+| --- | --- | --- |
+| **Windows x64**（Intel / AMD 64 位） | [MyNote-0.4.5-windows-x64-Setup.exe](https://mynote.demoo.org/v1/updates/0.4.5/MyNote-0.4.5-windows-x64-Setup.exe) | [MyNote-0.4.5-windows-x64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.5/MyNote-0.4.5-windows-x64-portable.zip) |
+| **Windows ARM64** | [MyNote-0.4.5-windows-arm64-Setup.exe](https://mynote.demoo.org/v1/updates/0.4.5/MyNote-0.4.5-windows-arm64-Setup.exe) | [MyNote-0.4.5-windows-arm64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.5/MyNote-0.4.5-windows-arm64-portable.zip) |
+| **macOS Apple Silicon**（M 系列） | [MyNote-0.4.5-macos-arm64.pkg](https://mynote.demoo.org/v1/updates/0.4.5/MyNote-0.4.5-macos-arm64.pkg) | [MyNote-0.4.5-macos-arm64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.5/MyNote-0.4.5-macos-arm64-portable.zip) |
+| **macOS Intel**（x86_64） | [MyNote-0.4.5-macos-x86_64.pkg](https://mynote.demoo.org/v1/updates/0.4.5/MyNote-0.4.5-macos-x86_64.pkg) | [MyNote-0.4.5-macos-x86_64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.5/MyNote-0.4.5-macos-x86_64-portable.zip) |
 
-[历次更新](docs/CHANGELOG.md) · [工作区与升级指南](docs/V0.4.0.md)
+如需含离线自动选架构引导器（`Install-Windows.cmd` / `Install-Mac.command`）与完整 `.sha256` 校验文件的合集包，请前往 [GitHub Releases](https://github.com/i-jayoung/mynote/releases/latest) 下载。
 
-## 账号与同步
+> **签名提示**：更新清单与安装包摘要使用 **Ed25519** 签名校验，但当前安装包尚未配置 Windows Authenticode 代码签名和 Apple Developer ID 签名/公证，操作系统首次运行时可能提示未知发布者。详见[安装步骤](#安装说明)与[更新说明与故障排查](docs/UPDATES.md)。
 
-默认同步服务为 [mynote.demoo.org](https://mynote.demoo.org/v1/health)，只允许已有账号登录。公开源码不提供公共注册。切换服务地址后请重新登录。客户端不会将其他地址的凭据和缓存传到新地址。
+### v0.4.5 主要更新
 
-不登录就使用本地 Markdown 笔记。打开 **设置 → 账号与同步**，输入用户名和密码即可进入云端空间。登录后自动同步，退出后返回原来的本地目录。原本地笔记不会被自动上传。
+- **加密桌面卡片更稳定**：修复展开加密悬浮便签时密码面板闪烁与重复淡入问题，后台刷新不再打断卡片收起、展开或拖动。
+- **中文输入法与打字机体验优化**：修复长文滚动后在段落中间输入中文时拼音下划线错位的问题；打字机模式下正文滚动条默认隐藏，指针移至右边缘自动显现并支持拖动。
+- **关联笔记图标完善**：为文内链接、反向链接、相关笔记、重复正文与待修复链接补齐独立图标。
+- **整合 v0.4.x 全部升级**：原生 Windows ARM64 与四平台免安装便携版、正文 `[[笔记路径]]` 单击跳转与并排关联笔记面板、单篇加密删除保护、多标签工作区、版本历史与 MCP 作用域审阅。
 
-管理员登录后可以创建独立账号。需要额外保护时，右键单独加密笔记。详见 [使用说明](docs/SECURITY.md)、[部署与维护](docs/CLOUD_DEPLOYMENT.md) 和 [同步协议](docs/SYNC_PROTOCOL.md)。
+完整变更记录见 [docs/CHANGELOG.md](docs/CHANGELOG.md)，工作区升级细节见 [docs/V0.4.0.md](docs/V0.4.0.md)。
+
+---
 
 ## 核心特性
 
-- **原生 GPU 渲染（零 WebView）**：基于 `gpui` + `gpui-component`，DirectX 原生渲染，自带暗色系原生滚动条与流畅 `ease_out_cubic` 过渡动画。
-- **普通库本地 `.md` 存储**：YAML Frontmatter + 标准 Markdown，原子写入、外部编辑自动监听刷新、原生文件夹选择器随时切换库位置，删除优先进库内回收站。
-- **完整组织能力**：
-  - 多级嵌套文件夹（新建、新建子文件夹、重命名、删除）
-  - 标签完整增删改（单篇添加/移除 + 跨库全局重命名/删除）
-  - 笔记列表右键上下文菜单（打开、置顶笔记、快捷移动文件夹、删除等，本地模式可复制路径和在文件管理器中定位）
-  - 所有删除操作均带二次确认弹窗
-- **Markdown 编辑与预览**：**编辑 / 分栏 / 预览** 三模式切换、快捷格式工具栏、GFM 表格、任务清单、`syntect` 代码块语法高亮、引用与链接。
-- **AI 与自动化**支持本地 HTTP REST API、SSE、Stdio 和 HTTP MCP Server（工具、Resources、Prompts），也可一键安装 AI Skill。
+### 1. 原生 GPU 渲染与极致性能
+- 基于 `gpui` + `gpui-component` 原生图形后端（Windows DirectX / macOS Metal），零 WebView、冷启动快、内存占用低。
+- 暗灰 + 琥珀金 / 青绿 / 紫罗兰语义色板，统一暗色系原生滚动条、平滑 `ease_out_cubic` 动效与中英文一致斜体补偿。
 
-## 备份与恢复
+### 2. 多标签工作区与写作体验
+- **多标签与工作区恢复**：单击预览标签、双击或编辑保留标签，支持固定、拖拽排序、关闭恢复、前进/后退导航与最近访问记录。
+- **Markdown 三模式与富扩展**：支持 **编辑 / 分栏 / 预览** 一键切换、快捷格式工具栏、GFM 可视化表格编辑、任务清单、`syntect` 代码高亮与本地 **Mermaid** 图表绘制。
+- **打字机模式与悬浮便签**：专注写作时保持光标视觉居中；支持将笔记钉到桌面作为独立置顶悬浮小卡片，支持吸边收起与单篇密码锁定。
+- **知识管理**：多级嵌套文件夹、全局标签管理、`[[Wiki 链接]]` 双向关联与失效链接修复、跨库待办汇总、自定义模板、今日笔记与附件预览。
 
-打开 **设置 → 备份与恢复**。每次使用一个目标，切换平台会保留各平台参数。v0.4.0 为新快照增加库标识，按库列出和清理快照。旧快照请保留并核对来源。
+### 3. 本地优先与端到端加密云同步
+- **不登录即纯本地**：普通库采用标准 `.md` + YAML Frontmatter，原子写入、外部编辑器变更自动监听刷新，删除优先进入库内回收站。
+- **端到端加密云端空间**：在 **设置 → 账号与同步** 登录后进入独立云空间（默认服务 [mynote.demoo.org](https://mynote.demoo.org/v1/health)，公开源码不提供公共注册，原本地笔记不会自动上传）。采用 **OPAQUE** 零知识认证、**XChaCha20-Poly1305** 客户端加密、Cloudflare Durable Object WebSocket 实时推送与行级三方智能合并。
+- **单篇独立加密**：右键任意笔记可单独设置密码，密文落盘，并受删除保护（含批量删除、删目录与清空回收站拦截）。
 
-| 目标 | 需要填写的内容 |
-|---|---|
-| 本地目录或同步盘 | 选择笔记库以外的可写文件夹，支持移动硬盘和同步盘本地目录。 |
-| WebDAV | 服务器地址、账号、应用密码和远端目录。群晖和 Alist 的预设地址需要替换成自己的域名。 |
-| S3 兼容存储 | Endpoint、Bucket、Region、Access Key、Secret Key 和目录前缀。根据服务商选择路径式或虚拟主机式寻址。 |
-| GitHub 或 Gitee | 填写已有私有仓库的 `用户名/仓库名`、已有分支、可读写仓库内容的 Token 和目录。应用通过 API 提交快照，无需安装 Git。 |
-| 同步云端 | 选择已关联的笔记库，使用与增量同步独立的私有 R2 桶。 |
+### 4. 多平台备份与本地版本历史
+- 内置本地版本历史、差异对比、异常草稿恢复与单篇快照恢复。
+- 在 **设置 → 备份与恢复** 支持 5 类备份目标，保留最近 10 份快照并支持定时与退出时自动备份：
 
-1. 点击 **测试连接**。本地、WebDAV 和 S3 会写入并删除临时文件。Git 检查仓库可见性和可用的权限信息，首次提交时才能验证分支写入权限。
-2. 选择 **关闭定时、每小时、每 6 小时或每天**，独立设置是否在关闭到托盘或退出时备份。点击 **保存设置**。定时检查仅在应用运行时生效，包括托盘运行。首次到期会自动执行，内容无变化时跳过。
-3. 点击 **立即备份** 可保存设置并强制创建一份快照。成功后默认保留最近 10 份。Git 只从当前分支移除旧 ZIP，提交历史仍会占用空间。
-4. 在 **历史快照** 选择版本，或通过 **恢复本地 ZIP** 选择 MyNote 生成的文件。恢复前请暂停外部编辑及同步，确认后应用会校验清单和 SHA-256 摘要，再保存恢复前快照。Windows 上可从 `%APPDATA%\mynote\rollback-backups` 选择该快照回滚。该目录独立于自动清理，请按需管理。
+| 备份目标 | 所需配置 |
+| --- | --- |
+| **本地目录 / 同步盘** | 笔记库以外的任意可写目录（支持移动硬盘、OneDrive / iCloud 等本地同步目录） |
+| **WebDAV** | 服务器地址、账号、应用密码与远端路径（支持群晖、Alist 等） |
+| **S3 兼容存储** | Endpoint、Bucket、Region、Access Key、Secret Key 与目录前缀 |
+| **GitHub / Gitee** | 私有仓库 `用户名/仓库名`、已有分支、读写 Token 与目录（内置 API 提交，无需安装 Git） |
+| **同步云端** | 登录后关联的独立私有 R2 备份桶（安全库固定使用加密 `.mnbak`） |
 
-快照包含 Markdown、目录结构、`assets/` 和可选的 `.trash/`。未包含回收站的快照在恢复时保留现有回收站。请只恢复可信来源的 MyNote v2 文件，校验摘要无法验证发送者身份。普通库的本地 ZIP 备份采用临时文件流式写入。远端传输、恢复和安全库快照仍可能需要整包内存，大型附件库也受服务商单文件大小限制。
+> **隐私提示**：普通库 ZIP 备份未做整包加密（单篇加密笔记正文仍保持密文）；系统凭据在 Windows 使用 DPAPI、在 macOS 使用本机密钥文件保护。详见[安全边界与使用说明](docs/SECURITY.md)。
 
-**隐私提示**  ZIP 未做整包加密。加密笔记的正文保留磁盘密文，文件名、标题、附件与普通笔记仍可读取。Windows 通过 DPAPI 保护 API 与备份凭据，macOS 使用本机密钥文件加密，配置文件保存凭据引用。安全库固定使用加密 .mnbak。请保护本地配置，远端优先使用 HTTPS 和专用凭据。
+### 5. AI 与自动化（HTTP API / MCP / AI Skill）
+- **本地 HTTP REST API + SSE**：默认关闭，开启后仅监听 `127.0.0.1:7878`，强制 Bearer Token 与本机 `Origin` 校验。
+- **双模 MCP Server**：提供独立 Stdio 二进制（`mynote-mcp`）与桌面端 Streamable HTTP（`/mcp`），支持按客户端与目录范围分别授权。
+- **外部写入审阅**：新建与追加立即生效，覆盖或修改元数据自动生成待审提案（**来自 AI / API → 审阅提案**），外部删除已禁用。
+- **一键安装 AI Skill**：在 **设置 → AI 与 MCP** 一键生成 `~/.agents/skills/mynote/SKILL.md`，让 AI 助手直接检索、整理与写入笔记。
 
-## 快捷键
+完整接口与配置示例见 [docs/API_AND_MCP.md](docs/API_AND_MCP.md)。
 
-在主窗口和悬浮便签的输入框中，按 `Tab` 前进、`Shift + Tab` 返回。打开弹窗后，焦点在弹窗内循环。笔记正文、便签正文和快速记录使用这两个键增加和减少缩进。快捷键设置保留这两个按键，原有冲突项恢复默认值。
+---
+
+## 快捷键速查
+
+在主窗口与悬浮便签的输入框中按 `Tab` / `Shift + Tab` 切换焦点；在正文编辑区用于增减缩进。所有快捷键均可在设置中自定义。
 
 | 功能 | Windows / Linux | macOS | 范围 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 全局快速记录 | `Alt + Q` | `⌃⌥Q` | 全局 |
+| 全局打开桌面便签 | `Alt + W` | `⌃⌥W` | 全局 |
 | 全局唤醒主窗口 | `Alt + E` | `⌃⌥E` | 全局 |
-| 新建笔记 | `Ctrl + N` | `⌘N` | 应用内 |
+| 新建笔记 / 新标签页 | `Ctrl + N` / `Ctrl + T` | `⌘N` / `⌘T` | 应用内 |
+| 关闭 / 恢复关闭标签 | `Ctrl + W` / `Ctrl + Shift + T` | `⌘W` / `⌘⇧T` | 应用内 |
+| 切换标签页 | `Ctrl + Tab` / `Ctrl + 1..9` | `⌃Tab` / `⌘1..9` | 应用内 |
+| 后退 / 前进 | `Alt + ←` / `Alt + →` | `⌘[` / `⌘]` | 应用内 |
 | 命令面板与全局搜索 | `Ctrl + K` | `⌘K` | 应用内 |
+| 最近访问 | `Ctrl + Shift + H` | `⌘⇧H` | 应用内 |
 | 切换编辑 / 分栏 / 预览 | `Ctrl + E` | `⌘E` | 应用内 |
 | 专注模式 | `Ctrl + \` | `⌘\` | 应用内 |
 | 上一条 / 下一条笔记 | `Alt + ↑` / `Alt + ↓` | `⌥↑` / `⌥↓` | 应用内 |
@@ -86,31 +106,92 @@
 | 打开设置 | `Ctrl + ,` | `⌘,` | 应用内 |
 | 关闭弹窗 / 退出专注模式 | `Esc` | `Esc` | 应用内 |
 
-## 安装桌面版
+---
 
-请先保存笔记并完全退出旧版，包括托盘或菜单栏中的实例。首次从便携版迁移时保留原库备份，不要将程序安装到笔记目录。安装完成后可在左下角核对三段版本号，本地 API 端口仍可在设置中查看。
+## 安装说明
 
-- Windows x64 / ARM64 双击对应架构的 `MyNote-<版本>-windows-<架构>-Setup.exe`，按中文向导选择安装位置和桌面快捷方式。默认安装到当前用户的 `%LOCALAPPDATA%\Programs\MyNote`。后续版本使用同一安装标识，可直接覆盖升级。卸载请用 Windows 的“已安装的应用”，笔记和个人设置会保留。
-- macOS 使用对应芯片的 `MyNote-<版本>-macos-<架构>.pkg`，按系统安装器提示授权，完成后从“应用程序”打开 MyNote。应用包内含 MCP，无须手动拖放。Apple Silicon 和 Intel 安装包分别构建。
-- 便携版：完整解压对应 ZIP，保留整个文件夹，运行 `mynote.exe` 或 `MyNote.app`。免安装不等于将数据保存在程序旁；设置、系统凭据和笔记库仍沿用原路径。升级时请退出主程序与 MCP，再解压到新目录。
-- 原来指向便携版的第三方 MCP 配置需要在新版本的设置中重新生成。不要把可执行文件从安装目录单独移走。
+安装或升级前，请先保存笔记并**完全退出旧版 MyNote**（包括系统托盘 / 菜单栏图标以及正在调用 MCP 的外部工具）。不要将程序安装到笔记库目录内。
 
-## 开发与发布
+- **Windows 安装版（x64 / ARM64）**：双击对应架构的 `Setup.exe`，默认安装到 `%LOCALAPPDATA%\Programs\MyNote`，后续可直接覆盖升级。卸载通过 Windows「已安装的应用」执行，笔记与个人设置均会保留。
+- **macOS 安装版（Apple Silicon / Intel）**：双击对应芯片的 `.pkg`，按系统向导授权安装至「应用程序」。应用包内已包含 `mynote-mcp`。
+- **免安装便携版**：完整解压对应 `portable.zip`，保留整个目录与 `MyNote.portable` 标记文件后直接运行 `mynote.exe` 或 `MyNote.app`。便携版复用当前用户的配置、系统凭据和笔记库路径，不将个人数据写入程序目录。
+- **MCP 路径提示**：从便携版迁移到安装版或更换便携目录后，请在 **设置 → AI 与 MCP** 重新生成客户端配置。
 
-维护者先更新版本、更新记录并推送 `main`。一般用户只需上方下载入口。
+---
+
+## 项目结构
+
+MyNote 采用 5-Crate Rust Workspace 分层解耦架构：
+
+```text
+mynote/
+├─ Cargo.toml                     # Workspace 配置、统一版本源与编译优化参数
+├─ LICENSE                        # MIT 开源许可
+├─ README.md                      # 项目总览与安装使用指南
+├─ Build-Daily.cmd                # 维护者入口：日常双平台打包（不发布）
+├─ Build-All.cmd                  # 维护者入口：四平台全量打包与离线合集（不发布）
+├─ Publish-All.cmd                # 维护者入口：打标、构建、签名、发布线上与 GitHub Release
+├─ .github/workflows/             # GitHub Actions 自动化构建工作流（正式发布 / 日常构建）
+├─ crates/
+│  ├─ mynote-core/                # 核心存储、加密、索引、历史、知识图谱、备份与 MCP 协议层（零 GUI 依赖）
+│  ├─ mynote-mcp/                 # 独立 Stdio MCP Server 二进制（支持普通库离线与安全库回环代理）
+│  ├─ mynote-sync/                # 端到端加密同步引擎、OPAQUE 认证、WebSocket 实时推送与三方合并
+│  ├─ mynote-cloud/               # Cloudflare Worker + Durable Object + R2 云同步与桌面更新分发服务（WASM）
+│  └─ mynote-app/                 # GPUI 原生桌面应用（后台服务层 backend/ + 视图组件层 ui/）
+├─ docs/                          # 架构、API/MCP、安全、同步、部署、更新与发布文档
+├─ scripts/                       # 跨平台打包、签名发布、安装器回归与性能基准脚本
+└─ skills/mynote/SKILL.md         # AI Agent Skill 模板（应用内可一键安装）
+```
+
+详细模块职责与数据流图见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+---
+
+## 开发、构建与发布
+
+### 本地开发与测试
+
+需要安装最新稳定版 Rust 工具链：
+
+```powershell
+# 启动桌面端调试
+cargo run -p mynote
+
+# 运行工作区全量测试与静态检查
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# 运行打包与更新发布脚本测试
+python -m unittest discover -s scripts -p "test_*.py"
+node --test scripts/publish-updates.test.mjs
+```
+
+### 维护者打包与发布入口
+
+维护者更新版本号与 [docs/CHANGELOG.md](docs/CHANGELOG.md) 并推送 `main` 后，可在仓库根目录使用以下入口：
 
 | 入口 | 作用 |
 | --- | --- |
-| [Build-Daily.cmd](Build-Daily.cmd) | 日常构建 Windows x64 和 Mac Apple Silicon 的安装版、便携版与离线合集，不发布 |
-| [Build-All.cmd](Build-All.cmd) | 只构建、校验并生成四平台八个独立包及离线合集，不发布 |
-| [Publish-All.cmd](Publish-All.cmd) | 可信发布机确认后推送版本标签、构建、上传草稿、签署清单、分发并回读，最后公开 GitHub Release |
+| [Build-Daily.cmd](Build-Daily.cmd) | 日常构建 Windows x64 与 Mac Apple Silicon 的安装版、便携版与离线合集，不发布 |
+| [Build-All.cmd](Build-All.cmd) | 构建并校验四平台八个独立包及离线合集，不发布 |
+| [Publish-All.cmd](Publish-All.cmd) | 可信发布机确认后推送版本标签、四平台构建、上传草稿、Ed25519 签名发布并回读验证，最终公开 GitHub Release |
 
-准备环境、输出目录及重试步骤见[桌面发布指南](docs/RELEASE.md)。
+详细环境要求、签名配置与重试流程见 [docs/RELEASE.md](docs/RELEASE.md)。
 
-本地开发调试可使用 `cargo run -p mynote`。
+---
 
-## 进阶文档
+## 文档导航
 
-- 架构与代码模块说明：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- 本地 HTTP API、MCP 与 AI Skill 完整文档：[docs/API_AND_MCP.md](docs/API_AND_MCP.md)
-- AI Skill 模板：[skills/mynote/SKILL.md](skills/mynote/SKILL.md)
+| 文档 | 内容说明 |
+| --- | --- |
+| [docs/CHANGELOG.md](docs/CHANGELOG.md) | 历次桌面版本更新记录 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 工程目录、5-Crate 模块职责、数据流与 UI 架构 |
+| [docs/V0.4.0.md](docs/V0.4.0.md) | v0.4 系列工作区功能、快捷键与升级说明 |
+| [docs/API_AND_MCP.md](docs/API_AND_MCP.md) | 本地 HTTP REST API、SSE、MCP Server 与 AI Skill 完整文档 |
+| [docs/SECURITY.md](docs/SECURITY.md) | 本地 / 云端使用方式、加密边界与隐私说明 |
+| [docs/SYNC_PROTOCOL.md](docs/SYNC_PROTOCOL.md) | 同步协议 v1、OPAQUE 认证、对象加密与冲突合并规范 |
+| [docs/CLOUD_DEPLOYMENT.md](docs/CLOUD_DEPLOYMENT.md) | Cloudflare Worker / Durable Object / R2 部署与维护指南 |
+| [docs/UPDATES.md](docs/UPDATES.md) | 应用内更新机制、签名校验、线上核验与故障排查 |
+| [docs/RELEASE.md](docs/RELEASE.md) | 维护者四平台打包、离线合集与正式发布流程 |
+| [docs/VALIDATION.md](docs/VALIDATION.md) | 各版本回归测试、性能基准与验收记录 |
+| [skills/mynote/SKILL.md](skills/mynote/SKILL.md) | AI Agent Skill 源模板 |

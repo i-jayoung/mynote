@@ -1,98 +1,165 @@
 # MyNote 架构与模块说明
 
-V0.3.0 在登录后切换到账号专属云端空间，未登录时使用原有本地目录。云端数据在桌面端使用加密工作缓存。桌面端使用 mynote-core 与 mynote-sync，mynote-cloud 独立构建为 WASM。普通库保持下文的 Markdown 路径模型，安全库通过虚拟目录访问加密对象。详见 [安全边界](SECURITY.md) 和 [云端协议](SYNC_PROTOCOL.md)。
+MyNote 采用 **纯 Rust Workspace + 分层解耦架构**。核心数据、加密、同步与 MCP 协议不依赖任何 GUI 框架；桌面端基于 Zed 开源的 **GPUI** 原生 GPU 渲染引擎（零 WebView / Electron）；云端同步与桌面更新分发由 `mynote-cloud` 编译为 WebAssembly 运行于 Cloudflare Workers。
 
-
-MyNote 采用 **纯 Rust Workspace + 分层解耦架构**，核心业务不依赖任何 GUI 框架，桌面端采用 Zed 开源的 **GPUI** 原生 GPU 渲染引擎（无 WebView / Electron）。
+未登录时应用直接操作本地 Markdown 目录；登录后切换至账号专属的端到端加密云端空间（桌面端使用加密工作缓存）。详见 [安全边界](SECURITY.md) 与 [同步协议](SYNC_PROTOCOL.md)。
 
 ---
 
-## 1. 目录结构
+## 1. 仓库目录结构
 
-```
+```text
 mynote/
-├─ Cargo.toml                     # Workspace 配置与 Release 优化参数
-├─ README.md                      # 项目总览与快速上手
-├─ docs/
-│  ├─ ARCHITECTURE.md             # 本文件：架构与模块职责
-│  └─ API_AND_MCP.md              # HTTP REST API、SSE、MCP 与 AI Skill 完整接口文档
+├─ Cargo.toml                         # Workspace 配置、统一版本号与编译优化参数
+├─ Cargo.lock                         # 锁定依赖树
+├─ LICENSE                            # MIT 开源许可
+├─ README.md                          # 项目总览、下载地址与快速上手
+├─ Build-Daily.cmd                    # 双平台日常打包入口（不发布）
+├─ Build-All.cmd                      # 四平台全量打包入口（不发布）
+├─ Publish-All.cmd                    # 可信发布机一键发布入口
+├─ .github/
+│  └─ workflows/
+│     ├─ build-desktop.yml            # 四平台正式发布构建工作流（Win x64/ARM64 + Mac ARM64/x86_64）
+│     └─ build-daily.yml              # 双平台日常构建工作流（Win x64 + Mac ARM64）
+├─ docs/                              # 全部设计与使用文档
+│  ├─ API_AND_MCP.md                  # HTTP REST API、SSE、MCP 与 AI Skill 完整接口文档
+│  ├─ ARCHITECTURE.md                 # 本文件：架构与模块职责
+│  ├─ CHANGELOG.md                    # 历次版本更新记录（发布脚本读取源）
+│  ├─ CLOUD_DEPLOYMENT.md             # Cloudflare Worker / R2 / DO 部署维护指南
+│  ├─ RELEASE.md                      # 桌面端打包、校验与发布指南
+│  ├─ SECURITY.md                     # 安全边界、加密机制与使用说明
+│  ├─ SYNC_PROTOCOL.md                # 云端同步协议 v1 规范
+│  ├─ UPDATES.md                      # 应用内更新机制与签名排查
+│  ├─ V0.4.0.md                       # v0.4 系列工作区功能与升级指南
+│  └─ VALIDATION.md                   # 回归测试、性能基准与验收记录
+├─ scripts/                           # 打包、签名、安装器与基准测试脚本
+│  ├─ build_all.py                    # GitHub Actions 编排、归档验签、离线合集组装与发布入口
+│  ├─ test_build_all.py               # build_all.py 单元测试
+│  ├─ Build-Windows.ps1               # Windows x64/ARM64 编译、校验与 Inno Setup / 便携打包
+│  ├─ build-macos.sh                  # macOS ARM64/x86_64 编译、签名、pkg 与便携打包
+│  ├─ windows.iss                     # Inno Setup 7 中文安装向导脚本
+│  ├─ desktop-build.rs                # Windows 版本信息与图标资源嵌入 build script
+│  ├─ installer_assets.rs             # 跨平台版本号编码与多尺寸图标生成器
+│  ├─ Install-Windows.cmd             # Windows 离线合集自动选架构与校验启动器
+│  ├─ Install-Mac.command             # macOS 离线合集自动选架构与校验启动器
+│  ├─ Release-Desktop.ps1             # Windows 发布机 DPAPI 私钥解封与发布包装脚本
+│  ├─ publish-updates.mjs             # Ed25519 清单签名、R2 上传裁剪与线上回读验证
+│  ├─ publish-updates.test.mjs        # publish-updates.mjs 单元测试
+│  ├─ Test-WindowsInstaller.ps1       # Windows 安装/升级/降级拦截/卸载隔离回归脚本
+│  └─ Test-WorkspacePerformance.ps1   # 万篇笔记原生窗口启动与切换压测脚本
 ├─ skills/
-│  └─ mynote/SKILL.md             # AI Agent Skill 模板（应用内可一键安装）
+│  └─ mynote/SKILL.md                 # AI Agent Skill 源模板（应用内一键安装）
 └─ crates/
-   ├─ mynote-core/                # 核心存储与协议层（零 GUI 依赖，可独立单测/复用）
-   │  └─ src/
-   │     ├─ lib.rs                # 对外导出
-   │     ├─ backup.rs             # 快照、内容摘要、恢复与本地/WebDAV/S3/Git 提供方
-   │     ├─ config.rs             # AppConfig 持久化（%APPDATA%/mynote/config.json）与令牌生成
-   │     ├─ models.rs             # Note / NoteSummary / FolderInfo / TagInfo / VaultEvent
-   │     ├─ frontmatter.rs        # YAML Frontmatter 解析与序列化
-   │     ├─ vault.rs              # .md 原子读写、多级文件夹 CRUD、标签全局增删改、回收站删除
-   │     ├─ locations.rs          # 普通库本机 SQLite 目录和路径索引
-   │     ├─ history.rs            # 本机版本与异常草稿
-   │     ├─ clients.rs            # MCP 客户端凭据校验和目录授权
-   │     ├─ review.rs             # 外部写入提案
-   │     ├─ knowledge.rs          # 任务、链接、模板与每日笔记
-   │     └─ mcp.rs                # 共享 MCP JSON-RPC 2.0 处理器
-   ├─ mynote-mcp/                 # 独立 Stdio MCP Server 二进制
-   │  └─ src/main.rs              # 读取 stdin/stdout JSON-RPC，无需打开桌面端即可读写笔记
-   └─ mynote-app/                 # GPUI 原生桌面端
-      └─ src/
-         ├─ main.rs               # 启动入口、主题与快捷键绑定、主窗口创建
-         ├─ theme.rs              # 暗灰 + 琥珀金 / 青绿 / 紫罗兰语义色板
-         ├─ backend/              # 后台服务层（与 GPUI 视图解耦）
-         │  ├─ mod.rs             # AppBackend 状态协调、Skill 安装、MCP 配置生成
-         │  ├─ backup.rs          # 后台任务、定时判断、恢复写锁与配置持久化
-         │  ├─ api.rs             # Axum 本地 REST API + SSE + Streamable HTTP MCP
-         │  ├─ watcher.rs         # notify 文件系统监听（400ms 防抖，自动跟随切换目录）
-         │  └─ hotkeys.rs         # global-hotkey 系统级全局快捷键
-         └─ ui/                   # GPUI 视图层（按区域和职责拆分）
-            ├─ mod.rs             # MyNoteApp 主视图、Actions、CRUD 协调与根 Render
-            ├─ state.rs           # EditorMode / ActiveOverlay / DeleteTarget / NoteContextMenu
-            ├─ helpers.rs         # 缓动函数（ease_out_cubic）、公共小组件与时间格式化
-            ├─ titlebar.rs        # 自定义 38px 标题栏（独立拖拽区 + 搜索入口 + 原生窗口控制）
-            ├─ sidebar.rs         # 左侧导航栏（新建、视图、多级文件夹、标签增删改、API/设置底栏）
-            ├─ note_list.rs       # 中栏笔记列表（筛选、原生滚动条、指示条动画、右键菜单触发）
-            ├─ editor.rs          # 右栏编辑器（面包屑、编辑/分栏/预览、格式工具栏、Markdown 预览）
-            ├─ modals.rs          # 命令面板、快速记录、文件夹/标签弹窗、二次删除确认弹窗
-            ├─ settings.rs        # 本地模式 6 个标签，登录后隐藏存储位置，默认打开账号与同步
-            ├─ backup.rs          # 平台表单、快照历史、二次确认、任务调度和退出等待
-            └─ context_menu.rs    # 笔记卡片浮动右键上下文菜单
+   ├─ mynote-core/                    # 核心存储、加密、索引、历史、知识图谱、备份与 MCP 协议层
+   ├─ mynote-mcp/                     # 独立 Stdio MCP Server 二进制
+   ├─ mynote-sync/                    # 端到端加密同步客户端、引擎、实时推送与三方合并
+   ├─ mynote-cloud/                   # Cloudflare Worker + Durable Object + R2 服务端（WASM）
+   └─ mynote-app/                     # GPUI 原生桌面端
 ```
 
 ---
 
-## 2. 数据流与同步机制
+## 2. Workspace 各 Crate 模块职责
 
-```
+### 2.1 `crates/mynote-core`（零 GUI 依赖核心层）
+
+| 模块 | 职责说明 |
+| --- | --- |
+| `models.rs` | `Note`、`NoteSummary`、`FolderInfo`、`TagInfo`、`VaultEvent` 等领域模型 |
+| `frontmatter.rs` | YAML Frontmatter 解析与保真序列化 |
+| `vault.rs` | 普通库 `.md` 原子读写、多级文件夹 CRUD、全局标签增删改、回收站与库迁移 |
+| `secure_vault.rs` | 安全库加密对象存储、虚拟目录树与回收站管理 |
+| `crypto.rs` | 单篇笔记加密与 XChaCha20-Poly1305 / Argon2id / HKDF 密码学原语 |
+| `key_manager.rs` | 库主密钥封装、解锁、轮换与恢复密钥管理 |
+| `credentials.rs` | 操作系统凭据保护（Windows DPAPI / macOS 本机密钥文件） |
+| `config.rs` | `AppConfig`、快捷键配置、备份配置与令牌生成 |
+| `locations.rs` | 普通库本机 SQLite 目录与路径缓存索引 |
+| `history.rs` | 本机加密版本历史与异常草稿检查点 |
+| `knowledge.rs` | 跨库待办任务、Wiki 链接 / 反向链接 / 重复正文检测、模板与每日笔记 |
+| `clients.rs` | MCP 客户端独立令牌签发、哈希校验与目录作用域授权 |
+| `review.rs` | 外部 AI / API 覆盖修改提案的存储、差异校验与审批 |
+| `mcp.rs` | 共享 MCP JSON-RPC 2.0 协议处理器（工具、Resources、Prompts） |
+| `snapshot.rs` | 安全库 `.mnbak` 加密快照与内容摘要 |
+| `backup.rs` | 本地目录、WebDAV、S3、GitHub/Gitee 与同步云端备份提供方及恢复逻辑 |
+
+### 2.2 `crates/mynote-mcp`（独立 Stdio MCP Server）
+
+- `src/main.rs`：实现基于 `stdin`/`stdout` 的 JSON-RPC 2.0 MCP 服务。普通库可离线直接读写并带文件锁保护；安全库（或 `--secure` 参数）自动通过回环接口代理到运行中的桌面端 `/mcp` 端点。
+
+### 2.3 `crates/mynote-sync`（端到端加密同步引擎）
+
+| 模块 | 职责说明 |
+| --- | --- |
+| `protocol.rs` | 客户端与云端共享的同步协议数据结构与 OPAQUE / 对象请求模型 |
+| `client.rs` | HTTPS 同步客户端、设备会话令牌刷新与 R2 对象传输 |
+| `engine.rs` | 本地 SQLite 同步状态库（`objects` / `bases` / `inbox` / `outbox`）、增量推拉与冲突保护 |
+| `merge.rs` | Frontmatter 字段级合并与正文行级三方合并（diff3） |
+| `realtime.rs` | Durable Object WebSocket 实时变更订阅与自适应降级轮询 |
+
+### 2.4 `crates/mynote-cloud`（Cloudflare Worker 云端服务）
+
+- `src/lib.rs` / `src/service.rs`：WASM 网关与 SQLite Durable Object 协调器，处理 OPAQUE 认证、设备会话、限流、WebSocket Hibernation 实时推送与 R2 密文对象/备份路由。
+- `src/updates.rs`：独立的匿名桌面更新下载白名单路由（`/v1/updates/latest.json` 及匹配版本号的四平台安装/便携包）。
+- `package-worker.mjs` / `Deploy.ps1` / `local.mjs` / `updates.test.mjs`：Worker 构建、部署与 Miniflare 本地仿真测试脚本。
+
+### 2.5 `crates/mynote-app`（GPUI 原生桌面端）
+
+- **入口与基础层**：
+  - `main.rs`：启动入口、图标资源注册、系统菜单、窗口创建与生命周期
+  - `theme.rs`：暗灰 + 琥珀金 / 青绿 / 紫罗兰设计 Token
+  - `markdown_font.rs` & `markdown_font/platform.rs`：跨平台中英文斜体合成与字体回退处理
+- **后台服务层 `src/backend/`**：
+  - `mod.rs`：`AppBackend` 状态协调、速率限制器、Skill 安装与 MCP 配置生成
+  - `api.rs`：Axum 本地 REST API、SSE 事件流与 Streamable HTTP MCP 端点
+  - `sync.rs`：云端登录/切换、后台同步调度与设备管理
+  - `backup.rs`：定时备份调度、退出等待与恢复写锁
+  - `updates.rs`：应用内更新检查、Ed25519 验签、下载校验与安装引导
+  - `watcher.rs`：`notify` 文件系统监听（防抖与自写抑制）
+  - `hotkeys.rs`、`tray.rs`、`card_window.rs`、`mac.rs`：全局快捷键、系统托盘、桌面便签窗口控制与 macOS 平台集成
+  - `icon_art.rs`、`image_loader.rs`：矢量图标光栅化与受限并发/缓存的异步图片加载器
+- **GPUI 视图层 `src/ui/`**：
+  - **主框架与导航**：`mod.rs`（主视图与协调器）、`state.rs`、`helpers.rs`、`titlebar.rs`、`sidebar.rs`、`note_list.rs`、`tabs.rs`、`tab_view.rs`、`workspace.rs`、`search.rs`、`context_menu.rs`、`batch.rs`
+  - **编辑与渲染**：`editor.rs`、`editing.rs`、`typewriter.rs`、`markdown_ext.rs`、`mermaid.rs`、`table.rs`、`wiki.rs`、`assets.rs`
+  - **知识、历史与审阅**：`knowledge.rs`、`history.rs`、`review.rs`
+  - **悬浮便签与弹窗设置**：`desktop_card.rs`、`modals.rs`、`settings.rs`、`security.rs`、`backup.rs`、`updates.rs`
+  - **原生窗口回归测试**：`smoke.rs`（Windows 隐藏窗口交互与压测套件）
+
+---
+
+## 3. 数据流与同步机制
+
+```text
 用户编辑 / 快捷键 ──┐
-本地 HTTP API ─────┼──▶ Vault (mynote-core) ──▶ 本地 *.md 文件（原子重命名写入）
+本地 HTTP API ─────┼──▶ Vault (mynote-core) ──▶ 本地 *.md / 加密库对象（原子写入）
 MCP (HTTP / Stdio) ┘            │
                                 ▼
                      broadcast::Sender<VaultEvent>
                                 │
-             ┌──────────────────┴──────────────────┐
-             ▼                                     ▼
-     GPUI 后台轮询任务                      SSE (/v1/events)
-   实时刷新列表 + 弹窗提示                 推送给外部自动化脚本
+        ┌───────────────────────┼───────────────────────┐
+        ▼                       ▼                       ▼
+ GPUI 界面实时刷新       SSE (/v1/events)       mynote-sync 后台引擎
+（列表/标签/关联面板）   （外部自动化订阅）     （加密上传 + WS 实时推送）
 ```
 
-- **写入协调**　桌面端、便签、本地 REST 和 HTTP MCP 共享 `AppBackend.vault`。独立 Stdio MCP 可离线打开已有普通库。各进程通过按库划分的文件锁协调笔记写入，使用预期版本检查和原子文件替换。外部编辑器不会遵守该文件锁。编辑冲突优先尝试三方合并，有歧义时另存副本。
-- **访问与修改**　工作区只在用户打开或激活笔记时更新最近访问。文件监听、后台同步、提案审批和索引刷新不记录访问。标签固定与笔记置顶分别保存。
-- **外部编辑感知**：`backend/watcher.rs` 递归监听笔记目录，外部编辑器（如 VS Code）或网盘同步修改文件后自动触发刷新。
-- **配置与数据隔离**　应用配置保存凭据引用。每库的设备目录另存工作区、目录索引、历史、客户端授权和提案。安全库用库密钥保护工作区、历史与授权记录，锁定后不读取正文。
-- **启动和搜索**　普通库在 GPUI 初始化时并行读取本机 SQLite 目录和路径缓存。核对库根路径后，恢复活动文档及其选区。后台独立打开普通库并重建内存正文、待办和引用信息。启动期间的已保存改动优先于扫描快照。常规保存只替换单篇目录和搜索记录。
+- **写入协调**：桌面端、悬浮便签、本地 REST 与 HTTP MCP 共享 `AppBackend.vault`；独立 Stdio MCP 可离线打开普通库。各进程通过按库划分的文件锁与预期版本检查协调写入，编辑冲突优先尝试三方合并，有歧义时保留冲突副本。
+- **访问与修改分离**：工作区只在用户主动打开或激活笔记时更新最近访问；文件监听、后台同步、提案审批与索引刷新不污染访问记录。标签固定与笔记置顶各自独立保存。
+- **外部编辑感知**：`backend/watcher.rs` 递归监听普通笔记目录，外部编辑器（如 VS Code）或网盘同步写入后自动刷新界面。
+- **配置与数据隔离**：主配置仅存凭据引用；每个库在设备应用数据目录内独立保存工作区、SQLite 路径索引、加密历史、客户端授权与提案。安全库使用库密钥加密工作区、历史与授权，锁库后不读取正文。
+- **启动与搜索**：普通库在 GPUI 初始化时并行预读本机 SQLite 目录缓存，快速恢复活动标签与选区；后台独立重建内存全文、待办与双向链接索引，常规保存增量更新单篇记录。
 
 ---
 
-## 3. UI 布局与性能原则
+## 4. UI 布局与交互原则
 
-- **原生绘制**　GPUI 在 Windows 和 macOS 上使用平台图形后端绘制界面与 Markdown。标签栏和普通列表只构造视口附近的条目。
-- **防挤压滚动**：所有滚动区域统一采用「外层 `overflow_y_scrollbar()` + 内层 `v_flex().w_full()` + 子项 `flex_shrink_0()`」，确保列表条目、侧边栏与弹窗在任意内容量下都不会挤压裁切。
-- **独立拖拽区**：自定义标题栏将交互控件（路径按钮、搜索框）与 `WindowControlArea::Drag` 隔离，避免 Windows 拖拽热区吞掉点击事件。
-- **删除与恢复**　删除笔记时移入库内回收站。批量删除需确认，清理最近访问只修改本地访问记录。
+- **原生绘制与虚拟化**：GPUI 在 Windows 与 macOS 上原生绘制界面与 Markdown；标签栏与笔记列表按视口构造可见条目，保持万篇库下毫秒级切换。
+- **防挤压滚动**：所有滚动容器统一采用「外层 `overflow_y_scrollbar()` + 内层 `v_flex().w_full()` + 子项 `flex_shrink_0()`」，确保列表、侧栏与弹窗在任意内容量下均不挤压裁切。
+- **独立拖拽区**：自定义 38px 标题栏将交互控件与 `WindowControlArea::Drag` 严格隔离，macOS 垂直居中原生交通灯按钮。
+- **删除保护**：普通删除优先进入回收站，单篇加密笔记需先取消加密才允许删除，批量删除与危险操作均带二次确认。
 
-## 桌面构建与分发
+---
 
-Cargo 工作区版本是唯一版本源。GitHub Actions 在 Windows x64、Windows ARM64 和两类 Mac 上生成四份归档；每份有原生向导、免安装包及对应摘要。桌面和 MCP 保持 Rust 原生实现。Python 仅在维护者电脑编排任务，不随应用安装。
+## 5. 桌面构建与分发
 
-`scripts/build_all.py` 核对 Git SHA、归档、程序架构和文件摘要。发布机使用 `scripts/Release-Desktop.ps1` 和 `scripts/publish-updates.mjs` 签发清单，Worker 只允许下载匹配版本的八类文件。安装版沿用旧平台键；便携版在其后追加 `-portable`。详见[发布指南](RELEASE.md)。
+根目录 `Cargo.toml` 的 `[workspace.package].version` 是唯一版本号来源。GitHub Actions 在 Windows x64、Windows ARM64、macOS Apple Silicon 与 macOS Intel 四种目标上生成原生安装器、免安装便携包及 `.sha256` 摘要。
+
+维护者使用 `scripts/build_all.py` 校验 Git SHA、归档摘要、PE/Mach-O 架构与便携标记；正式发布经由 `scripts/Release-Desktop.ps1` 与 `scripts/publish-updates.mjs` 完成 Ed25519 签名、R2 生产上传、线上回读验签与 GitHub Release 公开。详见 [桌面发布指南](RELEASE.md)。

@@ -1,24 +1,24 @@
 //! Right editor workspace: breadcrumbs, 3-mode switcher (Edit / Split / Preview),
 //! Markdown formatting toolbar, title/tags metadata, Rope Textarea, and native Markdown TextView.
 
+use super::MyNoteApp;
 use super::helpers::Pressable as _;
 use super::helpers::{FormInput, ease_out_cubic, fmt_date};
 use super::state::{CryptoDialogMode, EditorMode, FolderDropdownState, TagDialogMode};
-use super::MyNoteApp;
 use crate::theme as t;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    canvas, div, fill, point, px, rems, rgb, rgba, size, Animation, AnimationExt, AnyElement,
-    Bounds, ClipboardItem, ContentMask, Context, Corners, Entity, Focusable as _, HighlightStyle,
-    ImageSource, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, Overflow,
-    ParentElement, Pixels, Render, SharedString, SpringAnimation, SpringConfig,
-    StatefulInteractiveElement, StyleRefinement, Styled, Subscription, Window,
+    Animation, AnimationExt, AnyElement, Bounds, ClipboardItem, ContentMask, Context, Corners,
+    Entity, Focusable as _, HighlightStyle, ImageSource, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, Overflow, ParentElement, Pixels, Render, SharedString,
+    SpringAnimation, SpringConfig, StatefulInteractiveElement, StyleRefinement, Styled,
+    Subscription, Window, canvas, div, fill, point, px, rems, rgb, rgba, size,
 };
 use gpui_component::highlighter::HighlightTheme;
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::scroll::Scrollbar;
 use gpui_component::text::{TextView, TextViewStyle};
-use gpui_component::{h_flex, v_flex, ActiveTheme as _, Icon, IconName, Sizable as _};
+use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName as LucideIcon;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -55,7 +55,11 @@ pub(super) fn copy_code_button(
         .text_size(px(11.))
         .text_color(if copied { t::teal() } else { t::fg2() })
         .when(!copied, |button| {
-            button.hover(|h| h.bg(t::bg4()).border_color(t::amber().opacity(0.6)).text_color(t::amber()))
+            button.hover(|h| {
+                h.bg(t::bg4())
+                    .border_color(t::amber().opacity(0.6))
+                    .text_color(t::amber())
+            })
         })
         .active(|a| a.bg(t::amber_bg()))
         .pressable()
@@ -64,7 +68,9 @@ pub(super) fn copy_code_button(
             cx.write_to_clipboard(ClipboardItem::new_string(source.to_string()));
             feedback.update(cx, |timer, cx| {
                 *timer = Some(cx.spawn(async move |weak, cx| {
-                    cx.background_executor().timer(Duration::from_millis(1600)).await;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1600))
+                        .await;
                     let _ = weak.update(cx, |timer, cx| {
                         *timer = None;
                         cx.notify();
@@ -77,7 +83,11 @@ pub(super) fn copy_code_button(
 }
 
 impl MyNoteApp {
-    pub(super) fn render_editor(&self, dock: super::knowledge::Dock, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_editor(
+        &self,
+        dock: super::knowledge::Dock,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let note = self.active_note.as_ref();
         let has_note = note.is_some();
         let in_trash = self.is_trash_view();
@@ -114,7 +124,9 @@ impl MyNoteApp {
                 .when(on, |s| {
                     s.text_color(t::fg()).font_weight(gpui::FontWeight::MEDIUM)
                 })
-                .when(!on, |s| s.text_color(t::fg3()).hover(|h| h.text_color(t::fg2())))
+                .when(!on, |s| {
+                    s.text_color(t::fg3()).hover(|h| h.text_color(t::fg2()))
+                })
                 .pressable()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.set_editor_mode(target, window, cx);
@@ -1611,11 +1623,7 @@ impl MyNoteApp {
                                         div()
                                             .flex_1()
                                             .min_w(px(0.))
-                                            .text_size(px(if h.level <= 2 {
-                                                12.5
-                                            } else {
-                                                12.
-                                            }))
+                                            .text_size(px(if h.level <= 2 { 12.5 } else { 12. }))
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
@@ -1823,192 +1831,191 @@ impl Render for SmoothCaretOverlay {
         let target = self.target.clone();
         let bg = self.bg;
         let anim = self.anim.clone();
-        div()
-            .absolute()
-            .inset_0()
-            .child(
-                canvas(
-                    move |_bounds, _window, _cx| (),
-                    move |_bounds, (), window, cx| {
-                        let Some(sample) = target.sample(window, cx) else {
-                            return;
-                        };
-                        let mut st = anim.borrow_mut();
-                        if !sample.focused || sample.has_selection || sample.composing {
-                            st.initialized = false;
-                            st.ink_fades.clear();
-                            st.last_frame = None;
-                            return;
-                        }
+        div().absolute().inset_0().child(
+            canvas(
+                move |_bounds, _window, _cx| (),
+                move |_bounds, (), window, cx| {
+                    let Some(sample) = target.sample(window, cx) else {
+                        return;
+                    };
+                    let mut st = anim.borrow_mut();
+                    if !sample.focused || sample.has_selection || sample.composing {
+                        st.initialized = false;
+                        st.ink_fades.clear();
+                        st.last_frame = None;
+                        return;
+                    }
 
-                        let now = Instant::now();
-                        let dt = st
-                            .last_frame
-                            .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.001, 0.05))
-                            .unwrap_or(0.016);
-                        st.last_frame = Some(now);
+                    let now = Instant::now();
+                    let dt = st
+                        .last_frame
+                        .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.001, 0.05))
+                        .unwrap_or(0.016);
+                    st.last_frame = Some(now);
 
-                        let tx: f32 = sample.caret.origin.x.into();
-                        let ty: f32 = sample.caret.origin.y.into();
-                        let tw: f32 = sample.caret.size.width.into();
-                        let th: f32 = sample.caret.size.height.into();
-                        let sx: f32 = sample.scroll_x.into();
-                        let sy: f32 = sample.scroll_y.into();
-                        let cx_origin: f32 = sample.clip.origin.x.into();
-                        let cy_origin: f32 = sample.clip.origin.y.into();
+                    let tx: f32 = sample.caret.origin.x.into();
+                    let ty: f32 = sample.caret.origin.y.into();
+                    let tw: f32 = sample.caret.size.width.into();
+                    let th: f32 = sample.caret.size.height.into();
+                    let sx: f32 = sample.scroll_x.into();
+                    let sy: f32 = sample.scroll_y.into();
+                    let cx_origin: f32 = sample.clip.origin.x.into();
+                    let cy_origin: f32 = sample.clip.origin.y.into();
 
-                        if !st.initialized {
-                            st.initialized = true;
-                            st.cur_x = tx;
-                            st.cur_y = ty;
-                            st.cur_h = th;
-                            st.prev_target_x = tx;
-                            st.prev_target_y = ty;
-                            st.prev_text_len = sample.text_len;
-                            st.prev_scroll_x = sx;
-                            st.prev_scroll_y = sy;
-                            st.prev_clip_x = cx_origin;
-                            st.prev_clip_y = cy_origin;
-                            st.last_frame = None;
-                            return;
-                        }
-
-                        // Keep caret & active ink-fade veils locked cleanly to scrolling, modal motion, and focus-mode sliding
-                        let dsx = (sx - st.prev_scroll_x) + (cx_origin - st.prev_clip_x);
-                        let dsy = (sy - st.prev_scroll_y) + (cy_origin - st.prev_clip_y);
-                        if dsx.abs() > 0.01 || dsy.abs() > 0.01 {
-                            st.cur_x += dsx;
-                            st.prev_target_x += dsx;
-                            st.cur_y += dsy;
-                            st.prev_target_y += dsy;
-                            for f in &mut st.ink_fades {
-                                f.left += dsx;
-                                f.top += dsy;
-                            }
-                            st.prev_scroll_x = sx;
-                            st.prev_scroll_y = sy;
-                            st.prev_clip_x = cx_origin;
-                            st.prev_clip_y = cy_origin;
-                        }
-
-                        // Detect newly typed character / IME commit on the same line -> soft fade-in reveal;
-                        // on deletion, immediately clear pending ink-fade veils so rapid Backspace feels crisp.
-                        let dx_target = tx - st.prev_target_x;
-                        let dy_target = ty - st.prev_target_y;
-                        if sample.text_len < st.prev_text_len {
-                            st.ink_fades.clear();
-                        } else if sample.text_len > st.prev_text_len
-                            && dx_target > 1.5
-                            && dx_target < 220.0
-                            && dy_target.abs() < 2.5
-                        {
-                            let fade_left = (st.prev_target_x - 0.5).max(0.0);
-                            st.ink_fades.push(InkFadeRect {
-                                left: fade_left,
-                                width: dx_target + 1.5,
-                                top: ty,
-                                height: th,
-                                started: now,
-                            });
-                            if st.ink_fades.len() > 24 {
-                                st.ink_fades.remove(0);
-                            }
-                        }
-
-                        // Snap on large jumps (note switch / big scroll), glide smoothly on normal edits & navigation
-                        let jump = (tx - st.cur_x).hypot(ty - st.cur_y);
-                        if jump > 280.0 {
-                            st.cur_x = tx;
-                            st.cur_y = ty;
-                            st.cur_h = th;
-                        } else {
-                            // Fast critically damped exponential glide (~42ms crisp settle, low GPU frame count)
-                            let factor = 1.0 - (-38.0 * dt).exp();
-                            st.cur_x += (tx - st.cur_x) * factor;
-                            st.cur_y += (ty - st.cur_y) * factor;
-                            st.cur_h += (th - st.cur_h) * factor;
-                        }
-
+                    if !st.initialized {
+                        st.initialized = true;
+                        st.cur_x = tx;
+                        st.cur_y = ty;
+                        st.cur_h = th;
                         st.prev_target_x = tx;
                         st.prev_target_y = ty;
                         st.prev_text_len = sample.text_len;
+                        st.prev_scroll_x = sx;
+                        st.prev_scroll_y = sy;
+                        st.prev_clip_x = cx_origin;
+                        st.prev_clip_y = cy_origin;
+                        st.last_frame = None;
+                        return;
+                    }
 
-                        // Prune finished ink-fade reveals (> 115ms)
-                        const FADE_MS: f32 = 115.0;
-                        st.ink_fades
-                            .retain(|f| now.duration_since(f.started).as_secs_f32() * 1000.0 < FADE_MS);
+                    // Keep caret & active ink-fade veils locked cleanly to scrolling, modal motion, and focus-mode sliding
+                    let dsx = (sx - st.prev_scroll_x) + (cx_origin - st.prev_clip_x);
+                    let dsy = (sy - st.prev_scroll_y) + (cy_origin - st.prev_clip_y);
+                    if dsx.abs() > 0.01 || dsy.abs() > 0.01 {
+                        st.cur_x += dsx;
+                        st.prev_target_x += dsx;
+                        st.cur_y += dsy;
+                        st.prev_target_y += dsy;
+                        for f in &mut st.ink_fades {
+                            f.left += dsx;
+                            f.top += dsy;
+                        }
+                        st.prev_scroll_x = sx;
+                        st.prev_scroll_y = sy;
+                        st.prev_clip_x = cx_origin;
+                        st.prev_clip_y = cy_origin;
+                    }
 
-                        let dist = (tx - st.cur_x).hypot(ty - st.cur_y);
-                        let gliding = dist > 0.5;
-                        let fading = !st.ink_fades.is_empty();
+                    // Detect newly typed character / IME commit on the same line -> soft fade-in reveal;
+                    // on deletion, immediately clear pending ink-fade veils so rapid Backspace feels crisp.
+                    let dx_target = tx - st.prev_target_x;
+                    let dy_target = ty - st.prev_target_y;
+                    if sample.text_len < st.prev_text_len {
+                        st.ink_fades.clear();
+                    } else if sample.text_len > st.prev_text_len
+                        && dx_target > 1.5
+                        && dx_target < 220.0
+                        && dy_target.abs() < 2.5
+                    {
+                        let fade_left = (st.prev_target_x - 0.5).max(0.0);
+                        st.ink_fades.push(InkFadeRect {
+                            left: fade_left,
+                            width: dx_target + 1.5,
+                            top: ty,
+                            height: th,
+                            started: now,
+                        });
+                        if st.ink_fades.len() > 24 {
+                            st.ink_fades.remove(0);
+                        }
+                    }
 
-                        if !gliding && !fading {
-                            st.cur_x = tx;
-                            st.cur_y = ty;
-                            st.cur_h = th;
-                            // Reset last_frame when resting so the first frame of the next keystroke
-                            // uses a crisp 16ms step instead of a clamped 50ms 78% jump!
-                            st.last_frame = None;
-                            return;
+                    // Snap on large jumps (note switch / big scroll), glide smoothly on normal edits & navigation
+                    let jump = (tx - st.cur_x).hypot(ty - st.cur_y);
+                    if jump > 280.0 {
+                        st.cur_x = tx;
+                        st.cur_y = ty;
+                        st.cur_h = th;
+                    } else {
+                        // Fast critically damped exponential glide (~42ms crisp settle, low GPU frame count)
+                        let factor = 1.0 - (-38.0 * dt).exp();
+                        st.cur_x += (tx - st.cur_x) * factor;
+                        st.cur_y += (ty - st.cur_y) * factor;
+                        st.cur_h += (th - st.cur_h) * factor;
+                    }
+
+                    st.prev_target_x = tx;
+                    st.prev_target_y = ty;
+                    st.prev_text_len = sample.text_len;
+
+                    // Prune finished ink-fade reveals (> 115ms)
+                    const FADE_MS: f32 = 115.0;
+                    st.ink_fades
+                        .retain(|f| now.duration_since(f.started).as_secs_f32() * 1000.0 < FADE_MS);
+
+                    let dist = (tx - st.cur_x).hypot(ty - st.cur_y);
+                    let gliding = dist > 0.5;
+                    let fading = !st.ink_fades.is_empty();
+
+                    if !gliding && !fading {
+                        st.cur_x = tx;
+                        st.cur_y = ty;
+                        st.cur_h = th;
+                        // Reset last_frame when resting so the first frame of the next keystroke
+                        // uses a crisp 16ms step instead of a clamped 50ms 78% jump!
+                        st.last_frame = None;
+                        return;
+                    }
+
+                    let clip = ContentMask {
+                        bounds: sample.clip,
+                    };
+                    window.with_content_mask(Some(clip), |window| {
+                        // 1. Subtle character ink-fade reveal veil (dissolves background over newly inserted glyphs)
+                        for f in &st.ink_fades {
+                            let p = (now.duration_since(f.started).as_secs_f32() * 1000.0
+                                / FADE_MS)
+                                .clamp(0.0, 1.0);
+                            let ease = 1.0 - (1.0 - p).powi(3);
+                            let veil_alpha = (1.0 - ease) * 0.72;
+                            let rect = Bounds::new(
+                                point(px(f.left), px(f.top)),
+                                size(px(f.width), px(f.height)),
+                            );
+                            window.paint_quad(fill(rect, bg.opacity(veil_alpha)));
+                            // Whisper-soft warm amber sheen while emerging
+                            let sheen_alpha = (1.0 - ease) * 0.08;
+                            window.paint_quad(
+                                fill(rect, t::amber().opacity(sheen_alpha))
+                                    .corner_radii(Corners::all(px(3.))),
+                            );
                         }
 
-                        let clip = ContentMask { bounds: sample.clip };
-                        window.with_content_mask(Some(clip), |window| {
-                            // 1. Subtle character ink-fade reveal veil (dissolves background over newly inserted glyphs)
-                            for f in &st.ink_fades {
-                                let p = (now.duration_since(f.started).as_secs_f32() * 1000.0 / FADE_MS)
-                                    .clamp(0.0, 1.0);
-                                let ease = 1.0 - (1.0 - p).powi(3);
-                                let veil_alpha = (1.0 - ease) * 0.72;
-                                let rect = Bounds::new(
-                                    point(px(f.left), px(f.top)),
-                                    size(px(f.width), px(f.height)),
-                                );
-                                window.paint_quad(fill(rect, bg.opacity(veil_alpha)));
-                                // Whisper-soft warm amber sheen while emerging
-                                let sheen_alpha = (1.0 - ease) * 0.08;
-                                window.paint_quad(
-                                    fill(rect, t::amber().opacity(sheen_alpha))
-                                        .corner_radii(Corners::all(px(3.))),
-                                );
-                            }
+                        // 2. While mid-glide, tightly mask only the snapped native caret at target
+                        // so only ONE crisp smooth caret shows on both 1x Windows and 2x macOS Retina.
+                        if gliding {
+                            let mask_bounds = Bounds::new(
+                                point(px(tx - 0.25), px(ty - 0.5)),
+                                size(px(tw.max(1.5) + 0.5), px(th + 1.0)),
+                            );
+                            window.paint_quad(fill(mask_bounds, bg));
 
-                            // 2. While mid-glide, tightly mask only the snapped native caret at target
-                            // so only ONE crisp smooth caret shows on both 1x Windows and 2x macOS Retina.
-                            if gliding {
-                                let mask_bounds = Bounds::new(
-                                    point(px(tx - 0.25), px(ty - 0.5)),
-                                    size(px(tw.max(1.5) + 0.5), px(th + 1.0)),
-                                );
-                                window.paint_quad(fill(mask_bounds, bg));
+                            // Soft ambient glow around the gliding caret
+                            let glow_bounds = Bounds::new(
+                                point(px(st.cur_x - 2.0), px(st.cur_y)),
+                                size(px(6.0), px(st.cur_h)),
+                            );
+                            window.paint_quad(
+                                fill(glow_bounds, t::amber().opacity(0.18))
+                                    .corner_radii(Corners::all(px(3.))),
+                            );
 
-                                // Soft ambient glow around the gliding caret
-                                let glow_bounds = Bounds::new(
-                                    point(px(st.cur_x - 2.0), px(st.cur_y)),
-                                    size(px(6.0), px(st.cur_h)),
-                                );
-                                window.paint_quad(
-                                    fill(glow_bounds, t::amber().opacity(0.18))
-                                        .corner_radii(Corners::all(px(3.))),
-                                );
+                            // Crisp 2px rounded warm-amber gliding caret
+                            let caret_bounds = Bounds::new(
+                                point(px(st.cur_x), px(st.cur_y)),
+                                size(px(2.0), px(st.cur_h)),
+                            );
+                            window.paint_quad(
+                                fill(caret_bounds, t::amber()).corner_radii(Corners::all(px(1.))),
+                            );
+                        }
+                    });
 
-                                // Crisp 2px rounded warm-amber gliding caret
-                                let caret_bounds = Bounds::new(
-                                    point(px(st.cur_x), px(st.cur_y)),
-                                    size(px(2.0), px(st.cur_h)),
-                                );
-                                window.paint_quad(
-                                    fill(caret_bounds, t::amber())
-                                        .corner_radii(Corners::all(px(1.))),
-                                );
-                            }
-                        });
-
-                        // Request next frame ONLY while actively gliding or fading (0% idle CPU)
-                        window.request_animation_frame();
-                    },
-                )
-                .size_full(),
+                    // Request next frame ONLY while actively gliding or fading (0% idle CPU)
+                    window.request_animation_frame();
+                },
             )
+            .size_full(),
+        )
     }
 }

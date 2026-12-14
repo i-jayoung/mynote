@@ -6,12 +6,12 @@ mod theme;
 mod ui;
 
 use backend::{AppBackend, apply_window_branding, icon_art, register_main_window};
+use gpui::{
+    AppContext as _, AssetSource, Bounds, Menu, MenuItem, WindowBounds, WindowOptions, actions, px,
+    size,
+};
 #[cfg(target_os = "macos")]
 use gpui::{KeyBinding, point};
-use gpui::{
-    AppContext as _, AssetSource, Bounds, Menu, MenuItem, WindowBounds, WindowOptions, actions,
-    px, size,
-};
 use gpui_component::highlighter::HighlightTheme;
 use gpui_component::{Root, Theme, ThemeMode, TitleBar};
 use gpui_kit_assets::Assets;
@@ -117,47 +117,47 @@ fn main() {
         }
     });
     app.run(move |cx| {
-            gpui_component::init(cx);
-            ui::desktop_card::DesktopCardManager::init(cx);
-            #[cfg(target_os = "macos")]
-            backend::mac::start(backend.clone(), cx);
-            cx.set_reduce_motion(false);
-            configure_theme(cx);
+        gpui_component::init(cx);
+        ui::desktop_card::DesktopCardManager::init(cx);
+        #[cfg(target_os = "macos")]
+        backend::mac::start(backend.clone(), cx);
+        cx.set_reduce_motion(false);
+        configure_theme(cx);
 
-            let shortcuts = backend.config.read().unwrap().shortcuts.clone();
-            bind_app_shortcuts(None, &shortcuts, cx);
+        let shortcuts = backend.config.read().unwrap().shortcuts.clone();
+        bind_app_shortcuts(None, &shortcuts, cx);
 
+        #[cfg(target_os = "macos")]
+        {
+            cx.bind_keys([
+                KeyBinding::new("cmd-h", HideApp, None),
+                KeyBinding::new("cmd-q", AppQuit, None),
+            ]);
+        }
+        cx.on_action(|_: &HideApp, cx| {
             #[cfg(target_os = "macos")]
             {
-                cx.bind_keys([
-                    KeyBinding::new("cmd-h", HideApp, None),
-                    KeyBinding::new("cmd-q", AppQuit, None),
-                ]);
+                let _ = cx;
+                backend::hide_current_process_window();
             }
-            cx.on_action(|_: &HideApp, cx| {
-                #[cfg(target_os = "macos")]
-                {
-                    let _ = cx;
-                    backend::hide_current_process_window();
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    cx.hide();
-                }
-            });
-            cx.on_action(|_: &AppQuit, cx| cx.quit());
-            cx.set_menus(vec![Menu {
-                name: "MyNote".into(),
-                items: vec![
-                    MenuItem::action("新建笔记", ui::NewNote),
-                    MenuItem::action("命令面板与搜索", ui::OpenPalette),
-                    MenuItem::action("设置…", ui::OpenSettings),
-                    MenuItem::separator(),
-                    MenuItem::action("隐藏 MyNote", HideApp),
-                    MenuItem::action("退出 MyNote", AppQuit),
-                ],
-                disabled: false,
-            }]);
+            #[cfg(not(target_os = "macos"))]
+            {
+                cx.hide();
+            }
+        });
+        cx.on_action(|_: &AppQuit, cx| cx.quit());
+        cx.set_menus(vec![Menu {
+            name: "MyNote".into(),
+            items: vec![
+                MenuItem::action("新建笔记", ui::NewNote),
+                MenuItem::action("命令面板与搜索", ui::OpenPalette),
+                MenuItem::action("设置…", ui::OpenSettings),
+                MenuItem::separator(),
+                MenuItem::action("隐藏 MyNote", HideApp),
+                MenuItem::action("退出 MyNote", AppQuit),
+            ],
+            disabled: false,
+        }]);
 
         let bounds = ui::initial_bounds(cx)
             .unwrap_or_else(|| Bounds::centered(None, size(px(1240.), px(800.)), cx));
@@ -175,16 +175,16 @@ fn main() {
             ..Default::default()
         };
 
-            let backend_clone = backend.clone();
-            cx.open_window(opts, move |window, cx| {
-                window.set_window_title("MyNote");
-                register_main_window(window);
-                apply_window_branding();
-                let view = cx.new(|cx| MyNoteApp::with_catalog(backend_clone, startup, window, cx));
-                cx.new(|cx| Root::new(view, window, cx))
-            })
-            .detach();
-        });
+        let backend_clone = backend.clone();
+        cx.open_window(opts, move |window, cx| {
+            window.set_window_title("MyNote");
+            register_main_window(window);
+            apply_window_branding();
+            let view = cx.new(|cx| MyNoteApp::with_catalog(backend_clone, startup, window, cx));
+            cx.new(|cx| Root::new(view, window, cx))
+        })
+        .detach();
+    });
 }
 
 #[cfg(test)]

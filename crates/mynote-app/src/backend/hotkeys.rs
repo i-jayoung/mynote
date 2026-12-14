@@ -3,7 +3,7 @@
 use super::AppBackend;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -147,7 +147,7 @@ pub fn spawn_global_hotkeys(backend: Arc<AppBackend>) {
             #[cfg(windows)]
             {
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+                    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
                 };
                 let mut msg: MSG = unsafe { std::mem::zeroed() };
                 unsafe {

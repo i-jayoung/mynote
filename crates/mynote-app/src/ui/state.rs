@@ -85,7 +85,10 @@ impl ShortcutField {
     }
 
     pub fn is_global(&self) -> bool {
-        matches!(self, Self::QuickCapture | Self::DesktopCard | Self::ToggleWindow)
+        matches!(
+            self,
+            Self::QuickCapture | Self::DesktopCard | Self::ToggleWindow
+        )
     }
 
     pub fn all() -> [ShortcutField; 30] {
@@ -275,7 +278,8 @@ pub fn parse_markdown_outline(src: &str) -> Vec<OutlineHeading> {
                         content.trim()
                     });
                     if !text.is_empty() {
-                        let content_offset = offset + leading_spaces + hashes + rest.len() - rest.trim_start().len();
+                        let content_offset =
+                            offset + leading_spaces + hashes + rest.len() - rest.trim_start().len();
                         let content_end = offset + line.len();
                         out.push(OutlineHeading {
                             level: hashes as u8,
@@ -332,7 +336,10 @@ mod tests {
     fn outline_preserves_c_sharp_and_ignores_math() {
         let src = "# C# ###\r\n$$\r\n# hidden\r\n$$\r\n$$x$$\n## 中文#\n";
         let headings = parse_markdown_outline(src);
-        assert_eq!(headings.iter().map(|h| h.text.as_str()).collect::<Vec<_>>(), ["C#", "中文#"]);
+        assert_eq!(
+            headings.iter().map(|h| h.text.as_str()).collect::<Vec<_>>(),
+            ["C#", "中文#"]
+        );
         assert_eq!(&src[headings[1].byte_start..headings[1].byte_end], "中文#");
     }
 
@@ -354,8 +361,14 @@ mod tests {
         let outline = parse_markdown_outline(md);
         assert_eq!(outline.len(), 3);
         assert_eq!((outline[0].level, outline[0].text.as_str()), (1, "主标题"));
-        assert_eq!((outline[1].level, outline[1].text.as_str()), (2, "二级 标题"));
-        assert_eq!((outline[2].level, outline[2].text.as_str()), (3, "链接标题"));
+        assert_eq!(
+            (outline[1].level, outline[1].text.as_str()),
+            (2, "二级 标题")
+        );
+        assert_eq!(
+            (outline[2].level, outline[2].text.as_str()),
+            (3, "链接标题")
+        );
         for h in &outline {
             assert!(h.byte_start < h.byte_end && h.byte_end <= md.len());
         }

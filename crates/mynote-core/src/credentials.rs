@@ -122,8 +122,8 @@ fn derive_cred_key(seed: &[u8; 32], scope: &str, name: &str) -> Result<Zeroizing
 #[cfg(any(unix, test))]
 fn aead_seal(seed: &[u8; 32], scope: &str, name: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
     let key = derive_cred_key(seed, scope, name)?;
-    let cipher = XChaCha20Poly1305::new_from_slice(&*key)
-        .map_err(|_| anyhow!("初始化凭据加密器失败"))?;
+    let cipher =
+        XChaCha20Poly1305::new_from_slice(&*key).map_err(|_| anyhow!("初始化凭据加密器失败"))?;
     let mut nonce = [0u8; 24];
     OsRng.fill_bytes(&mut nonce);
     let aad = format!("MyNote.v3:{name}");
@@ -144,19 +144,14 @@ fn aead_seal(seed: &[u8; 32], scope: &str, name: &str, plaintext: &[u8]) -> Resu
 }
 
 #[cfg(any(unix, test))]
-fn aead_open(
-    seed: &[u8; 32],
-    scope: &str,
-    name: &str,
-    blob: &[u8],
-) -> Result<Zeroizing<Vec<u8>>> {
+fn aead_open(seed: &[u8; 32], scope: &str, name: &str, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     ensure!(
         blob.len() >= CRED_MAGIC.len() + 24 + 16 && &blob[..4] == CRED_MAGIC,
         "凭据文件格式无效"
     );
     let key = derive_cred_key(seed, scope, name)?;
-    let cipher = XChaCha20Poly1305::new_from_slice(&*key)
-        .map_err(|_| anyhow!("初始化凭据解密器失败"))?;
+    let cipher =
+        XChaCha20Poly1305::new_from_slice(&*key).map_err(|_| anyhow!("初始化凭据解密器失败"))?;
     let nonce = XNonce::from_slice(&blob[4..28]);
     let aad = format!("MyNote.v3:{name}");
     let pt = cipher

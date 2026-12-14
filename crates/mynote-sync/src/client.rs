@@ -234,7 +234,8 @@ impl CloudClient {
         mut keys: Option<&mut KeyManager>,
     ) -> Result<Zeroizing<String>> {
         ensure!(password.chars().count() >= 10, "账号密码至少 10 个字符");
-        let start = ClientRegistration::<Suite>::start(&mut UnwrapErr(SysRng), password.as_bytes())?;
+        let start =
+            ClientRegistration::<Suite>::start(&mut UnwrapErr(SysRng), password.as_bytes())?;
         let r = self.post(
             path,
             json!({"username":user,"message":B64.encode(start.message.serialize())}),

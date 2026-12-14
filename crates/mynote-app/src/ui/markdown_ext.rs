@@ -36,7 +36,9 @@ pub fn mynote_markdown_extensions() -> MarkdownExtensions {
             .block_surface("warning", |_, _| {
                 alert_surface("警告", t::amber(), t::amber_bg())
             })
-            .block_surface("caution", |_, _| alert_surface("注意", t::red(), t::red_bg()))
+            .block_surface("caution", |_, _| {
+                alert_surface("注意", t::red(), t::red_bg())
+            })
     })
     .clone()
 }
@@ -417,7 +419,9 @@ impl Parser {
                 self.next();
                 MathExpr::Number(n)
             }
-            Some(_) => self.parse_atom().unwrap_or_else(|| MathExpr::Seq(Vec::new())),
+            Some(_) => self
+                .parse_atom()
+                .unwrap_or_else(|| MathExpr::Seq(Vec::new())),
             None => MathExpr::Seq(Vec::new()),
         }
     }
@@ -557,7 +561,11 @@ impl Parser {
                 } else if c.is_ascii_alphabetic() {
                     Some(MathExpr::Ident(c.to_string()))
                 } else if matches!(c, '+' | '-' | '=' | '<' | '>' | ',') {
-                    let s = if c == '-' { "−".to_string() } else { c.to_string() };
+                    let s = if c == '-' {
+                        "−".to_string()
+                    } else {
+                        c.to_string()
+                    };
                     Some(MathExpr::Operator(s))
                 } else {
                     Some(MathExpr::Symbol(c.to_string()))
@@ -760,7 +768,10 @@ impl Parser {
             | "log" | "ln" | "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "arcsin"
             | "arccos" | "arctan" | "sinh" | "cosh" | "tanh" | "gcd" | "deg" | "dim" | "ker"
             | "Pr" => {
-                if matches!(cmd, "lim" | "limsup" | "liminf" | "max" | "min" | "sup" | "inf") {
+                if matches!(
+                    cmd,
+                    "lim" | "limsup" | "liminf" | "max" | "min" | "sup" | "inf"
+                ) {
                     Some(MathExpr::BigOp {
                         sym: cmd.into(),
                         lower: None,
@@ -800,8 +811,7 @@ impl Parser {
 
         loop {
             let cell = self.parse_seq_until(|t| {
-                matches!(t, Tok::Amp | Tok::Newline)
-                    || matches!(t, Tok::Cmd(c) if c == "end")
+                matches!(t, Tok::Amp | Tok::Newline) || matches!(t, Tok::Cmd(c) if c == "end")
             });
             let is_empty = matches!(&cell, MathExpr::Seq(v) if v.is_empty());
             match self.peek() {
@@ -853,7 +863,12 @@ fn parse_latex(input: &str) -> MathExpr {
         return MathExpr::Text(input.to_owned());
     }
     let toks = tokenize_latex(input);
-    let mut parser = Parser { toks, pos: 0, depth: 0, exceeded_depth: false };
+    let mut parser = Parser {
+        toks,
+        pos: 0,
+        depth: 0,
+        exceeded_depth: false,
+    };
     let expr = parser.parse_seq_until(|_| false);
     if parser.exceeded_depth {
         MathExpr::Text(input.to_owned())
@@ -1004,12 +1019,7 @@ fn lookup_symbol(cmd: &str) -> Option<&'static str> {
 fn expr_is_tall(expr: &MathExpr) -> bool {
     match expr {
         MathExpr::Frac { .. } | MathExpr::Matrix { .. } => true,
-        MathExpr::BigOp {
-            lower: Some(_), ..
-        }
-        | MathExpr::BigOp {
-            upper: Some(_), ..
-        } => true,
+        MathExpr::BigOp { lower: Some(_), .. } | MathExpr::BigOp { upper: Some(_), .. } => true,
         MathExpr::Seq(v) => v.iter().any(expr_is_tall),
         MathExpr::Sqrt { body, .. }
         | MathExpr::Bold(body)
@@ -1062,11 +1072,14 @@ fn render_math_expr(expr: &MathExpr, size_px: f32, display: bool) -> AnyElement 
                 .px(px(pad))
                 .text_size(px(size_px))
                 .line_height(px(size_px * 1.25))
-                .text_color(if matches!(s.as_str(), "=" | "≠" | "≤" | "≥" | "≈" | "→" | "⇒" | "⇔") {
-                    op_fg
-                } else {
-                    t::fg2()
-                })
+                .text_color(
+                    if matches!(s.as_str(), "=" | "≠" | "≤" | "≥" | "≈" | "→" | "⇒" | "⇔")
+                    {
+                        op_fg
+                    } else {
+                        t::fg2()
+                    },
+                )
                 .child(s.clone())
                 .into_any_element()
         }
@@ -1261,7 +1274,11 @@ fn render_math_expr(expr: &MathExpr, size_px: f32, display: bool) -> AnyElement 
                             .child(left.clone()),
                     )
                 })
-                .child(div().px(px(1.5)).child(render_math_expr(body, size_px, display)))
+                .child(
+                    div()
+                        .px(px(1.5))
+                        .child(render_math_expr(body, size_px, display)),
+                )
                 .when(!right.is_empty(), |r| {
                     r.child(
                         div()
@@ -1317,7 +1334,10 @@ fn render_math_expr(expr: &MathExpr, size_px: f32, display: bool) -> AnyElement 
                         .items_center()
                         .justify_center()
                         .gap(px(14.))
-                        .children(row.iter().map(|cell| render_math_expr(cell, cell_sz, false)))
+                        .children(
+                            row.iter()
+                                .map(|cell| render_math_expr(cell, cell_sz, false)),
+                        )
                 }));
 
             h_flex()
@@ -1421,13 +1441,20 @@ mod tests {
 
     #[test]
     fn preserves_text_spaces_and_unbraced_arguments() {
-        assert_eq!(math_to_unicode(&parse_latex(r"\frac12\text{ if x is positive}")), "(1)/(2) if x is positive");
+        assert_eq!(
+            math_to_unicode(&parse_latex(r"\frac12\text{ if x is positive}")),
+            "(1)/(2) if x is positive"
+        );
         assert_eq!(math_to_unicode(&parse_latex("a}b")), "ab");
     }
 
     #[test]
     fn falls_back_to_source_for_excessive_math_nesting() {
-        for input in ["{".repeat(1024), r"\sqrt".repeat(1024), "x".repeat(17 * 1024)] {
+        for input in [
+            "{".repeat(1024),
+            r"\sqrt".repeat(1024),
+            "x".repeat(17 * 1024),
+        ] {
             assert_eq!(parse_latex(&input), MathExpr::Text(input));
         }
     }

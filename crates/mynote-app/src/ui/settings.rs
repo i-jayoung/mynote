@@ -1,8 +1,10 @@
 //! Settings modal including backup and restore.
 
-use super::helpers::Pressable as _;
 use super::MyNoteApp;
-use super::helpers::{FormInput, action_btn, code_box, ease_out_cubic, fmt_hm, section_h3, section_hint};
+use super::helpers::Pressable as _;
+use super::helpers::{
+    FormInput, action_btn, code_box, ease_out_cubic, fmt_hm, section_h3, section_hint,
+};
 use super::state::{ActiveOverlay, SettingsTab, ShortcutField};
 use crate::backend::open_in_explorer;
 use crate::theme as t;
@@ -88,7 +90,10 @@ impl MyNoteApp {
         let local = super::show_local_storage(&self.config);
         let tabs = visible_tabs(local);
         let tab = visible_tab(tab, local);
-        let tab_idx = tabs.iter().position(|item| item.0 == tab).expect("visible settings tab");
+        let tab_idx = tabs
+            .iter()
+            .position(|item| item.0 == tab)
+            .expect("visible settings tab");
         let tab_title = tabs[tab_idx].2;
         let tab_btn =
             |id: &'static str, label: &'static str, target: SettingsTab, cx: &mut Context<Self>| {
@@ -785,9 +790,10 @@ impl MyNoteApp {
                                         |el, y| el.top(y),
                                     ),
                             )
-                            .children(tabs.iter().map(|&(target, id, label)| {
-                                tab_btn(id, label, target, cx)
-                            })),
+                            .children(
+                                tabs.iter()
+                                    .map(|&(target, id, label)| tab_btn(id, label, target, cx)),
+                            ),
                     )
                     .child(
                         div()
@@ -840,8 +846,14 @@ mod tests {
         assert_eq!(local[1].0, SettingsTab::Storage);
         assert_eq!(cloud.len() + 1, local.len());
         assert!(cloud.iter().all(|item| item.0 != SettingsTab::Storage));
-        assert_eq!(visible_tab(SettingsTab::Storage, false), SettingsTab::Account);
-        assert_eq!(visible_tab(SettingsTab::Storage, true), SettingsTab::Storage);
+        assert_eq!(
+            visible_tab(SettingsTab::Storage, false),
+            SettingsTab::Account
+        );
+        assert_eq!(
+            visible_tab(SettingsTab::Storage, true),
+            SettingsTab::Storage
+        );
         for &(tab, _, _) in cloud {
             assert_eq!(visible_tab(tab, false), tab);
         }

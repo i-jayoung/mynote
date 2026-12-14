@@ -312,7 +312,11 @@ pub fn three_way_merge_text(base: &str, local: &str, remote: &str) -> Option<Str
             (Some(le), Some(re)) => {
                 if edits_overlap(le, re) {
                     if le == re {
-                        out.extend(base_lines[cursor..le.start].iter().map(|s| (*s).to_string()));
+                        out.extend(
+                            base_lines[cursor..le.start]
+                                .iter()
+                                .map(|s| (*s).to_string()),
+                        );
                         out.extend(le.lines.iter().map(|s| (*s).to_string()));
                         cursor = le.end;
                         li += 1;
@@ -326,7 +330,11 @@ pub fn three_way_merge_text(base: &str, local: &str, remote: &str) -> Option<Str
                         // Single-line concurrent edit -> attempt character-level 3-way merge
                         let merged_line =
                             three_way_merge_line(base_lines[le.start], le.lines[0], re.lines[0])?;
-                        out.extend(base_lines[cursor..le.start].iter().map(|s| (*s).to_string()));
+                        out.extend(
+                            base_lines[cursor..le.start]
+                                .iter()
+                                .map(|s| (*s).to_string()),
+                        );
                         out.push(merged_line);
                         cursor = le.end;
                         li += 1;
@@ -335,25 +343,41 @@ pub fn three_way_merge_text(base: &str, local: &str, remote: &str) -> Option<Str
                         return None;
                     }
                 } else if le.start < re.start || (le.start == re.start && le.end < re.end) {
-                    out.extend(base_lines[cursor..le.start].iter().map(|s| (*s).to_string()));
+                    out.extend(
+                        base_lines[cursor..le.start]
+                            .iter()
+                            .map(|s| (*s).to_string()),
+                    );
                     out.extend(le.lines.iter().map(|s| (*s).to_string()));
                     cursor = le.end;
                     li += 1;
                 } else {
-                    out.extend(base_lines[cursor..re.start].iter().map(|s| (*s).to_string()));
+                    out.extend(
+                        base_lines[cursor..re.start]
+                            .iter()
+                            .map(|s| (*s).to_string()),
+                    );
                     out.extend(re.lines.iter().map(|s| (*s).to_string()));
                     cursor = re.end;
                     ri += 1;
                 }
             }
             (Some(le), None) => {
-                out.extend(base_lines[cursor..le.start].iter().map(|s| (*s).to_string()));
+                out.extend(
+                    base_lines[cursor..le.start]
+                        .iter()
+                        .map(|s| (*s).to_string()),
+                );
                 out.extend(le.lines.iter().map(|s| (*s).to_string()));
                 cursor = le.end;
                 li += 1;
             }
             (None, Some(re)) => {
-                out.extend(base_lines[cursor..re.start].iter().map(|s| (*s).to_string()));
+                out.extend(
+                    base_lines[cursor..re.start]
+                        .iter()
+                        .map(|s| (*s).to_string()),
+                );
                 out.extend(re.lines.iter().map(|s| (*s).to_string()));
                 cursor = re.end;
                 ri += 1;
@@ -604,8 +628,10 @@ mod tests {
     #[test]
     fn merges_non_overlapping_paragraphs_cleanly() {
         let base = "# Title\n\nFirst paragraph.\n\nMiddle stays.\n\nLast paragraph.\n";
-        let local = "# Title\n\nFirst paragraph edited on Windows.\n\nMiddle stays.\n\nLast paragraph.\n";
-        let remote = "# Title\n\nFirst paragraph.\n\nMiddle stays.\n\nLast paragraph edited on macOS.\n";
+        let local =
+            "# Title\n\nFirst paragraph edited on Windows.\n\nMiddle stays.\n\nLast paragraph.\n";
+        let remote =
+            "# Title\n\nFirst paragraph.\n\nMiddle stays.\n\nLast paragraph edited on macOS.\n";
         let merged = three_way_merge_text(base, local, remote).expect("should merge cleanly");
         assert_eq!(
             merged,
@@ -684,7 +710,8 @@ mod tests {
         let local = "---\nid: abc\ntitle: ''\ncreated: 2026-01-01T00:00:00.000Z\nupdated: 2026-01-02T00:00:00.000Z\npinned: false\nsource: user\ntags: []\n---\n\n三大时代阿克索德就啊啥的\n";
         let remote = "---\nid: abc\ntitle: ''\ncreated: 2026-01-01T00:00:00.000Z\nupdated: 2026-01-02T00:00:01.000Z\npinned: false\nsource: user\ntags: []\n---\n\n三大时代阿克索德就啊啥的\n";
         assert!(markdown_semantically_equal(local, remote));
-        let merged = merge_markdown_without_base(local, remote).expect("identical content should merge");
+        let merged =
+            merge_markdown_without_base(local, remote).expect("identical content should merge");
         assert_eq!(merged, remote);
     }
 

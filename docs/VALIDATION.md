@@ -1,5 +1,12 @@
 # 桌面版验证记录
 
+## V0.4.5 · 2026 年 12 月 15 日
+
+- 复核加密桌面便签在展开、收起、拖动及后台库刷新过程中的密码面板状态与透明度，避免重复淡入或中断交互。
+- 复核长文滚动后段中中文输入法组词下划线对齐位置、组词期间光标动画暂停与选字恢复；验证打字机模式右边缘悬停显现滚动条与拖动保持可见。
+- 单元测试校验全部关联笔记图标资源（`ArrowUpRight`、`ArrowDownLeft`、`Files`、`Network`、`Unlink` 等）均已正确打包。
+- 执行全工作区 `cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、打包单元测试 `scripts/test_build_all.py` 与更新发布单元测试 `scripts/publish-updates.test.mjs`；正式发布流程额外执行四平台归档 SHA-256 与架构核验及生产域名回读验签。
+
 ## V0.4.4 · 发布检查范围
 
 - 四个构建任务各产生安装器、便携 ZIP 与两份摘要。Windows 校验主程序及 MCP 的 PE 架构和版本；Mac 核对架构、签名结构、安装包与 ZIP 解包内容。

@@ -1,19 +1,19 @@
 //! Middle note list column with real-time filter, native scrollbar, animations, and right-click trigger.
 
+use super::MyNoteApp;
 use super::helpers::Pressable as _;
 use super::helpers::{ease_out_cubic, fmt_rel_time};
 use super::state::ContextMenuKind;
-use super::MyNoteApp;
 use crate::theme as t;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, Animation, AnimationExt, AnyElement, Context, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, SharedString, SpringAnimation, SpringConfig,
-    ScrollHandle, StatefulInteractiveElement, Styled, Window,
+    Animation, AnimationExt, AnyElement, Context, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, ScrollHandle, SharedString, SpringAnimation, SpringConfig,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::{InteractiveElementExt as _, h_flex, v_flex, Icon, IconName, Sizable as _};
+use gpui_component::{Icon, IconName, InteractiveElementExt as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName as LucideIcon;
 use std::time::{Duration, Instant};
 
@@ -93,7 +93,14 @@ impl Reorder {
         let u = t * t * (3. - 2. * t);
         let card_top = (self.from as f32 * (1. - u) + self.to as f32 * u) * STRIDE;
         let scroll = self.scroll_from * (1. - u) + self.scroll_to * u;
-        (Frame { from: self.from, to: self.to, card_top }, scroll)
+        (
+            Frame {
+                from: self.from,
+                to: self.to,
+                card_top,
+            },
+            scroll,
+        )
     }
 }
 
@@ -278,8 +285,7 @@ impl MyNoteApp {
                 let ctx_folder = n.folder.clone();
                 let ctx_fp = n.file_path.clone();
                 let is_unlocked = n.encrypted && self.backend.is_note_unlocked(&n.id);
-                let is_on_desktop =
-                    !self.is_trash_view() && self.backend.is_note_on_desktop(&n.id);
+                let is_on_desktop = !self.is_trash_view() && self.backend.is_note_on_desktop(&n.id);
                 let show_pin_btn = !self.is_trash_view() && (is_active || is_on_desktop);
                 let pin_note_id = n.id.clone();
                 let middle_id = n.id.clone();
@@ -438,11 +444,7 @@ impl MyNoteApp {
                                     .text_size(px(12.))
                                     .line_height(px(18.))
                                     .text_color(if n.encrypted {
-                                        if is_unlocked {
-                                            t::teal()
-                                        } else {
-                                            t::amber()
-                                        }
+                                        if is_unlocked { t::teal() } else { t::amber() }
                                     } else if n.snippet.is_empty() {
                                         t::fg3()
                                     } else {
@@ -596,9 +598,9 @@ impl MyNoteApp {
                                 .occlude()
                                 .child(card),
                         );
-                        return visible.contains(&idx).then(|| {
-                            div().flex_shrink_0().h(px(CARD_HEIGHT)).into_any_element()
-                        });
+                        return visible
+                            .contains(&idx)
+                            .then(|| div().flex_shrink_0().h(px(CARD_HEIGHT)).into_any_element());
                     }
                     let shift = frame.row_shift(idx);
                     if shift != 0. {
@@ -721,7 +723,15 @@ impl MyNoteApp {
                                                 .hover(|hover| hover.text_color(t::amber()))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.workspace.paused = !this.workspace.paused;
-                                                    this.show_toast(if this.workspace.paused {"已暂停访问记录"} else {"已恢复访问记录"},false,cx);
+                                                    this.show_toast(
+                                                        if this.workspace.paused {
+                                                            "已暂停访问记录"
+                                                        } else {
+                                                            "已恢复访问记录"
+                                                        },
+                                                        false,
+                                                        cx,
+                                                    );
                                                     this.checkpoint_workspace(true, cx);
                                                     cx.notify();
                                                 }))
@@ -738,7 +748,7 @@ impl MyNoteApp {
                                                 .hover(|hover| hover.text_color(t::red()))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.workspace.recent.clear();
-                                                    this.show_toast("已清空最近访问",false,cx);
+                                                    this.show_toast("已清空最近访问", false, cx);
                                                     this.checkpoint_workspace(true, cx);
                                                     cx.notify();
                                                 }))

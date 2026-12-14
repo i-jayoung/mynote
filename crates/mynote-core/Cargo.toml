@@ -22,13 +22,13 @@ hmac = "0.12"
 sha2 = "0.10"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 base64 = "0.22"
-zeroize = {version="1",features=["derive"]}
-argon2="0.5"
-hkdf="0.12"
-chacha20poly1305="0.10"
+zeroize = { version = "1", features = ["derive"] }
+argon2 = "0.5"
+hkdf = "0.12"
+chacha20poly1305 = "0.10"
 ed25519-dalek.workspace = true
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys={version="0.61",features=["Win32_Security_Cryptography","Win32_Foundation","Win32_Storage_FileSystem"]}
+windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_Storage_FileSystem"] }

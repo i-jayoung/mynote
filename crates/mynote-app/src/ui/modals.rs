@@ -1,20 +1,20 @@
 //! Modal overlays: Command Palette, Quick Capture, Folder/Tag dialogs, and Delete Confirmation.
 
+use super::MyNoteApp;
 use super::helpers::Pressable as _;
 use super::helpers::{FormInput, ease_out_cubic, kbd_chip};
 use super::state::{
     ActiveOverlay, CryptoDialogMode, DeleteTarget, FolderDialogMode, SettingsTab, TagDialogMode,
 };
-use super::MyNoteApp;
 use crate::theme as t;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    deferred, div, px, Animation, AnimationExt, AnyElement, Context, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    Animation, AnimationExt, AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
 use gpui_component::input::Textarea;
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::{FocusTrapElement, h_flex, v_flex, Icon, IconName, Sizable as _};
+use gpui_component::{FocusTrapElement, Icon, IconName, Sizable as _, h_flex, v_flex};
 use std::time::Duration;
 
 pub(super) fn library_modal_size(window: &Window) -> gpui::Size<gpui::Pixels> {
@@ -53,16 +53,16 @@ impl MyNoteApp {
             ActiveOverlay::CryptoDialog { mode } => {
                 self.render_crypto_modal(mode, cx).into_any_element()
             }
-            ActiveOverlay::ConfirmDelete(target) => {
-                self.render_confirm_delete_modal(target, cx).into_any_element()
-            }
+            ActiveOverlay::ConfirmDelete(target) => self
+                .render_confirm_delete_modal(target, cx)
+                .into_any_element(),
             ActiveOverlay::ConfirmBackup | ActiveOverlay::BackupExitFailed => {
                 self.render_backup_confirmation(cx).into_any_element()
             }
             ActiveOverlay::ConfirmClose => self.render_confirm_close_modal(cx).into_any_element(),
-            ActiveOverlay::Settings(tab) => {
-                self.render_settings_modal(*tab, window, cx).into_any_element()
-            }
+            ActiveOverlay::Settings(tab) => self
+                .render_settings_modal(*tab, window, cx)
+                .into_any_element(),
         };
 
         let anim_id: SharedString = format!("overlay-anim-{}", self.overlay_seq).into();
@@ -99,34 +99,37 @@ impl MyNoteApp {
                             .on_mouse_move(|_, _, cx| cx.stop_propagation())
                     })
                     .child(
-                        card
-                            .when(!closing, |s| {
-                                s.occlude()
-                                    .cursor_default()
-                                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-                                    .on_click(|_, _, cx| cx.stop_propagation())
-                                    .on_scroll(|_, _, cx| cx.stop_propagation())
-                            })
-                            .child(content)
-                            .with_animation(
-                                anim_id,
-                                Animation::new(Duration::from_millis(card_dur))
-                                    .with_easing(ease_out_cubic),
-                                move |el, delta| {
-                                    if closing {
-                                        let k = 1.0 - delta;
-                                        let dy = if is_palette { delta * -18.0 } else { delta * 10.0 };
-                                        el.opacity(k).mt(px(dy))
+                        card.when(!closing, |s| {
+                            s.occlude()
+                                .cursor_default()
+                                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
+                        })
+                        .child(content)
+                        .with_animation(
+                            anim_id,
+                            Animation::new(Duration::from_millis(card_dur))
+                                .with_easing(ease_out_cubic),
+                            move |el, delta| {
+                                if closing {
+                                    let k = 1.0 - delta;
+                                    let dy = if is_palette {
+                                        delta * -18.0
                                     } else {
-                                        let dy = if is_palette {
-                                            (1.0 - delta) * -22.0
-                                        } else {
-                                            (1.0 - delta) * 14.0
-                                        };
-                                        el.opacity(delta).mt(px(dy))
-                                    }
-                                },
-                            ),
+                                        delta * 10.0
+                                    };
+                                    el.opacity(k).mt(px(dy))
+                                } else {
+                                    let dy = if is_palette {
+                                        (1.0 - delta) * -22.0
+                                    } else {
+                                        (1.0 - delta) * 14.0
+                                    };
+                                    el.opacity(delta).mt(px(dy))
+                                }
+                            },
+                        ),
                     )
                     .tab_group()
                     .focus_trap("modal-tab-scope", &self.overlay_focus)
@@ -159,28 +162,45 @@ impl MyNoteApp {
                     .items_center()
                     .rounded(px(7.))
                     .hover(|s| s.bg(t::bg3()))
-                .active(|a| a.bg(t::bg4()))
+                    .active(|a| a.bg(t::bg4()))
                     .pressable()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.close_overlay(cx);
                         this.open_search_result(id.clone(), false, window, cx);
                     }))
                     .child(Icon::new(IconName::File).xsmall().text_color(t::amber()))
+                    .child(div().flex_1().text_size(px(13.)).text_color(t::fg()).child(
+                        if n.title.is_empty() {
+                            "无标题".to_string()
+                        } else {
+                            n.title.clone()
+                        },
+                    ))
+                    .when_some(
+                        self.search.snippet(&n.id, &q.to_lowercase()),
+                        |row, snippet| {
+                            row.child(
+                                div()
+                                    .max_w(px(245.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(11.5))
+                                    .text_color(t::amber())
+                                    .child(snippet),
+                            )
+                        },
+                    )
                     .child(
                         div()
-                            .flex_1()
-                            .text_size(px(13.))
-                            .text_color(t::fg())
-                            .child(if n.title.is_empty() {
-                                "无标题".to_string()
-                            } else {
-                                n.title.clone()
-                            }),
+                            .max_w(px(100.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(11.5))
+                            .text_color(t::fg3())
+                            .child(n.folder.clone()),
                     )
-                    .when_some(self.search.snippet(&n.id, &q.to_lowercase()), |row, snippet| {
-                        row.child(div().max_w(px(245.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.5)).text_color(t::amber()).child(snippet))
-                    })
-                    .child(div().max_w(px(100.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.5)).text_color(t::fg3()).child(n.folder.clone()))
                     .into_any_element()
             })
             .collect();
@@ -206,8 +226,18 @@ impl MyNoteApp {
                     this.close_overlay(cx);
                     on_click(this, window, cx);
                 }))
-                .child(Icon::new(IconName::ChevronRight).xsmall().text_color(t::fg3()))
-                .child(div().flex_1().text_size(px(13.)).text_color(t::fg2()).child(label))
+                .child(
+                    Icon::new(IconName::ChevronRight)
+                        .xsmall()
+                        .text_color(t::fg3()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(13.))
+                        .text_color(t::fg2())
+                        .child(label),
+                )
                 .when(!shortcut.is_empty(), |s| s.child(kbd_chip(shortcut)))
         };
 
@@ -223,14 +253,9 @@ impl MyNoteApp {
             .border_color(t::line2())
             .overflow_hidden()
             .child(
-                div()
-                    .p(px(12.))
-                    .border_b_1()
-                    .border_color(t::line())
-                    .child(self.smooth_input(
-                        &self.palette_input,
-                        FormInput::new(&self.palette_input),
-                    )),
+                div().p(px(12.)).border_b_1().border_color(t::line()).child(
+                    self.smooth_input(&self.palette_input, FormInput::new(&self.palette_input)),
+                ),
             )
             .child(
                 div()
@@ -282,7 +307,9 @@ impl MyNoteApp {
                             .child(cmd_row(
                                 "cmd-new",
                                 "新建笔记",
-                                &mynote_core::format_shortcut_display(&self.config.shortcuts.new_note),
+                                &mynote_core::format_shortcut_display(
+                                    &self.config.shortcuts.new_note,
+                                ),
                                 Box::new(|t, w, cx| t.create_new_note(None, None, None, w, cx)),
                                 cx,
                             ))
@@ -354,7 +381,12 @@ impl MyNoteApp {
                             .text_color(t::amber())
                             .child("⚡ 快速记录"),
                     )
-                    .child(div().text_size(px(12.)).text_color(t::fg3()).child("存入「收件箱」")),
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(t::fg3())
+                            .child("存入「收件箱」"),
+                    ),
             )
             .child(
                 div()
@@ -425,9 +457,10 @@ impl MyNoteApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (title, desc) = match mode {
-            FolderDialogMode::Create(p) if p.is_empty() => {
-                ("新建文件夹".to_string(), "支持多级路径，例如「工作/项目A」。")
-            }
+            FolderDialogMode::Create(p) if p.is_empty() => (
+                "新建文件夹".to_string(),
+                "支持多级路径，例如「工作/项目A」。",
+            ),
             FolderDialogMode::Create(p) => (
                 format!("在「{}」下新建子文件夹", p),
                 "直接输入子文件夹名称即可（自动归属到该父文件夹下）。",
@@ -451,7 +484,10 @@ impl MyNoteApp {
                     .child(title),
             )
             .child(div().text_size(px(12.5)).text_color(t::fg3()).child(desc))
-            .child(self.smooth_input(&self.folder_input, FormInput::new(&self.folder_input).small()))
+            .child(self.smooth_input(
+                &self.folder_input,
+                FormInput::new(&self.folder_input).small(),
+            ))
             .child(
                 h_flex()
                     .justify_end()
@@ -576,11 +612,7 @@ impl MyNoteApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         fn display_name(t: &str) -> &str {
-            if t.is_empty() {
-                "无标题"
-            } else {
-                t
-            }
+            if t.is_empty() { "无标题" } else { t }
         }
         let (title, desc, confirm_label, show_confirm, show_confirm2) = match mode {
             CryptoDialogMode::Encrypt { title, .. } => (
@@ -622,21 +654,33 @@ impl MyNoteApp {
                     .child(title),
             )
             .child(div().text_size(px(12.5)).text_color(t::fg3()).child(desc))
-            .child(self.smooth_input(
-                &self.crypto_pass_input,
-                FormInput::new(&self.crypto_pass_input).small().mask_toggle(),
-            ))
+            .child(
+                self.smooth_input(
+                    &self.crypto_pass_input,
+                    FormInput::new(&self.crypto_pass_input)
+                        .small()
+                        .mask_toggle(),
+                ),
+            )
             .when(show_confirm, |s| {
-                s.child(self.smooth_input(
-                    &self.crypto_confirm_input,
-                    FormInput::new(&self.crypto_confirm_input).small().mask_toggle(),
-                ))
+                s.child(
+                    self.smooth_input(
+                        &self.crypto_confirm_input,
+                        FormInput::new(&self.crypto_confirm_input)
+                            .small()
+                            .mask_toggle(),
+                    ),
+                )
             })
             .when(show_confirm2, |s| {
-                s.child(self.smooth_input(
-                    &self.crypto_confirm2_input,
-                    FormInput::new(&self.crypto_confirm2_input).small().mask_toggle(),
-                ))
+                s.child(
+                    self.smooth_input(
+                        &self.crypto_confirm2_input,
+                        FormInput::new(&self.crypto_confirm2_input)
+                            .small()
+                            .mask_toggle(),
+                    ),
+                )
             })
             .child(
                 h_flex()

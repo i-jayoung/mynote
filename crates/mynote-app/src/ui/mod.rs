@@ -1,37 +1,38 @@
 //! Root GPUI view (`MyNoteApp`), keyboard actions, and core state/CRUD orchestration.
 
+mod assets;
 mod backup;
+mod batch;
 mod context_menu;
 pub mod desktop_card;
-mod editor;
 mod editing;
-mod knowledge;
-mod wiki;
+mod editor;
 mod helpers;
 mod history;
-mod review;
-mod table;
-mod assets;
-mod batch;
-#[cfg(all(test,windows))]
-mod smoke;
+mod knowledge;
 mod markdown_ext;
 mod mermaid;
 mod modals;
 mod note_list;
+mod review;
+mod search;
 mod security;
 mod settings;
 mod sidebar;
+#[cfg(all(test, windows))]
+mod smoke;
 pub mod state;
-mod titlebar;
-mod updates;
-mod workspace;
-mod typewriter;
-mod tabs;
 mod tab_view;
-pub(crate) use tabs::initial_bounds;
-mod search;
+mod table;
+mod tabs;
+mod titlebar;
+mod typewriter;
+mod updates;
+mod wiki;
+mod workspace;
+
 pub(crate) use search::StartupCatalog;
+pub(crate) use tabs::initial_bounds;
 
 fn show_local_storage(config: &mynote_core::AppConfig) -> bool {
     config.local_path.is_none() && config.username.is_empty()
@@ -646,7 +647,10 @@ impl MyNoteApp {
                 if ext_events.len() > 1 {
                     let last = ext_events.pop().unwrap();
                     ext_events.clear();
-                    ext_events.push(mynote_core::VaultEvent { note_id: None, ..last });
+                    ext_events.push(mynote_core::VaultEvent {
+                        note_id: None,
+                        ..last
+                    });
                 }
 
                 {
@@ -669,10 +673,16 @@ impl MyNoteApp {
                             }
                             return;
                         }
-                        let viewport_changed = if this.view=="tasks" {
-                            let scroll=&this.tab_ui.task_scroll;
-                            this.tab_ui.task_viewport != (-f32::from(scroll.offset().y), f32::from(scroll.bounds().size.height))
-                        } else {this.note_list_follow.viewport_changed()};
+                        let viewport_changed = if this.view == "tasks" {
+                            let scroll = &this.tab_ui.task_scroll;
+                            this.tab_ui.task_viewport
+                                != (
+                                    -f32::from(scroll.offset().y),
+                                    f32::from(scroll.bounds().size.height),
+                                )
+                        } else {
+                            this.note_list_follow.viewport_changed()
+                        };
                         if viewport_changed {
                             cx.notify();
                         }
@@ -779,16 +789,13 @@ impl MyNoteApp {
                                                         .read()
                                                         .unwrap()
                                                         .decrypt_note_content(
-                                                            &active_id,
-                                                            &pwd,
-                                                            in_trash,
+                                                            &active_id, &pwd, in_trash,
                                                         ) {
                                                         Ok(dec) => dec,
                                                         Err(_) => {
-                                                            this.backend
-                                                                .remove_unlocked_password(
-                                                                    &active_id,
-                                                                );
+                                                            this.backend.remove_unlocked_password(
+                                                                &active_id,
+                                                            );
                                                             fresh
                                                         }
                                                     }
@@ -814,9 +821,7 @@ impl MyNoteApp {
                                                 .unwrap_or(true);
                                             if changed {
                                                 let body_for_ui = if fresh.encrypted
-                                                    && !this
-                                                        .backend
-                                                        .is_note_unlocked(&active_id)
+                                                    && !this.backend.is_note_unlocked(&active_id)
                                                 {
                                                     String::new()
                                                 } else {
@@ -829,7 +834,8 @@ impl MyNoteApp {
                                                     }
                                                     fresh.body.clone()
                                                 };
-                                                let new_hash = compute_content_hash(&fresh.id, &body_for_ui);
+                                                let new_hash =
+                                                    compute_content_hash(&fresh.id, &body_for_ui);
                                                 this.suppress_editor_events = true;
                                                 this.title_input.update(cx, |s, cx| {
                                                     s.set_value(fresh.title.clone(), window, cx)
@@ -1045,11 +1051,7 @@ impl MyNoteApp {
         self.carets.get(&entity.entity_id()).cloned()
     }
 
-    fn smooth_input<T: 'static>(
-        &self,
-        entity: &Entity<T>,
-        el: impl IntoElement,
-    ) -> gpui::Div {
+    fn smooth_input<T: 'static>(&self, entity: &Entity<T>, el: impl IntoElement) -> gpui::Div {
         div()
             .relative()
             .w_full()
@@ -1186,7 +1188,8 @@ impl MyNoteApp {
     }
 
     pub(super) fn toggle_folder_collapse(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.folder_tree.toggle(path, cx.background_executor().now());
+        self.folder_tree
+            .toggle(path, cx.background_executor().now());
         cx.notify();
     }
 
@@ -1271,20 +1274,27 @@ impl MyNoteApp {
             return;
         };
         self.active_outline_idx = Some(idx);
-        self.outline_jump_lock_until =
-            Some(std::time::Instant::now() + Duration::from_millis(320));
+        self.outline_jump_lock_until = Some(std::time::Instant::now() + Duration::from_millis(320));
         self.outline_scroll.scroll_to_item(idx);
         // reveal_range can be a no-op when the heading is already partially
         // visible. Align measured headings to the same inset as on_reveal.
         let state = self.preview_state.read(cx);
-        if let Some(bounds) = state.bounds_for_source_offset(
-            heading.byte_start, gpui_component::text::CaretAffinity::Downstream,
-        ).or_else(|| state.bounds_for_source_offset(
-            heading.byte_end, gpui_component::text::CaretAffinity::Upstream,
-        )) {
+        if let Some(bounds) = state
+            .bounds_for_source_offset(
+                heading.byte_start,
+                gpui_component::text::CaretAffinity::Downstream,
+            )
+            .or_else(|| {
+                state.bounds_for_source_offset(
+                    heading.byte_end,
+                    gpui_component::text::CaretAffinity::Upstream,
+                )
+            })
+        {
             let mut offset = self.preview_scroll.offset();
             let top = self.preview_scroll.bounds().top() + px(28.);
-            offset.y = (offset.y + top - bounds.top()).clamp(-self.preview_scroll.max_offset().y, px(0.));
+            offset.y =
+                (offset.y + top - bounds.top()).clamp(-self.preview_scroll.max_offset().y, px(0.));
             self.preview_scroll.set_offset(offset);
             cx.notify();
             return;
@@ -1299,7 +1309,9 @@ impl MyNoteApp {
     }
 
     pub(super) fn schedule_outline_scroll_sync(&mut self, cx: &mut Context<Self>) {
-        if self.mode == EditorMode::Edit || self.cached_outline.is_empty() || !self.is_outline_open()
+        if self.mode == EditorMode::Edit
+            || self.cached_outline.is_empty()
+            || !self.is_outline_open()
         {
             return;
         }
@@ -1315,7 +1327,9 @@ impl MyNoteApp {
     }
 
     pub(super) fn sync_active_outline_from_scroll(&mut self, cx: &mut Context<Self>) {
-        if self.mode == EditorMode::Edit || self.cached_outline.is_empty() || !self.is_outline_open()
+        if self.mode == EditorMode::Edit
+            || self.cached_outline.is_empty()
+            || !self.is_outline_open()
         {
             return;
         }
@@ -1448,8 +1462,7 @@ impl MyNoteApp {
             if self.stats_cache.len() >= 64 {
                 self.stats_cache.clear();
             }
-            self.stats_cache
-                .insert(h, (words, lines, outline.clone()));
+            self.stats_cache.insert(h, (words, lines, outline.clone()));
             self.cached_words = words;
             self.cached_lines = lines;
             self.cached_outline = outline;
@@ -1490,7 +1503,8 @@ impl MyNoteApp {
             let prefix_owned = prefix.to_owned();
             let full_owned = body.to_owned();
             let seq = self.note_switch_seq;
-            self.preview_state = cx.new(|cx| TextViewState::markdown(&prefix_owned, cx).hit_testable(true));
+            self.preview_state =
+                cx.new(|cx| TextViewState::markdown(&prefix_owned, cx).hit_testable(true));
             self.preview_synced_hash = 0;
             self.preview_load_task = Some(cx.spawn(async move |weak, cx| {
                 cx.background_executor()
@@ -1532,13 +1546,20 @@ impl MyNoteApp {
 
     /// Ultra-lightweight keystroke handler: avoids cloning the entire Rope, re-rendering
     /// the root window, or running synchronous APFS fsync I/O on the UI thread during typing.
-    fn on_editor_keystroke(&mut self, title_changed: bool, body_changed: bool, cx: &mut Context<Self>) {
+    fn on_editor_keystroke(
+        &mut self,
+        title_changed: bool,
+        body_changed: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_trash_view() || self.is_active_note_locked() || self.active_note.is_none() {
             return;
         }
         self.workspace.promote();
         if body_changed {
-            if self.workspace.typewriter { self.follow_edit(cx); }
+            if self.workspace.typewriter {
+                self.follow_edit(cx);
+            }
             let query = self.link_prefix(cx);
             if query != self.tab_ui.suggestions {
                 self.tab_ui.suggestions = query;
@@ -1603,8 +1624,10 @@ impl MyNoteApp {
         let refresh_links = self.mode == EditorMode::Edit && body_changed && {
             let input = self.body_input.read(cx);
             let end = input.cursor();
-            !self.tab_ui.wiki.is_empty() || (end >= 2 && input.text().is_char_boundary(end - 2)
-                && input.text().slice(end - 2..end).chars().eq([']', ']']))
+            !self.tab_ui.wiki.is_empty()
+                || (end >= 2
+                    && input.text().is_char_boundary(end - 2)
+                    && input.text().slice(end - 2..end).chars().eq([']', ']']))
         };
         if self.mode == EditorMode::Split || refresh_links {
             self.preview_sync_task = Some(cx.spawn(async move |weak, cx| {
@@ -1671,23 +1694,25 @@ impl MyNoteApp {
         // Detached so subsequent keystrokes NEVER drop this task before `active_note.updated`
         // and `active_note_base` are updated on completion.
         cx.spawn(async move |weak, cx| {
-            let bg_res = cx
-                .background_executor()
-                .spawn(async move {
-                    let vault = backend.vault.write().unwrap();
-                    // A synchronous flush may have already saved a newer revision or
-                    // switched vaults while this worker was waiting for the write lock.
-                    if worker_cancelled.load(Ordering::Acquire) {
-                        return (Err(anyhow::anyhow!("保存已由前台接管")), false, false, pwd);
-                    }
-                    backend.mark_internal_write();
-                    let (res, merged_in_place, created_conflict, _) =
-                        draft.lock().unwrap().save(&vault, &note, base_opt.as_ref(), pwd.as_deref());
-                    drop(vault);
-                    backend.mark_internal_write();
-                    (res, merged_in_place, created_conflict, pwd)
-                })
-                .await;
+            let bg_res =
+                cx.background_executor()
+                    .spawn(async move {
+                        let vault = backend.vault.write().unwrap();
+                        // A synchronous flush may have already saved a newer revision or
+                        // switched vaults while this worker was waiting for the write lock.
+                        if worker_cancelled.load(Ordering::Acquire) {
+                            return (Err(anyhow::anyhow!("保存已由前台接管")), false, false, pwd);
+                        }
+                        backend.mark_internal_write();
+                        let (res, merged_in_place, created_conflict, _) = draft
+                            .lock()
+                            .unwrap()
+                            .save(&vault, &note, base_opt.as_ref(), pwd.as_deref());
+                        drop(vault);
+                        backend.mark_internal_write();
+                        (res, merged_in_place, created_conflict, pwd)
+                    })
+                    .await;
 
             let _ = weak.update(cx, |this, cx| {
                 if cancelled.load(Ordering::Acquire) {
@@ -1695,18 +1720,14 @@ impl MyNoteApp {
                 }
                 this.save_inflight = None;
                 let (res, merged_in_place, created_conflict, pwd) = bg_res;
-                let still_same_note = this
-                    .active_note
-                    .as_ref()
-                    .is_some_and(|n| n.id == note_id);
+                let still_same_note = this.active_note.as_ref().is_some_and(|n| n.id == note_id);
                 let still_latest = this.save_gen == target_gen && !this.save_pending_rerun;
 
                 match res {
                     Ok(updated) => {
                         if created_conflict {
                             if let Some(pass) = pwd {
-                                this.backend
-                                    .set_unlocked_password(updated.id.clone(), pass);
+                                this.backend.set_unlocked_password(updated.id.clone(), pass);
                             }
                             if still_same_note && still_latest {
                                 this.workspace.open(&updated.id, true);
@@ -1955,11 +1976,8 @@ impl MyNoteApp {
         if self.saving || !self.flush_desktop_cards(cx) {
             return;
         }
-        let opened = desktop_card::DesktopCardManager::toggle_note(
-            self.backend.clone(),
-            note_id,
-            cx,
-        );
+        let opened =
+            desktop_card::DesktopCardManager::toggle_note(self.backend.clone(), note_id, cx);
         if !opened {
             self.show_toast("已从桌面移除卡片", false, cx);
         }
@@ -1970,7 +1988,9 @@ impl MyNoteApp {
         if self.active_note.as_ref().map(|n| n.id.as_str()) == Some(note_id.as_str()) {
             self.flush_save_sync(cx);
         }
-        if self.saving {return;}
+        if self.saving {
+            return;
+        }
         desktop_card::DesktopCardManager::open_note_and_focus(self.backend.clone(), note_id, cx);
     }
 
@@ -1995,7 +2015,8 @@ impl MyNoteApp {
         if force_reload || !has_in_list {
             self.refresh_vault_data(cx);
         }
-        let already_active = self.active_note.as_ref().map(|n| n.id.as_str()) == Some(note_id.as_str());
+        let already_active =
+            self.active_note.as_ref().map(|n| n.id.as_str()) == Some(note_id.as_str());
         if !already_active || force_reload {
             self.select_note(Some(note_id), window, cx);
         } else {
@@ -2044,7 +2065,8 @@ impl MyNoteApp {
                 return None;
             }
             if raw.encrypted {
-                if let Some(cached_body) = self.backend.cached_decrypted_body(&raw.id, raw.updated) {
+                if let Some(cached_body) = self.backend.cached_decrypted_body(&raw.id, raw.updated)
+                {
                     raw.body = cached_body;
                     return Some(raw);
                 }
@@ -2070,7 +2092,7 @@ impl MyNoteApp {
         self.tab_ui.suggestions = None;
         self.tab_ui.repair = None;
         self.tab_ui.typing.reset();
-        if old_id.as_deref() != loaded.as_ref().map(|note|note.id.as_str()) {
+        if old_id.as_deref() != loaded.as_ref().map(|note| note.id.as_str()) {
             self.tab_ui.knowledge_scroll.set_offset(Default::default());
         }
         self.active_note = loaded;
@@ -2092,11 +2114,12 @@ impl MyNoteApp {
             self.tab_ui.reveal = true;
         }
         self.active_note_base = self.active_note.clone();
-        self.backend.set_active_note_dir(
-            self.active_note
-                .as_ref()
-                .and_then(|n| std::path::Path::new(&n.file_path).parent().map(|p| p.to_path_buf())),
-        );
+        self.backend
+            .set_active_note_dir(self.active_note.as_ref().and_then(|n| {
+                std::path::Path::new(&n.file_path)
+                    .parent()
+                    .map(|p| p.to_path_buf())
+            }));
         self.pending_editor_sync = false;
         self.note_switch_seq = self.note_switch_seq.wrapping_add(1);
 
@@ -2646,9 +2669,9 @@ impl MyNoteApp {
             self.select_note(Some(note.id), window, cx);
             self.workspace.promote();
             self.title_input.update(cx, |s, cx| s.focus(window, cx));
-            self.show_toast("已新建笔记",false,cx);
+            self.show_toast("已新建笔记", false, cx);
         } else {
-            self.show_toast("新建失败，请检查笔记库写入权限",false,cx);
+            self.show_toast("新建失败，请检查笔记库写入权限", false, cx);
         }
     }
 
@@ -2659,7 +2682,11 @@ impl MyNoteApp {
         cx: &mut Context<Self>,
     ) {
         self.context_menu = None;
-        if self.notes.iter().any(|note| note.id == id && note.encrypted) {
+        if self
+            .notes
+            .iter()
+            .any(|note| note.id == id && note.encrypted)
+        {
             self.show_toast("请先取消笔记加密再删除", false, cx);
             return;
         }
@@ -2672,7 +2699,11 @@ impl MyNoteApp {
     pub(super) fn request_delete_folder(&mut self, path: String, cx: &mut Context<Self>) {
         self.context_menu = None;
         let prefix = format!("{path}/");
-        if self.notes.iter().any(|note| note.encrypted && (note.folder == path || note.folder.starts_with(&prefix))) {
+        if self
+            .notes
+            .iter()
+            .any(|note| note.encrypted && (note.folder == path || note.folder.starts_with(&prefix)))
+        {
             self.show_toast("文件夹包含加密笔记，请先取消加密再删除", false, cx);
             return;
         }
@@ -2686,7 +2717,11 @@ impl MyNoteApp {
 
     pub(super) fn request_purge_note(&mut self, id: String, title: String, cx: &mut Context<Self>) {
         self.context_menu = None;
-        if self.trash_notes.iter().any(|note| note.id == id && note.encrypted) {
+        if self
+            .trash_notes
+            .iter()
+            .any(|note| note.id == id && note.encrypted)
+        {
             self.show_toast("请先恢复笔记并取消加密再删除", false, cx);
             return;
         }
@@ -2743,7 +2778,7 @@ impl MyNoteApp {
                 cx,
             );
         } else {
-            self.show_toast("恢复笔记失败，请检查笔记是否存在及写入权限",false,cx);
+            self.show_toast("恢复笔记失败，请检查笔记是否存在及写入权限", false, cx);
         }
     }
 
@@ -2829,7 +2864,12 @@ impl MyNoteApp {
             return;
         }
         self.backend.mark_internal_write();
-        let res = self.backend.vault.read().unwrap().delete_checked(note_id, true);
+        let res = self
+            .backend
+            .vault
+            .read()
+            .unwrap()
+            .delete_checked(note_id, true);
         if let Ok(note) = res {
             self.backend.remove_unlocked_password(note_id);
             desktop_card::DesktopCardManager::sync_note(note_id, cx);
@@ -2920,7 +2960,7 @@ impl MyNoteApp {
                 cx,
             );
         } else {
-            self.show_toast("修改置顶状态失败",false,cx);
+            self.show_toast("修改置顶状态失败", false, cx);
         }
     }
 
@@ -2936,7 +2976,7 @@ impl MyNoteApp {
             return;
         };
         if note.tags.iter().any(|x| x.eq_ignore_ascii_case(&tag)) {
-            self.show_toast("该标签已存在",false,cx);
+            self.show_toast("该标签已存在", false, cx);
             return;
         }
         let id = note.id.clone();
@@ -2955,9 +2995,9 @@ impl MyNoteApp {
             self.apply_active_meta_update(updated);
             self.guard.local_change(&self.config, true);
             self.refresh_vault_data(cx);
-            self.show_toast("已添加标签",false,cx);
+            self.show_toast("已添加标签", false, cx);
         } else {
-            self.show_toast("添加标签失败",false,cx);
+            self.show_toast("添加标签失败", false, cx);
         }
     }
 
@@ -2991,9 +3031,9 @@ impl MyNoteApp {
             self.apply_active_meta_update(updated);
             self.guard.local_change(&self.config, true);
             self.refresh_vault_data(cx);
-            self.show_toast("已移除标签",false,cx);
+            self.show_toast("已移除标签", false, cx);
         } else {
-            self.show_toast("移除标签失败",false,cx);
+            self.show_toast("移除标签失败", false, cx);
         }
     }
 
@@ -3416,8 +3456,7 @@ impl MyNoteApp {
                     desktop_card::DesktopCardManager::sync_note(&note.id, cx);
                 }
             }
-            if self.view == format!("f:{}", path)
-                || self.view.starts_with(&format!("f:{}/", path))
+            if self.view == format!("f:{}", path) || self.view.starts_with(&format!("f:{}/", path))
             {
                 self.view = "all".into();
             }
@@ -3630,7 +3669,15 @@ impl MyNoteApp {
             self.workspace.promote();
             self.sync_preview_and_stats(true, cx);
             self.schedule_save(cx);
-            self.show_toast(if checked { "已完成待办" } else { "已重新打开待办" },false,cx);
+            self.show_toast(
+                if checked {
+                    "已完成待办"
+                } else {
+                    "已重新打开待办"
+                },
+                false,
+                cx,
+            );
         }
     }
 
@@ -3643,7 +3690,11 @@ impl MyNoteApp {
                 true
             }
             Err(()) => {
-                self.show_toast("桌面卡片未保存，已取消操作，请检查笔记库写入权限", false, cx);
+                self.show_toast(
+                    "桌面卡片未保存，已取消操作，请检查笔记库写入权限",
+                    false,
+                    cx,
+                );
                 false
             }
         }
@@ -3678,7 +3729,11 @@ impl MyNoteApp {
 
     fn quit_for_update(&mut self, restart: bool, cx: &mut Context<Self>) {
         if desktop_card::DesktopCardManager::drafts_pending(&self.backend, cx) {
-            self.show_toast("卡片草稿仍在内存中，请解锁原笔记库并检查写入权限后重试", true, cx);
+            self.show_toast(
+                "卡片草稿仍在内存中，请解锁原笔记库并检查写入权限后重试",
+                true,
+                cx,
+            );
             return;
         }
         self.flush_save_sync(cx);
@@ -3713,7 +3768,11 @@ impl MyNoteApp {
         match self.backend.set_api_port(port) {
             Ok(_) => {
                 self.refresh_vault_data(cx);
-                let message=if self.config.api_enabled {format!("API 已切换到 127.0.0.1:{port}")}else{format!("端口已保存为 {port}，本地 API 仍关闭")};
+                let message = if self.config.api_enabled {
+                    format!("API 已切换到 127.0.0.1:{port}")
+                } else {
+                    format!("端口已保存为 {port}，本地 API 仍关闭")
+                };
                 self.show_toast(message, false, cx);
             }
             Err(e) => self.show_toast(e.to_string(), false, cx),
@@ -3921,7 +3980,8 @@ impl MyNoteApp {
                                         pulse_id,
                                         Animation::new(Duration::from_millis(1500)).repeat(),
                                         move |el, d| {
-                                            let wave = (d * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+                                            let wave =
+                                                (d * std::f32::consts::TAU).sin() * 0.5 + 0.5;
                                             el.opacity(0.76 + 0.24 * wave)
                                         },
                                     ),
@@ -3947,12 +4007,7 @@ impl MyNoteApp {
                                             .border_color(t::line())
                                             .items_center()
                                             .gap(px(7.))
-                                            .child(
-                                                div()
-                                                    .size(px(6.))
-                                                    .rounded(px(999.))
-                                                    .bg(accent),
-                                            )
+                                            .child(div().size(px(6.)).rounded(px(999.)).bg(accent))
                                             .child(
                                                 div()
                                                     .text_size(px(12.))
@@ -3978,7 +4033,8 @@ impl MyNoteApp {
                                             .bg(accent)
                                             .with_animation(
                                                 bar_id,
-                                                Animation::new(Duration::from_millis(1250)).repeat(),
+                                                Animation::new(Duration::from_millis(1250))
+                                                    .repeat(),
                                                 |el, d| {
                                                     // Smooth ease-in-out sweep across the 320px track
                                                     let eased = if d < 0.5 {
@@ -3991,12 +4047,7 @@ impl MyNoteApp {
                                             ),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(t::fg3())
-                                    .child(hint),
-                            )
+                            .child(div().text_size(px(11.5)).text_color(t::fg3()).child(hint))
                             .with_animation(
                                 enter_id,
                                 Animation::new(Duration::from_millis(260))
@@ -4068,7 +4119,8 @@ impl Render for MyNoteApp {
                     .update(cx, |s, cx| s.set_value(title, window, cx));
                 self.body_input
                     .update(cx, |s, cx| s.set_value(body, window, cx));
-                self.body_input_synced_hash = compute_content_hash(&note.id, if is_locked { "" } else { &note.body });
+                self.body_input_synced_hash =
+                    compute_content_hash(&note.id, if is_locked { "" } else { &note.body });
                 self.suppress_editor_events = false;
                 self.dirty_title = false;
                 self.dirty_body = false;
@@ -4474,7 +4526,9 @@ mod perf_tests {
         let mut doc = String::new();
         doc.push_str("# Intro\n\n");
         for i in 0..80 {
-            doc.push_str(&format!("Paragraph {i} with enough Markdown content to exceed threshold.\n\n"));
+            doc.push_str(&format!(
+                "Paragraph {i} with enough Markdown content to exceed threshold.\n\n"
+            ));
         }
         doc.push_str("```rust\n");
         for i in 0..60 {
@@ -4482,7 +4536,9 @@ mod perf_tests {
         }
         doc.push_str("```\n\n# Tail\n\n");
         for i in 0..80 {
-            doc.push_str(&format!("Trailing section paragraph {i} with rich content.\n\n"));
+            doc.push_str(&format!(
+                "Trailing section paragraph {i} with rich content.\n\n"
+            ));
         }
 
         let prefix = slice_markdown_preview_prefix(&doc, 4_200).expect("should slice large doc");
@@ -4495,7 +4551,10 @@ mod perf_tests {
     #[test]
     fn preview_does_not_close_a_long_fence_on_a_short_marker() {
         let doc = format!("````md\n```\n\n# example\n````\n\n{}", "正文".repeat(512));
-        assert_eq!(slice_markdown_preview_prefix(&doc, 8), Some("````md\n```\n\n# example\n````\n\n"));
+        assert_eq!(
+            slice_markdown_preview_prefix(&doc, 8),
+            Some("````md\n```\n\n# example\n````\n\n")
+        );
     }
 
     #[test]

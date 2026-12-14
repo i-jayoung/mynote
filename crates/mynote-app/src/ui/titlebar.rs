@@ -3,17 +3,17 @@
 //! - Center (fixed): Command Palette search trigger, strictly centered in the window
 //! - Right (`flex_1`): drag spacer + native Windows Min / Max / Close controls (omitted on macOS)
 
+use super::MyNoteApp;
 use super::helpers::Pressable as _;
 use super::helpers::kbd_chip;
 use super::state::ActiveOverlay;
-use super::MyNoteApp;
 use crate::theme as t;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, img, px, Context, InteractiveElement, IntoElement, ParentElement, Pixels,
-    StatefulInteractiveElement, Styled, Window, WindowControlArea,
+    Context, InteractiveElement, IntoElement, ParentElement, Pixels, StatefulInteractiveElement,
+    Styled, Window, WindowControlArea, div, img, px,
 };
-use gpui_component::{h_flex, Icon, IconName, Sizable as _};
+use gpui_component::{Icon, IconName, Sizable as _, h_flex};
 
 fn titlebar_left_padding(window: &Window) -> Pixels {
     if cfg!(target_os = "macos") {
@@ -153,7 +153,11 @@ impl MyNoteApp {
             })
     }
 
-    pub(super) fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_titlebar(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let is_max = window.is_maximized();
         let left_pad = titlebar_left_padding(window);
         let has_popup = self.overlay != ActiveOverlay::None
@@ -193,7 +197,9 @@ impl MyNoteApp {
                             .flex_1()
                             .min_w(px(12.))
                             .h_full()
-                            .when(!has_popup, |s| s.window_control_area(WindowControlArea::Drag)),
+                            .when(!has_popup, |s| {
+                                s.window_control_area(WindowControlArea::Drag)
+                            }),
                     ),
             )
             // Center: strictly centered clickable Command Palette Search Bar
@@ -236,7 +242,9 @@ impl MyNoteApp {
                             .flex_1()
                             .min_w(px(12.))
                             .h_full()
-                            .when(!has_popup, |s| s.window_control_area(WindowControlArea::Drag)),
+                            .when(!has_popup, |s| {
+                                s.window_control_area(WindowControlArea::Drag)
+                            }),
                     )
                     .when(!cfg!(target_os = "macos"), |row| {
                         row.child(self.render_windows_controls(is_max, has_popup, true, false, cx))

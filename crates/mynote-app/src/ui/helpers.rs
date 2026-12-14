@@ -152,7 +152,9 @@ impl RenderOnce for PointerFeedback {
             .on_hover(move |over, _, cx| hover(u8::from(*over), cx))
             .on_mouse_down(MouseButton::Left, move |_, _, cx| press(2, cx))
             .on_mouse_up(MouseButton::Left, move |_, _, cx| set(1, cx))
-            .when(target == 2, |layer| layer.on_mouse_up_out(MouseButton::Left, move |_, _, cx| cancel(0, cx)))
+            .when(target == 2, |layer| {
+                layer.on_mouse_up_out(MouseButton::Left, move |_, _, cx| cancel(0, cx))
+            })
             .with_spring(
                 "pointer-light",
                 SpringAnimation::new(SpringConfig::new(1350., 72., 1.))
@@ -173,7 +175,11 @@ impl Pressable for Stateful<gpui::Div> {
     }
 }
 
-pub fn action_btn(id: impl Into<gpui::ElementId>, label: &'static str, primary: bool) -> Stateful<gpui::Div> {
+pub fn action_btn(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    primary: bool,
+) -> Stateful<gpui::Div> {
     div()
         .id(id)
         .flex_shrink_0()

@@ -10,13 +10,11 @@ use crate::{
     theme as t,
 };
 use gpui::{Context, prelude::*, *};
-use gpui_component::{
-    Sizable as _, h_flex,
-    input::InputState,
-    v_flex,
-};
+use gpui_component::{Sizable as _, h_flex, input::InputState, v_flex};
 use mynote_core::{AppConfig, key_manager::Header};
-use mynote_sync::realtime::{RealtimeHandle, RealtimeSignal, RealtimeState, spawn_realtime_listener};
+use mynote_sync::realtime::{
+    RealtimeHandle, RealtimeSignal, RealtimeState, spawn_realtime_listener,
+};
 use std::{
     collections::HashMap,
     sync::mpsc,
@@ -71,8 +69,7 @@ impl Guard {
         let mut carets = HashMap::new();
         for (key, hint) in PRIVATE {
             let input = field(hint, "", true, window, cx);
-            let caret =
-                cx.new(|cx| SmoothCaretOverlay::for_input(&input, t::bg2(), cx));
+            let caret = cx.new(|cx| SmoothCaretOverlay::for_input(&input, t::bg2(), cx));
             inputs.insert(key, input);
             carets.insert(key, caret);
         }
@@ -82,8 +79,7 @@ impl Guard {
             ("name", "设备名称", std::env::consts::OS),
         ] {
             let input = field(hint, value, false, window, cx);
-            let caret =
-                cx.new(|cx| SmoothCaretOverlay::for_input(&input, t::bg2(), cx));
+            let caret = cx.new(|cx| SmoothCaretOverlay::for_input(&input, t::bg2(), cx));
             inputs.insert(key, input);
             carets.insert(key, caret);
         }
@@ -125,8 +121,8 @@ impl Guard {
         .then(|| config.linked.get(&config.vault_path).cloned())
         .flatten();
         match (target, &self.realtime) {
-            (Some(vault_id), Some(rt))
-                if rt.vault_id == vault_id && rt.server == config.server => {}
+            (Some(vault_id), Some(rt)) if rt.vault_id == vault_id && rt.server == config.server => {
+            }
             (Some(vault_id), _) => {
                 self.realtime = Some(spawn_realtime_listener(config.server.clone(), vault_id));
             }
@@ -158,8 +154,7 @@ impl Guard {
         cx: &mut Context<MyNoteApp>,
     ) {
         let input = field(hint, "", true, window, cx);
-        let caret =
-            cx.new(|cx| SmoothCaretOverlay::for_input(&input, t::bg2(), cx));
+        let caret = cx.new(|cx| SmoothCaretOverlay::for_input(&input, t::bg2(), cx));
         self.inputs.insert(key, input);
         self.carets.insert(key, caret);
     }
@@ -214,7 +209,8 @@ impl Guard {
         } else {
             self.next = Some(target);
         }
-        if self.failures == 0 && !self.status.contains("冲突副本") && self.status != "待同步" {
+        if self.failures == 0 && !self.status.contains("冲突副本") && self.status != "待同步"
+        {
             self.status = "待同步".into();
         }
     }
@@ -280,8 +276,10 @@ impl MyNoteApp {
             ) {
                 self.checkpoint_workspace(true, cx);
             }
-            if matches!(cmd, Cmd::Switch | Cmd::RestoreCopy(_) | Cmd::Login | Cmd::Logout)
-                && !self.flush_desktop_cards(cx)
+            if matches!(
+                cmd,
+                Cmd::Switch | Cmd::RestoreCopy(_) | Cmd::Login | Cmd::Logout
+            ) && !self.flush_desktop_cards(cx)
             {
                 return;
             }
@@ -337,10 +335,14 @@ impl MyNoteApp {
         let (tx, rx) = mpsc::channel();
         match &cmd {
             Cmd::Login => self.backend.set_transition_stage("正在验证账号凭据…"),
-            Cmd::Logout => self.backend.set_transition_stage("正在同步未保存的云端更改…"),
+            Cmd::Logout => self
+                .backend
+                .set_transition_stage("正在同步未保存的云端更改…"),
             Cmd::Switch => self.backend.set_transition_stage("正在切换笔记目录…"),
             Cmd::RestoreCopy(_) => self.backend.set_transition_stage("正在恢复独立副本…"),
-            Cmd::Unlock | Cmd::Recover => self.backend.set_transition_stage("正在验证主密钥并加载笔记库…"),
+            Cmd::Unlock | Cmd::Recover => self
+                .backend
+                .set_transition_stage("正在验证主密钥并加载笔记库…"),
             _ => {}
         }
         self.guard.last_transition_stage = self.backend.transition_stage();
@@ -450,7 +452,10 @@ impl MyNoteApp {
             if remote_changed {
                 // The completed request may already have read its final remote cursor.
                 // Preserve this signal when the success path clears the polling timer.
-                if matches!(self.guard.running, Some((Cmd::Sync(_) | Cmd::Acknowledge, _))) {
+                if matches!(
+                    self.guard.running,
+                    Some((Cmd::Sync(_) | Cmd::Acknowledge, _))
+                ) {
                     self.guard.dirty_during_sync = true;
                 }
                 self.guard.schedule_sync(now);
@@ -614,7 +619,8 @@ impl MyNoteApp {
                             if !self.guard.locked {
                                 self.refresh_vault_data(cx);
                                 if !self.saving
-                                    && let Some(id) = self.active_note.as_ref().map(|n| n.id.clone())
+                                    && let Some(id) =
+                                        self.active_note.as_ref().map(|n| n.id.clone())
                                 {
                                     let changed = self.active_note.as_ref().is_some_and(|old| {
                                         let v = self.backend.vault.read().unwrap();
@@ -810,10 +816,7 @@ impl MyNoteApp {
                                 v_flex()
                                     .gap(px(5.))
                                     .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(t::fg2())
-                                            .child("密码"),
+                                        div().text_size(px(12.)).text_color(t::fg2()).child("密码"),
                                     )
                                     .child(g.input("account")),
                             ),
@@ -863,10 +866,16 @@ impl MyNoteApp {
                 } else {
                     FontWeight::MEDIUM
                 })
-                .bg(if selected { t::bg4() } else { gpui::transparent_black() })
+                .bg(if selected {
+                    t::bg4()
+                } else {
+                    gpui::transparent_black()
+                })
                 .text_color(if selected { t::fg() } else { t::fg2() })
                 .when(selected, |s| s.border_1().border_color(t::line2()))
-                .when(!selected, |s| s.hover(|h| h.bg(t::bg3()).text_color(t::fg())))
+                .when(!selected, |s| {
+                    s.hover(|h| h.bg(t::bg3()).text_color(t::fg()))
+                })
                 .pressable()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.guard.menu = if this.guard.menu == key { "" } else { key };
@@ -1047,22 +1056,21 @@ impl MyNoteApp {
                                 .px(px(9.))
                                 .py(px(3.))
                                 .rounded_full()
-                                .bg(if is_synced { t::teal_bg() } else { t::amber_bg() })
-                                .child(
-                                    div()
-                                        .size(px(6.5))
-                                        .rounded_full()
-                                        .bg(if is_synced { t::teal() } else { t::amber() }),
-                                )
+                                .bg(if is_synced {
+                                    t::teal_bg()
+                                } else {
+                                    t::amber_bg()
+                                })
+                                .child(div().size(px(6.5)).rounded_full().bg(if is_synced {
+                                    t::teal()
+                                } else {
+                                    t::amber()
+                                }))
                                 .child(
                                     div()
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if is_synced {
-                                            t::teal()
-                                        } else {
-                                            t::amber()
-                                        })
+                                        .text_color(if is_synced { t::teal() } else { t::amber() })
                                         .child(status.to_string()),
                                 ),
                         )
@@ -1207,82 +1215,76 @@ impl MyNoteApp {
         // 4. Password / Create Account Form Card
         if g.menu == "member" || g.menu == "password" {
             let member = g.menu == "member";
-            p = p.child(
-                v_flex()
-                    .w_full()
-                    .rounded(px(12.))
-                    .p(px(16.))
-                    .bg(t::bg1())
-                    .border_1()
-                    .border_color(t::line())
-                    .gap(px(12.))
-                    .child(
-                        v_flex()
-                            .gap(px(3.))
-                            .child(section_h3(if member {
-                                "创建独立账号"
-                            } else {
-                                "修改账号密码"
-                            }))
-                            .child(section_hint(if member {
-                                "新账号拥有独立的云端加密空间与设备记录。"
-                            } else {
-                                "修改密码后，其他已登录设备需要重新登录验证。"
-                            })),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .max_w(px(360.))
-                            .gap(px(10.))
-                            .when(member, |r| {
-                                r.child(
-                                    v_flex()
-                                        .gap(px(5.))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .text_color(t::fg2())
-                                                .child("新账号用户名"),
-                                        )
-                                        .child(g.input("member")),
-                                )
-                            })
-                            .when(!member, |r| {
-                                r.child(
-                                    v_flex()
-                                        .gap(px(5.))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .text_color(t::fg2())
-                                                .child("当前密码"),
-                                        )
-                                        .child(g.input("account")),
-                                )
-                            })
-                            .child(
-                                v_flex()
-                                    .gap(px(5.))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(t::fg2())
-                                            .child(if member { "初始密码" } else { "新密码" }),
+            p =
+                p.child(
+                    v_flex()
+                        .w_full()
+                        .rounded(px(12.))
+                        .p(px(16.))
+                        .bg(t::bg1())
+                        .border_1()
+                        .border_color(t::line())
+                        .gap(px(12.))
+                        .child(
+                            v_flex()
+                                .gap(px(3.))
+                                .child(section_h3(if member {
+                                    "创建独立账号"
+                                } else {
+                                    "修改账号密码"
+                                }))
+                                .child(section_hint(if member {
+                                    "新账号拥有独立的云端加密空间与设备记录。"
+                                } else {
+                                    "修改密码后，其他已登录设备需要重新登录验证。"
+                                })),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .max_w(px(360.))
+                                .gap(px(10.))
+                                .when(member, |r| {
+                                    r.child(
+                                        v_flex()
+                                            .gap(px(5.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(t::fg2())
+                                                    .child("新账号用户名"),
+                                            )
+                                            .child(g.input("member")),
                                     )
-                                    .child(g.input("replacement")),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .pt(px(2.))
-                            .child(if member {
-                                g.button("确认创建", Cmd::AddMember, true, cx)
-                            } else {
-                                g.button("保存新密码", Cmd::AccountPassword, true, cx)
-                            }),
-                    ),
-            );
+                                })
+                                .when(!member, |r| {
+                                    r.child(
+                                        v_flex()
+                                            .gap(px(5.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(t::fg2())
+                                                    .child("当前密码"),
+                                            )
+                                            .child(g.input("account")),
+                                    )
+                                })
+                                .child(
+                                    v_flex()
+                                        .gap(px(5.))
+                                        .child(div().text_size(px(12.)).text_color(t::fg2()).child(
+                                            if member { "初始密码" } else { "新密码" },
+                                        ))
+                                        .child(g.input("replacement")),
+                                ),
+                        )
+                        .child(row().pt(px(2.)).child(if member {
+                            g.button("确认创建", Cmd::AddMember, true, cx)
+                        } else {
+                            g.button("保存新密码", Cmd::AccountPassword, true, cx)
+                        })),
+                );
             return p;
         }
 

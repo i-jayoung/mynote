@@ -1,4 +1,4 @@
-use gpui::{rgb, rgba, Hsla};
+use gpui::{Hsla, rgb, rgba};
 
 /// Warm dark charcoal + amber/teal design tokens (matching MyNote aesthetic)
 pub fn bg0() -> Hsla {

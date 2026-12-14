@@ -537,9 +537,7 @@ fn parse_backup_time_from_name(name: &str) -> Option<i64> {
 pub(crate) fn is_unsafe_windows_reparse_point(path: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FindClose, FindFirstFileW, WIN32_FIND_DATAW,
-    };
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
     // Only reject symlinks and directory junctions/mount points; permit cloud placeholders (OneDrive/Dropbox/iCloud).
     const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
     const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;

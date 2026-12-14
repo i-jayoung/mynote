@@ -401,7 +401,10 @@ fn restore_v036_zip_and_assets() -> anyhow::Result<()> {
     let rollback = tempdir()?;
     let data = include_bytes!("../../tests/legacy-036.zip");
     restore_with_rollback(data, root.path(), rollback.path())?;
-    assert_eq!(fs::read_to_string(root.path().join("旧版.md"))?, "# 旧笔记\n\n正文");
+    assert_eq!(
+        fs::read_to_string(root.path().join("旧版.md"))?,
+        "# 旧笔记\n\n正文"
+    );
     assert_eq!(fs::read(root.path().join("assets/test.dat"))?, [7, 0, 3]);
     Ok(())
 }

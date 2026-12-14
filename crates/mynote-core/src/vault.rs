@@ -60,7 +60,8 @@ impl Vault {
         let Some((saved, len, fingerprint)) = self.last_markdown.lock().unwrap().clone() else {
             return false;
         };
-        saved == path && self.check_local_path(path).is_ok()
+        saved == path
+            && self.check_local_path(path).is_ok()
             && fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == len)
             && fs::read(path).is_ok_and(|bytes| content_hash(&bytes) == fingerprint)
     }
@@ -879,12 +880,17 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         let _guard = self.write_guard()?;
         let count = if self.secure() {
             let notes = self.virtual_notes(true)?;
-            anyhow::ensure!(!notes.iter().any(|n| n.encrypted), "请先恢复加密笔记并取消加密");
+            anyhow::ensure!(
+                !notes.iter().any(|n| n.encrypted),
+                "请先恢复加密笔记并取消加密"
+            );
             notes.len()
         } else {
             let root = self.root.join(".trash");
             self.check_local_path(&root)?;
-            if !root.exists() { return Ok(0); }
+            if !root.exists() {
+                return Ok(0);
+            }
             self.check_plain_deletion(&root)?
         };
         let trash_root = self.root.join(".trash");
@@ -1090,7 +1096,10 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         for entry in WalkDir::new(dir).min_depth(1).follow_links(false) {
             let entry = entry?;
             if !entry.file_type().is_file()
-                || !entry.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                || !entry
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
             {
                 continue;
             }
@@ -1122,7 +1131,9 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
 
     pub fn list_tags(&self) -> Result<Vec<TagInfo>> {
         let notes = self.scan_all_notes()?;
-        Ok(Self::count_tags(notes.into_iter().flat_map(|note| note.tags)))
+        Ok(Self::count_tags(
+            notes.into_iter().flat_map(|note| note.tags),
+        ))
     }
 
     pub fn count_tags(tags: impl Iterator<Item = String>) -> Vec<TagInfo> {
@@ -1356,7 +1367,11 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         }
         self.write_file(path, merged.as_bytes())?;
         if !self.secure() {
-            *self.last_markdown.lock().unwrap() = Some((path.to_owned(), merged.len() as u64, content_hash(merged.as_bytes())));
+            *self.last_markdown.lock().unwrap() = Some((
+                path.to_owned(),
+                merged.len() as u64,
+                content_hash(merged.as_bytes()),
+            ));
         }
         Ok(())
     }
@@ -1431,7 +1446,13 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         self.decode_note(&path, &data, now, now)
     }
 
-    pub(crate) fn decode_note(&self, path: &Path, raw: &str, ctime: i64, mtime: i64) -> Result<Note> {
+    pub(crate) fn decode_note(
+        &self,
+        path: &Path,
+        raw: &str,
+        ctime: i64,
+        mtime: i64,
+    ) -> Result<Note> {
         let rel_path = make_rel_path(&self.root, path);
         let folder = parent_folder(&rel_path);
         let stem = path
@@ -1942,15 +1963,21 @@ mod tests {
     fn encrypted_notes_require_removing_encryption_before_delete() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let vault = Vault::open(temp.path().into())?;
-        let note = vault.create_with_password(CreateNoteInput {
-            folder: Some("项目/私密".into()),
-            title: Some("保留".into()),
-            body: Some("密文保护".into()),
-            ..Default::default()
-        }, Some("note password"))?;
+        let note = vault.create_with_password(
+            CreateNoteInput {
+                folder: Some("项目/私密".into()),
+                title: Some("保留".into()),
+                body: Some("密文保护".into()),
+                ..Default::default()
+            },
+            Some("note password"),
+        )?;
         let id = &note.id;
         assert!(vault.delete_note(id).is_err());
-        assert_eq!(vault.decrypt_note_content(id, "note password", false)?.body, "密文保护");
+        assert_eq!(
+            vault.decrypt_note_content(id, "note password", false)?.body,
+            "密文保护"
+        );
         assert!(vault.delete_checked(id, true).is_err());
         assert!(vault.delete_folder("项目").is_err());
         assert!(vault.list_trash()?.is_empty());
@@ -2003,7 +2030,9 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let vault = Vault::open(temp.path().to_owned())?;
         let note = vault.create_note(CreateNoteInput {
-            title: Some("监听测试".into()), body: Some("one".into()), ..Default::default()
+            title: Some("监听测试".into()),
+            body: Some("one".into()),
+            ..Default::default()
         })?;
         let path = Path::new(&note.file_path);
         assert!(vault.matches_last_write(path));

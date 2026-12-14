@@ -1,9 +1,0 @@
-audits:
-  - date: "2026-12-14"
-    commit: "934ee6744bb340c266764513de1ad90072fd7eed"
-    mode: full
-    depth: deep
-    dimensions: [code_quality, security, architecture, performance, dependencies, compliance]
-    by_severity: {critical: 0, high: 4, medium: 7, low: 3, info: 1}
-    resolved: 13
-    report: docs/AUDIT-0.3.7.md

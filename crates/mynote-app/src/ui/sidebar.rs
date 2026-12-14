@@ -1,7 +1,7 @@
 //! Left navigation rail: New Note, smart views, nested folders, tag CRUD, and version and sync footer.
 
-use super::helpers::Pressable as _;
 use super::MyNoteApp;
+use super::helpers::Pressable as _;
 use super::helpers::{ease_out_cubic, kbd_chip};
 use super::state::{ContextMenuKind, SettingsTab};
 use crate::theme as t;
@@ -752,17 +752,20 @@ impl MyNoteApp {
                                     )),
                             ),
                     )
-                    .when(self.config.secure && self.config.local_path.is_none(), |r| {
-                        r.child(
-                            div()
-                                .id("lock-vault")
-                                .pressable()
-                                .text_size(px(11.))
-                                .text_color(t::fg3())
-                                .child("锁定")
-                                .on_click(cx.listener(|this, _, w, cx| this.lock_vault(w, cx))),
-                        )
-                    })
+                    .when(
+                        self.config.secure && self.config.local_path.is_none(),
+                        |r| {
+                            r.child(
+                                div()
+                                    .id("lock-vault")
+                                    .pressable()
+                                    .text_size(px(11.))
+                                    .text_color(t::fg3())
+                                    .child("锁定")
+                                    .on_click(cx.listener(|this, _, w, cx| this.lock_vault(w, cx))),
+                            )
+                        },
+                    )
                     .child(
                         h_flex()
                             .id("sync-link")
