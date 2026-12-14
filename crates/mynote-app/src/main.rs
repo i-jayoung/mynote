@@ -72,6 +72,29 @@ impl AssetSource for AppAssets {
     }
 }
 
+fn configure_theme(cx: &mut gpui::App) {
+    Theme::change(ThemeMode::Dark, None, cx);
+    Theme::update(cx, |theme| {
+        theme.scrollbar_mode = gpui_component::scroll::ScrollbarMode::Always;
+        theme.highlight_theme = HighlightTheme::default_dark();
+        theme.colors.background = crate::theme::bg2();
+        theme.colors.foreground = crate::theme::fg();
+        theme.colors.muted_foreground = crate::theme::fg2();
+        theme.colors.muted = crate::theme::bg0();
+        theme.colors.accent = crate::theme::amber_bg();
+        theme.colors.accent_foreground = crate::theme::amber();
+        theme.colors.link = crate::theme::teal();
+        theme.colors.link_hover = crate::theme::amber();
+        theme.colors.link_active = crate::theme::amber_hover();
+        theme.colors.border = crate::theme::line2();
+        theme.colors.table_head = crate::theme::bg3();
+        theme.colors.table_head_foreground = crate::theme::fg();
+        theme.colors.table_hover = crate::theme::hover_subtle();
+        theme.colors.selection = gpui::rgba(0xe3b25f38).into();
+        theme.colors.caret = crate::theme::amber();
+    });
+}
+
 fn main() {
     let backend = AppBackend::start().expect("Failed to start MyNote backend");
 
@@ -94,26 +117,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             backend::mac::start(backend.clone(), cx);
             cx.set_reduce_motion(false);
-            Theme::change(ThemeMode::Dark, None, cx);
-            Theme::update(cx, |theme| {
-                theme.highlight_theme = HighlightTheme::default_dark();
-                // The horizontal table viewport masks corners with the theme background.
-                theme.colors.background = crate::theme::bg2();
-                theme.colors.foreground = crate::theme::fg();
-                theme.colors.muted_foreground = crate::theme::fg2();
-                theme.colors.muted = crate::theme::bg0();
-                theme.colors.accent = crate::theme::amber_bg();
-                theme.colors.accent_foreground = crate::theme::amber();
-                theme.colors.link = crate::theme::teal();
-                theme.colors.link_hover = crate::theme::amber();
-                theme.colors.link_active = crate::theme::amber_hover();
-                theme.colors.border = crate::theme::line2();
-                theme.colors.table_head = crate::theme::bg3();
-                theme.colors.table_head_foreground = crate::theme::fg();
-                theme.colors.table_hover = crate::theme::hover_subtle();
-                theme.colors.selection = gpui::rgba(0xe3b25f38).into();
-                theme.colors.caret = crate::theme::amber();
-            });
+            configure_theme(cx);
 
             let shortcuts = backend.config.read().unwrap().shortcuts.clone();
             bind_app_shortcuts(None, &shortcuts, cx);

@@ -188,7 +188,6 @@ impl MyNoteApp {
                                     .child("MyNote"),
                             )
                     })
-                    .child(self.nav_arrows(cx))
                     .child(
                         div()
                             .flex_1()

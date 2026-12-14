@@ -2,12 +2,27 @@ use super::helpers::Pressable as _;
 use super::helpers::action_btn;
 use super::*;
 use gpui::StatefulInteractiveElement;
+use gpui_component::scroll::ScrollableElement as _;
 use mynote_core::history::Revision;
 
 pub(super) struct History {
     note: Note,
     versions: Vec<Revision>,
     selected: usize,
+    pub(super) list_scroll: ScrollHandle,
+    pub(super) diff_scroll: ScrollHandle,
+}
+
+impl History {
+    pub(super) fn new(note: Note, versions: Vec<Revision>) -> Self {
+        Self {
+            note,
+            versions,
+            selected: 0,
+            list_scroll: ScrollHandle::new(),
+            diff_scroll: ScrollHandle::new(),
+        }
+    }
 }
 
 pub(super) fn changed_region<'body>(
@@ -135,13 +150,7 @@ impl MyNoteApp {
                     return;
                 }
                 match versions {
-                    Ok(versions) => {
-                        this.history = Some(History {
-                            note,
-                            versions,
-                            selected: 0,
-                        })
-                    }
+                    Ok(versions) => this.history = Some(History::new(note, versions)),
                     Err(_) => {
                         this.close_overlay(cx);
                         this.show_toast("本机历史无法读取，原记录已保留", false, cx);
@@ -292,10 +301,10 @@ impl MyNoteApp {
             return body.child("还没有可恢复的版本。编辑保存后将保留之前的内容。");
         };
         let mut versions = v_flex()
-            .w(px(180.))
-            .flex_shrink_0()
-            .h_full()
+            .size_full()
+            .pr(px(12.))
             .id("versions")
+            .track_scroll(&history.list_scroll)
             .overflow_y_scroll()
             .gap(px(5.));
         for (index, entry) in history.versions.iter().enumerate() {
@@ -309,6 +318,10 @@ impl MyNoteApp {
             versions = versions.child(
                 div()
                     .id(("revision", index))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
                     .p(px(8.))
                     .rounded(px(5.))
                     .pressable()
@@ -318,8 +331,10 @@ impl MyNoteApp {
                     })
                     .hover(|hover| hover.bg(t::bg3()))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(history) = &mut this.history {
+                        if let Some(history) = this.history.as_mut().filter(|h| h.selected != index)
+                        {
                             history.selected = index;
+                            history.diff_scroll.set_offset(Default::default());
                         }
                         cx.notify();
                     }))
@@ -328,9 +343,9 @@ impl MyNoteApp {
         }
         let mut diff = v_flex()
             .id(("history-diff", history.selected))
-            .flex_1()
-            .min_w(px(0.))
-            .h_full()
+            .size_full()
+            .pr(px(12.))
+            .track_scroll(&history.diff_scroll)
             .overflow_y_scroll()
             .gap(px(10.))
             .text_size(px(13.))
@@ -363,6 +378,7 @@ impl MyNoteApp {
             diff = diff
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .items_center()
                         .justify_between()
                         .child(format!("第 {} 处 · 历史内容与当前内容", index + 1))
@@ -376,6 +392,7 @@ impl MyNoteApp {
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .rounded(px(6.))
                         .p(px(10.))
                         .bg(t::teal_bg())
@@ -383,22 +400,43 @@ impl MyNoteApp {
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .rounded(px(6.))
                         .p(px(10.))
                         .bg(t::amber_bg())
                         .child(history.note.body[change.current].to_owned()),
                 );
         }
-        diff = diff
-            .child("完整历史正文")
-            .child(div().p(px(10.)).bg(t::bg1()).child(selected.body.clone()));
+        diff = diff.child("完整历史正文").child(
+            div()
+                .flex_shrink_0()
+                .p(px(10.))
+                .bg(t::bg1())
+                .child(selected.body.clone()),
+        );
         body = body.child(
             h_flex()
                 .flex_1()
                 .min_h(px(0.))
                 .gap(px(12.))
-                .child(versions)
-                .child(diff),
+                .child(
+                    div()
+                        .relative()
+                        .w(px(198.))
+                        .flex_shrink_0()
+                        .h_full()
+                        .child(versions)
+                        .vertical_scrollbar(&history.list_scroll),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .child(diff)
+                        .vertical_scrollbar(&history.diff_scroll),
+                ),
         );
         body.child(
             h_flex()

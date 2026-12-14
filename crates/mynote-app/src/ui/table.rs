@@ -3,6 +3,7 @@ use super::helpers::{FormInput, action_btn};
 use super::*;
 use gpui::{AnyElement, StatefulInteractiveElement};
 use gpui_component::Sizable as _;
+use gpui_component::scroll::ScrollableElement as _;
 use std::ops::Range;
 
 #[derive(Clone, Copy)]
@@ -302,10 +303,18 @@ impl MyNoteApp {
             .id("table-grid")
             .flex_1()
             .min_h(px(0.))
-            .overflow_scroll()
+            .pr(px(12.))
+            .pb(px(12.))
+            .overflow_scrollbar()
             .gap(px(3.));
+        let grid_width = table
+            .grid
+            .columns
+            .iter()
+            .map(|(_, width)| 93. + *width as f32 * 6.)
+            .sum::<f32>();
         for (row, values) in table.grid.rows.iter().enumerate() {
-            let mut line = h_flex().gap(px(3.)).flex_shrink_0();
+            let mut line = h_flex().w(px(grid_width)).gap(px(3.)).flex_shrink_0();
             for (col, text) in values.iter().enumerate() {
                 let (align, width) = table.grid.columns[col];
                 line = line.child(

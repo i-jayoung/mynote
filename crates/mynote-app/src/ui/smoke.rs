@@ -1,6 +1,6 @@
 use super::*;
 use gpui::{Bounds, WindowBounds, WindowOptions, size};
-use gpui_component::{Root, Theme, ThemeMode};
+use gpui_component::Root;
 use std::sync::atomic::AtomicUsize;
 
 #[test]
@@ -101,7 +101,7 @@ fn run_window(
         .run(move |cx| {
             gpui_component::init(cx);
             desktop_card::DesktopCardManager::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
+            crate::configure_theme(cx);
             bind_app_shortcuts(None, &ShortcutConfig::default(), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -350,6 +350,43 @@ fn run_window(
                             let initial = cx.update(|cx| {
                                 cx.update_window(handle.into(), |_, window, cx| {
                                     view.update(cx, |app, cx| {
+                                        let note = app.active_note.clone().unwrap();
+                                        let versions = (0..45)
+                                            .map(|time| mynote_core::history::Revision {
+                                                time,
+                                                title: note.title.clone(),
+                                                body: "历史版本长文滚动检查\n".repeat(100),
+                                                source: "版本恢复".into(),
+                                                metadata: None,
+                                            })
+                                            .collect();
+                                        app.history = Some(history::History::new(note, versions));
+                                        app.open_overlay(ActiveOverlay::History, cx);
+                                    });
+                                    window.draw(cx).clear(cx);
+                                    let history = view.read(cx).history.as_ref().unwrap();
+                                    for scroll in [&history.list_scroll, &history.diff_scroll] {
+                                        assert!(scroll.bounds().size.height > px(0.));
+                                        assert!(
+                                            scroll.max_offset().y > px(120.),
+                                            "history has no overflow"
+                                        );
+                                    }
+                                    let wheel = gpui::ScrollEvent {
+                                        position: history.list_scroll.bounds().center(),
+                                        delta: gpui::ScrollDelta::Pixels(gpui::point(
+                                            px(0.),
+                                            px(-100.),
+                                        )),
+                                        ..Default::default()
+                                    };
+                                    window.dispatch_event(gpui::PlatformInput::Scroll(wheel), cx);
+                                    window.draw(cx).clear(cx);
+                                    let history = view.read(cx).history.as_ref().unwrap();
+                                    assert!(history.list_scroll.offset().y < px(0.));
+                                    assert_eq!(history.diff_scroll.offset().y, px(0.));
+                                    view.update(cx, |app, cx| {
+                                        app.close_overlay(cx);
                                         let text = "打字机滚动和中文换行\n".repeat(80);
                                         let end = text.len();
                                         app.body_input.update(cx, |input, cx| {

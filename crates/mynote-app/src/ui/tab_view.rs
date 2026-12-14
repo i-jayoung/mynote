@@ -4,6 +4,7 @@ use super::workspace::Workspace;
 use super::*;
 use chrono::{Datelike, Local};
 use gpui::{AnyElement, MouseButton, SpringAnimation, SpringConfig, StatefulInteractiveElement};
+use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, Sizable as _};
 use gpui_kit_assets::IconName as Symbol;
 use std::time::Instant;
@@ -107,42 +108,6 @@ fn label(note: Option<&NoteSummary>) -> String {
 }
 
 impl MyNoteApp {
-    pub(super) fn nav_arrows(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        h_flex()
-            .gap(px(2.))
-            .children([true, false].into_iter().map(|back| {
-                let available = self.workspace.can_navigate(back);
-                div()
-                    .id(if back { "nav-back" } else { "nav-forward" })
-                    .size(px(25.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.))
-                    .text_color(if available {
-                        t::fg()
-                    } else {
-                        t::fg3().opacity(0.45)
-                    })
-                    .when(available, |button| {
-                        button
-                            .pressable()
-                            .hover(|hover| hover.bg(t::bg3()))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.navigate(back, window, cx)
-                            }))
-                    })
-                    .child(
-                        Icon::new(if back {
-                            Symbol::ChevronLeft
-                        } else {
-                            Symbol::ChevronRight
-                        })
-                        .xsmall(),
-                    )
-            }))
-    }
-
     pub(super) fn render_tabs(
         &mut self,
         window: &mut Window,
@@ -677,7 +642,7 @@ impl MyNoteApp {
                             .id("tabs-menu")
                             .absolute()
                             .w(px(220.))
-                            .max_h(height)
+                            .h(height)
                             .left(point.x.min(bounds.width - px(230.)).max(px(0.)))
                             .top(point.y.min(bounds.height - height - px(6.)))
                             .occlude()
@@ -688,9 +653,15 @@ impl MyNoteApp {
                             .border_color(t::line2())
                             .text_size(px(12.5))
                             .text_color(t::fg())
-                            .overflow_y_scroll()
                             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-                            .children(rows)
+                            .child(
+                                v_flex()
+                                    .id("tabs-menu-scroll")
+                                    .size_full()
+                                    .pr(px(9.))
+                                    .children(rows)
+                                    .overflow_y_scrollbar(),
+                            )
                             .with_animation(
                                 "tabs-menu-entry",
                                 Animation::new(Duration::from_millis(135))
@@ -999,8 +970,9 @@ impl MyNoteApp {
             .flex_1()
             .items_center()
             .bg(t::bg2())
-            .overflow_y_scroll()
-            .child(content)
+            .min_h(px(0.))
+            .child(content.flex_shrink_0())
+            .overflow_y_scrollbar()
             .with_animation(
                 (
                     "home-entry",

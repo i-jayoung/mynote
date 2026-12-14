@@ -1900,7 +1900,7 @@ impl MyNoteApp {
             "all" => "全部笔记".into(),
             "recent" => "最近访问".into(),
             "tasks" => "待办事项".into(),
-            "pinned" => "置顶".into(),
+            "pinned" => "置顶笔记".into(),
             "api" => "来自 AI / API".into(),
             "trash" => "回收站".into(),
             v if v.starts_with("f:") => v[2..].to_string(),
@@ -2627,6 +2627,10 @@ impl MyNoteApp {
         cx: &mut Context<Self>,
     ) {
         self.context_menu = None;
+        if self.notes.iter().any(|note| note.id == id && note.encrypted) {
+            self.show_toast("请先取消笔记加密再删除", false, cx);
+            return;
+        }
         self.open_overlay(
             ActiveOverlay::ConfirmDelete(DeleteTarget::Note { id, title }),
             cx,
@@ -2635,6 +2639,11 @@ impl MyNoteApp {
 
     pub(super) fn request_delete_folder(&mut self, path: String, cx: &mut Context<Self>) {
         self.context_menu = None;
+        let prefix = format!("{path}/");
+        if self.notes.iter().any(|note| note.encrypted && (note.folder == path || note.folder.starts_with(&prefix))) {
+            self.show_toast("文件夹包含加密笔记，请先取消加密再删除", false, cx);
+            return;
+        }
         self.open_overlay(ActiveOverlay::ConfirmDelete(DeleteTarget::Folder(path)), cx);
     }
 
@@ -2645,6 +2654,10 @@ impl MyNoteApp {
 
     pub(super) fn request_purge_note(&mut self, id: String, title: String, cx: &mut Context<Self>) {
         self.context_menu = None;
+        if self.trash_notes.iter().any(|note| note.id == id && note.encrypted) {
+            self.show_toast("请先恢复笔记并取消加密再删除", false, cx);
+            return;
+        }
         self.open_overlay(
             ActiveOverlay::ConfirmDelete(DeleteTarget::PurgeNote { id, title }),
             cx,
@@ -2657,6 +2670,10 @@ impl MyNoteApp {
             return;
         }
         self.context_menu = None;
+        if self.trash_notes.iter().any(|note| note.encrypted) {
+            self.show_toast("请先恢复回收站中的加密笔记并取消加密", false, cx);
+            return;
+        }
         self.open_overlay(
             ActiveOverlay::ConfirmDelete(DeleteTarget::EmptyTrash(count)),
             cx,
@@ -2720,8 +2737,8 @@ impl MyNoteApp {
                 false,
                 cx,
             );
-        } else {
-            self.show_toast("彻底删除失败，请检查笔记是否存在及写入权限",false,cx);
+        } else if let Err(error) = res {
+            self.show_toast(format!("彻底删除失败，{error}"), false, cx);
         }
     }
 
@@ -2739,8 +2756,8 @@ impl MyNoteApp {
             self.refresh_vault_data(cx);
             self.select_note(None, window, cx);
             self.show_toast(format!("已清空回收站（共 {} 篇笔记）", n), false, cx);
-        } else {
-            self.show_toast("清空回收站失败，请检查笔记是否存在及写入权限",false,cx);
+        } else if let Err(error) = res {
+            self.show_toast(format!("清空回收站失败，{error}"), false, cx);
         }
     }
 
@@ -2780,7 +2797,7 @@ impl MyNoteApp {
             return;
         }
         self.backend.mark_internal_write();
-        let res = self.backend.vault.read().unwrap().delete_note(note_id);
+        let res = self.backend.vault.read().unwrap().delete_checked(note_id, true);
         if let Ok(note) = res {
             self.backend.remove_unlocked_password(note_id);
             desktop_card::DesktopCardManager::sync_note(note_id, cx);
@@ -2807,8 +2824,8 @@ impl MyNoteApp {
                 false,
                 cx,
             );
-        } else {
-            self.show_toast("移入回收站失败，请检查笔记是否存在及写入权限",false,cx);
+        } else if let Err(error) = res {
+            self.show_toast(format!("移入回收站失败，{error}"), false, cx);
         }
     }
 

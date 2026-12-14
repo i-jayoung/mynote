@@ -83,7 +83,7 @@ impl MyNoteApp {
             vec![
                 ("移动", Action::Move),
                 ("添加标签", Action::Tag),
-                ("置顶", Action::Pin),
+                ("置顶笔记", Action::Pin),
                 ("取消置顶", Action::Unpin),
                 ("删除", Action::Delete),
             ]
@@ -112,6 +112,16 @@ impl MyNoteApp {
                                     cx.listener(move |this, _, window, cx| {
                                         let ids = this.batch.ids.iter().cloned().collect();
                                         if matches!(action, Action::Delete) {
+                                            if this.notes.iter().any(|note| {
+                                                note.encrypted && this.batch.ids.contains(&note.id)
+                                            }) {
+                                                this.show_toast(
+                                                    "所选笔记包含加密笔记，请先取消加密或取消选中",
+                                                    false,
+                                                    cx,
+                                                );
+                                                return;
+                                            }
                                             this.open_overlay(
                                                 ActiveOverlay::ConfirmDelete(DeleteTarget::Batch(
                                                     ids,
@@ -161,6 +171,18 @@ impl MyNoteApp {
             // Vault writes through &self. Readers must not observe a partial batch.
             #[allow(clippy::readonly_write_lock)]
             let vault = self.backend.vault.write().unwrap();
+            if matches!(action, Action::Delete) {
+                for id in &ids {
+                    let reason = match vault.get_note(id) {
+                        Ok(note) if note.id == *id && !note.encrypted => continue,
+                        Ok(note) if note.encrypted => "请先取消笔记加密再批量删除",
+                        _ => "笔记已变更，请重新选择",
+                    };
+                    drop(vault);
+                    self.show_toast(reason, false, cx);
+                    return;
+                }
+            }
             for id in ids {
                 let result = match action {
                     Action::Restore => vault.restore_note(&id),

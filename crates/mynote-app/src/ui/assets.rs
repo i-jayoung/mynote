@@ -4,6 +4,7 @@ use super::*;
 use gpui::{
     Image, ImageFormat, MouseButton, Pixels, Point, StatefulInteractiveElement, StyledImage,
 };
+use gpui_component::scroll::ScrollableElement as _;
 
 #[derive(Default)]
 pub(super) struct Browser {
@@ -93,7 +94,9 @@ impl MyNoteApp {
             .id("assets-list")
             .flex_1()
             .min_h(px(0.))
-            .overflow_y_scroll()
+            .pr(px(12.))
+            .overflow_y_scrollbar()
+            .id(("assets-scroll", browser.page))
             .children(
                 browser
                     .paths

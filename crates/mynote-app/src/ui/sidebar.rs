@@ -575,7 +575,7 @@ impl MyNoteApp {
                             .child(nav_row(
                                 "nav-pinned",
                                 "pinned",
-                                "置顶",
+                                "置顶笔记",
                                 IconName::Star,
                                 pinned,
                                 self.view == "pinned",

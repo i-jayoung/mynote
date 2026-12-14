@@ -482,6 +482,11 @@ impl Vault {
                 if name != &src && !name.starts_with(&prefix) {
                     continue;
                 }
+                if entry.blob.is_some() && name.to_ascii_lowercase().ends_with(".md") {
+                    let raw = String::from_utf8(s.read(name)?)?;
+                    let note = self.decode_note(&self.root().join(name), &raw, 0, 0)?;
+                    ensure!(!note.encrypted, "包含加密笔记，请先取消加密再删除");
+                }
                 next.remove(name);
                 let mut dst = format!(".trash/{name}");
                 if entry.blob.is_none() {
@@ -638,6 +643,11 @@ mod tests {
         assert!(v.delete_folder(&second.rel_path).is_err());
         assert!(v.rename_folder(&second.rel_path, "other").is_err());
         assert_eq!(v.rename_tag("A", "B")?, 1);
+        assert!(v.delete_note(&second.id).is_err());
+        assert!(v.delete_folder("工作").is_err());
+        assert!(v.get_note(&second.id)?.encrypted);
+        assert_eq!(v.list_trash()?.len(), 1);
+        v.remove_note_encryption(&second.id, "note password")?;
         v.delete_folder("工作")?;
         assert!(v.get_note(&second.id).is_err());
         v.lock();
@@ -648,7 +658,8 @@ mod tests {
         assert_eq!(v.get_trash_note(&second.id)?.tags, ["B"]);
         v.restore_note(&first.id)?;
         v.restore_note(&second.id)?;
-        let restored = v.decrypt_note_content(&second.id, "note password", false)?;
+        let restored = v.get_note(&second.id)?;
+        assert!(!restored.encrypted);
         assert_eq!(restored.folder, "工作/子目录");
         assert_eq!(restored.body, "保留正文");
         Ok(())

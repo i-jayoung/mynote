@@ -1,6 +1,7 @@
 use super::helpers::action_btn;
 use super::*;
 use gpui::StatefulInteractiveElement;
+use gpui_component::scroll::ScrollableElement as _;
 use mynote_core::review::Proposal;
 
 pub(super) struct Review {
@@ -160,7 +161,9 @@ impl MyNoteApp {
                     .id(("review-body", index))
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
+                    .pr(px(12.))
+                    .overflow_y_scrollbar()
+                    .id(("review-scroll", index))
                     .text_size(px(13.))
                     .gap(px(10.))
                     .child(format!("原文   {}", describe(current)))
