@@ -768,3 +768,33 @@ fn two_secure_devices_create_edit_and_recover_todos_offline() -> Result<()> {
     assert_eq!(restored.items.len(), 2);
     Ok(())
 }
+
+#[test]
+fn corrupted_download_keeps_only_complete_verified_batches() -> Result<()> {
+    use mynote_core::key_manager::id;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("sync.db");
+    let mut engine = SyncEngine::open(&root, &id())?;
+    let cloud = Cloud::default();
+    for i in 0..10 {
+        let bytes = vec![i];
+        let op = protocol::SyncOperation {
+            object: id(),
+            op: id(),
+            base: 0,
+            deleted: false,
+            digest: protocol::digest(&bytes),
+            key_version: 1,
+            seq: 0,
+            device: String::new(),
+        };
+        cloud.commit(&op, &bytes)?;
+    }
+    cloud.items.borrow_mut()[6].1 = vec![99];
+    assert!(engine.pull(&cloud).is_err());
+    assert_eq!(engine.counts()?.incoming, 4);
+    cloud.items.borrow_mut()[6].1 = vec![6];
+    engine.pull(&cloud)?;
+    assert_eq!(engine.counts()?.incoming, 10);
+    Ok(())
+}

@@ -299,7 +299,9 @@ impl CloudClient {
             }
         })?;
         let open = || -> Result<(KeyManager, bool)> {
-            let (existing, owner) = cl.home()?;
+            let home = cl.get("/home?join=1")?;
+            let existing: Option<Header> = serde_json::from_value(home["header"].clone())?;
+            let owner = home["owner"].as_bool().context("无效的账号信息")?;
             let keys = if let Some(h) = existing {
                 h.unlock(&secret)?
             } else {
@@ -316,7 +318,12 @@ impl CloudClient {
                     candidate
                 }
             };
-            cl.join(&keys)?;
+            if let Some(nonce) = home["nonce"].as_str() {
+                cl.prove_join(&keys, nonce)?;
+            } else {
+                // Older Workers and newly created accounts still use /keys.
+                cl.join(&keys)?;
+            }
             Ok((keys, owner))
         };
         match open() {
@@ -406,7 +413,11 @@ impl CloudClient {
             h.mode == k.header.mode && h.id == *v && h.version == k.header.version,
             "库模式或密钥版本不匹配"
         );
-        let nonce = r["nonce"].as_str().context("挑战无效")?;
+        self.prove_join(k, r["nonce"].as_str().context("挑战无效")?)
+    }
+    fn prove_join(&self, k: &KeyManager, nonce: &str) -> Result<()> {
+        let v = &k.header.id;
+        ensure!(valid_id(v) && !nonce.is_empty(), "挑战无效");
         let signature = k
             .join_key()
             .sign(challenge(v, self.device(), nonce).as_bytes());
@@ -465,6 +476,9 @@ impl crate::Remote for CloudVault {
         );
         self.bytes(&format!("objects/{hash}"))
     }
+    fn fetch_batch(&self, digests: &[&str]) -> Result<Vec<Vec<u8>>> {
+        fetch_parallel(digests, |hash| self.fetch(hash))
+    }
     fn commit(&self, op: &SyncOperation, data: &[u8]) -> Result<()> {
         self.put(&format!("objects/{}", op.digest), data)?;
         self.client.post(&self.route("commit"), json!(op))?;
@@ -499,6 +513,74 @@ impl BackupProvider for CloudVault {
                 .send(Method::DELETE, &self.route(&format!("backups/{n}")))
                 .send()?,
         )?;
+        Ok(())
+    }
+}
+
+pub(crate) const FETCH_WIDTH: usize = 4;
+
+// Use the caller for one request, at most three short-lived helpers for the rest.
+// Joining in request order preserves the sequence even when later blobs arrive first.
+fn fetch_parallel(
+    hashes: &[&str],
+    fetch: impl Fn(&str) -> Result<Vec<u8>> + Sync,
+) -> Result<Vec<Vec<u8>>> {
+    ensure!(hashes.len() <= FETCH_WIDTH, "同步批次过大");
+    let Some((first, rest)) = hashes.split_first() else {
+        return Ok(Vec::new());
+    };
+    std::thread::scope(|scope| {
+        let fetch = &fetch;
+        let jobs = rest
+            .iter()
+            .map(|hash| std::thread::Builder::new().spawn_scoped(scope, move || fetch(hash)))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let mut batch = vec![fetch(first)?];
+        for job in jobs {
+            batch.push(
+                job.join()
+                    .map_err(|_| anyhow::anyhow!("同步下载任务中断"))??,
+            );
+        }
+        Ok(batch)
+    })
+}
+
+#[cfg(test)]
+mod fetch_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    #[test]
+    fn parallel_fetch_is_bounded_and_keeps_request_order() -> Result<()> {
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let delayed = |key: &str| -> Result<Vec<u8>> {
+            let n = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(n, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(if key == "first" { 50 } else { 40 }));
+            active.fetch_sub(1, Ordering::SeqCst);
+            Ok(key.as_bytes().to_vec())
+        };
+        let keys = ["first", "second", "third", "fourth"];
+        let start = Instant::now();
+        let serial = keys
+            .iter()
+            .map(|key| delayed(key))
+            .collect::<Result<Vec<_>>>()?;
+        let baseline = start.elapsed();
+        let start = Instant::now();
+        let batch = fetch_parallel(&keys, delayed)?;
+        eprintln!(
+            "simulated serial {baseline:?}, parallel {:?}, peak {}",
+            start.elapsed(),
+            peak.load(Ordering::SeqCst)
+        );
+        assert_eq!(batch, serial);
+        assert!((2..=FETCH_WIDTH).contains(&peak.load(Ordering::SeqCst)));
+        assert!(fetch_parallel(&["x"; FETCH_WIDTH + 1], delayed).is_err());
+        assert!(fetch_parallel(&["a", "b"], |_| anyhow::bail!("failed")).is_err());
         Ok(())
     }
 }

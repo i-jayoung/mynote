@@ -1686,21 +1686,17 @@ impl MyNoteApp {
                         text.into_any_element()
                     }),
             )
-            .when(!multi, |r| {
-                let pinned = self.workspace.todo.desktop.pins.contains(&row.pin());
-                if !selected && !pinned {
-                    // Reserve the same width when selection moves to a different row.
-                    return r.child(div().w(px(helpers::DESKTOP_PIN_SIZE)).flex_shrink_0());
-                }
-                let task = row.clone();
-                r.child(helpers::desktop_pin_button(
+            .child({
+                let pin = row.pin();
+                let pinned = self.workspace.todo.desktop.pins.contains(&pin);
+                helpers::desktop_pin_button(
                     ("todo-desktop-pin", idx),
                     &row.key,
                     pinned,
                     c.listener(move |a, _, w, c| {
-                        a.pin_todos(std::slice::from_ref(&task), !pinned, w, c);
+                        a.update_task_pins(std::iter::once(pin.clone()), !pinned, w, c);
                     }),
-                ))
+                )
             })
             .into_any_element()
     }

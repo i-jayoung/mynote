@@ -237,6 +237,10 @@ impl SyncEngine {
         Ok(())
     }
     pub fn pull(&mut self, r: &dyn Remote) -> Result<()> {
+        self.pull_reporting(r, &mut |_| {})
+    }
+    fn pull_reporting(&mut self, r: &dyn Remote, progress: &mut dyn FnMut(usize)) -> Result<()> {
+        let mut received = 0;
         let (mut cursor, last) =
             self.db
                 .query_row("SELECT cursor,last FROM sync_state", [], |r| {
@@ -248,6 +252,7 @@ impl SyncEngine {
             let page = r.changes(cursor, full)?;
             let done = page.len() < 200;
             let mut acknowledged = None;
+            let mut pending = Vec::new();
             for o in page {
                 ensure!(
                     valid_id(&o.object)
@@ -281,17 +286,39 @@ impl SyncEngine {
                 {
                     continue;
                 }
-                let data = if o.base < rev {
-                    Vec::new()
-                } else {
-                    let data = r.fetch(&o.digest)?;
-                    ensure!(digest(&data) == o.digest, "密文摘要不匹配");
-                    data
-                };
-                self.db.execute(
-                    "INSERT INTO inbox VALUES(?,?,?)",
-                    params![o.seq, serde_json::to_string(&o)?, data],
-                )?;
+                pending.push((o, rev));
+            }
+            // No SQLite transaction or vault lock spans a network request. A failed
+            // batch leaves a verified prefix in the inbox, never a hole in the cursor.
+            for group in pending.chunks(crate::client::FETCH_WIDTH) {
+                let hashes = group
+                    .iter()
+                    .filter(|(op, rev)| op.base >= *rev)
+                    .map(|(op, _)| op.digest.as_str())
+                    .collect::<Vec<_>>();
+                let blobs = r.fetch_batch(&hashes)?;
+                ensure!(blobs.len() == hashes.len(), "同步批次数量不符");
+                for (bytes, hash) in blobs.iter().zip(&hashes) {
+                    ensure!(digest(bytes) == *hash, "密文摘要不匹配");
+                }
+                let mut blobs = blobs.into_iter();
+                let tx = self.db.transaction()?;
+                for (o, rev) in group {
+                    let data = if o.base < *rev {
+                        Vec::new()
+                    } else {
+                        blobs.next().context("缺少密文")?
+                    };
+                    tx.execute(
+                        "INSERT INTO inbox VALUES(?,?,?)",
+                        params![o.seq, serde_json::to_string(o)?, data],
+                    )?;
+                }
+                tx.commit()?;
+                received += hashes.len();
+                if !hashes.is_empty() {
+                    progress(received);
+                }
             }
             if let Some(seq) = acknowledged {
                 self.db
@@ -699,6 +726,16 @@ impl SyncEngine {
         r: &dyn Remote,
         allow: bool,
     ) -> Result<Report> {
+        self.run_with_progress(v, root, r, allow, |_| {})
+    }
+    pub fn run_with_progress(
+        &mut self,
+        v: &RwLock<Vault>,
+        root: &Path,
+        r: &dyn Remote,
+        allow: bool,
+        mut progress: impl FnMut(usize),
+    ) -> Result<Report> {
         let stage = |this: &mut Self| -> Result<bool> {
             let mut vault = v.write().unwrap();
             ensure!(vault.root() == root, "已切换笔记库");
@@ -746,7 +783,7 @@ impl SyncEngine {
         let mut sent = 0usize;
         for attempt in 0..3 {
             changed |= stage(self)?;
-            self.pull(r)?;
+            self.pull_reporting(r, &mut progress)?;
             if self.counts()?.incoming > 0 {
                 changed |= stage(self)?;
                 if self.counts()?.incoming > 0 {

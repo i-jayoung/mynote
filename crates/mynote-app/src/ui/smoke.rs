@@ -1535,7 +1535,7 @@ async fn check_task_card(
                 scroll.set_offset(Default::default());
                 w.draw(c).clear(c);
                 let previous = view.read(c).workspace.todo.selected.clone();
-                let key = view.read(c).todos.rows[0].key.clone();
+                let key = view.read(c).todos.rows[1].key.clone();
                 let note = view.read(c).workspace.id().map(str::to_owned);
                 view.update(c, |a, c| {
                     a.workspace.todo.selected = key.clone();
@@ -1545,9 +1545,10 @@ async fn check_task_card(
                 let text = view.read(c).todos.first_text.bounds();
                 let point = gpui::point(text.right() + px(20.), text.center().y);
                 for count in [1, 0] {
-                    assert_eq!(view.read(c).todos.rows[0].key, key, "first task changed");
+                    assert_eq!(view.read(c).todos.rows[1].key, key, "selected task changed");
                     assert!(
-                        view.read(c)
+                        !view
+                            .read(c)
                             .todos
                             .row_probe
                             .get()
@@ -1575,7 +1576,7 @@ async fn check_task_card(
             })
             .unwrap();
     });
-    eprintln!("selected task row pin toggled without moving text or opening a note");
+    eprintln!("unselected task row pin toggled without moving text or opening a note");
     pin(cx);
     wait(80).await;
     assert_eq!(status(cx), (2, false, true));

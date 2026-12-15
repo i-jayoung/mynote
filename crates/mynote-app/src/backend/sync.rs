@@ -148,6 +148,14 @@ impl AppBackend {
         Ok(())
     }
     pub fn execute(&self, cmd: Command, f: Form) -> Result<Outcome> {
+        self.execute_reporting(cmd, f, &mut |_| {})
+    }
+    fn execute_reporting(
+        &self,
+        cmd: Command,
+        f: Form,
+        progress: &mut dyn FnMut(usize),
+    ) -> Result<Outcome> {
         use Command::*;
         let c = self.config.read().unwrap().clone();
         let path = &c.vault_path;
@@ -250,7 +258,12 @@ impl AppBackend {
                 self.api_log.write().unwrap().clear();
                 // Wait for full cloud sync to finish before returning & revealing the main workspace.
                 self.set_transition_stage("正在同步全部云端笔记与附件…");
-                let initial_sync = self.execute(Sync(false), Form::default());
+                let initial_sync =
+                    self.execute_reporting(Sync(false), Form::default(), &mut |count| {
+                        self.set_transition_stage(format!(
+                            "正在同步笔记与附件，已校验 {count} 个加密对象…"
+                        ));
+                    });
                 self.set_transition_stage("");
                 out.switched = true;
                 out.sync_complete = initial_sync
@@ -525,7 +538,13 @@ impl AppBackend {
                         return Err(e);
                     }
                 };
-                let r = db.run(&self.vault, path, &remote, matches!(cmd, Sync(true)))?;
+                let r = db.run_with_progress(
+                    &self.vault,
+                    path,
+                    &remote,
+                    matches!(cmd, Sync(true)),
+                    progress,
+                )?;
                 out.refresh = r.changed;
                 if c.local_path.is_none() && !self.vault.read().unwrap().locked() {
                     let h = remote

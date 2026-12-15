@@ -6,7 +6,7 @@
 |---|---|---|
 | 正式 | https://mynote.demoo.org | mynote-sync、mynote-backups、mynote-updates |
 
-打开[健康检查](https://mynote.demoo.org/v1/health)查看当前服务版本。服务端与桌面端独立发布。本次生产部署目标为 v0.5.7，沿用原有路由、Coordinator 与三个桶。Worker 自 v0.4.4 起已内置 Windows x64 / ARM64、macOS ARM64 / x86_64 安装版与便携版共八类文件的下载白名单；只要文件名规则不变，后续桌面版本无需重新部署 Worker。不得重置账号或重建 Coordinator。保留同步和备份桶，更新清单及八个包只写入独立的 `mynote-updates` 桶。详见[更新说明](UPDATES.md)。
+打开[健康检查](https://mynote.demoo.org/v1/health)查看当前服务版本。服务端与桌面端独立发布。本次生产部署目标为 v0.5.8，沿用原有路由、Coordinator 与三个桶。Worker 自 v0.4.4 起已内置 Windows x64 / ARM64、macOS ARM64 / x86_64 安装版与便携版共八类文件的下载白名单；只要文件名规则不变，后续桌面版本无需重新部署 Worker。不得重置账号或重建 Coordinator。保留同步和备份桶，更新清单及八个包只写入独立的 `mynote-updates` 桶。详见[更新说明](UPDATES.md)。
 
 路由为 `mynote.demoo.org/*`，目标 Worker 为 `mynote-sync`。正式客户端仅使用 `https://mynote.demoo.org`。更换服务域名前请确认笔记已同步，更换后重新登录。新域名不读取其他地址的凭据或缓存。自建服务请在编译前修改 `crates/mynote-app/src/backend/sync.rs` 中的 `SERVICE`。
 

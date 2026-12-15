@@ -229,20 +229,26 @@ impl MyNoteApp {
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
+        self.batch = Default::default();
+        self.update_task_pins(rows.iter().map(Row::pin), add, w, c);
+    }
+
+    pub(super) fn update_task_pins(
+        &mut self,
+        tasks: impl Iterator<Item = Pin>,
+        add: bool,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
         self.todos.menu = None;
         let pins = &mut self.workspace.todo.desktop.pins;
         if add {
             let mut existing: HashSet<_> = pins.iter().cloned().collect();
-            pins.extend(
-                rows.iter()
-                    .map(Row::pin)
-                    .filter(|p| existing.insert(p.clone())),
-            );
+            pins.extend(tasks.filter(|p| existing.insert(p.clone())));
         } else {
-            let remove: HashSet<_> = rows.iter().map(Row::pin).collect();
+            let remove: HashSet<_> = tasks.collect();
             pins.retain(|p| !remove.contains(p));
         }
-        self.batch = Default::default();
         self.todos.stamp = None;
         if add {
             self.show_todo_card(w, c)
@@ -760,7 +766,7 @@ impl Render for Card {
         } else if n == 0 && total > 0 {
             "全部完成"
         } else {
-            "右键待办选择「钉到桌面」，或在下方添加"
+            "点击待办右侧图钉，或在下方添加"
         };
         a.animate_todos(w);
         #[cfg(all(test, windows))]

@@ -356,7 +356,7 @@ impl Pressable for Stateful<gpui::Div> {
     }
 }
 
-pub(super) const DESKTOP_PIN_SIZE: f32 = 22.;
+const DESKTOP_PIN_SIZE: f32 = 22.;
 
 pub(super) fn desktop_pin_button(
     id: (&'static str, usize),

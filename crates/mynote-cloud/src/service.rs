@@ -594,6 +594,17 @@ impl Coordinator {
                     let info = self.get(&format!("vault:{id}"))?;
                     ensure!(owns(&info) && info["header"]["id"] == id, "home");
                     header = info["header"].clone();
+                    // Only a login requests a challenge. Reuse the existing one-time
+                    // proof and grant path; reading /home alone never grants access.
+                    if req
+                        .url()?
+                        .query_pairs()
+                        .any(|(key, value)| key == "join" && value == "1")
+                    {
+                        let nonce = token();
+                        self.put(&format!("join:{device}:{id}"), json!(nonce), 120)?;
+                        return ok(json!({"header":header,"owner":scope.is_empty(),"nonce":nonce}));
+                    }
                 }
                 return ok(json!({"header":header,"owner":scope.is_empty()}));
             }
