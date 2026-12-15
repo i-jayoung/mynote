@@ -292,7 +292,7 @@ impl MyNoteApp {
             .recent
             .iter()
             .filter_map(|visit| notes.get(&visit.id).copied())
-            .filter(|note| self.search.matches(&note.id, query))
+            .filter(|note| self.search_note(note, query))
             .collect()
     }
 

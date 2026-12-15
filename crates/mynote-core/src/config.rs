@@ -739,8 +739,6 @@ pub struct AppConfig {
     pub api_token: String,
     #[serde(default)]
     pub shortcuts: ShortcutConfig,
-    #[serde(default = "default_typing_motion")]
-    pub typing_motion: bool,
     #[serde(default)]
     pub folder_order: Vec<String>,
     #[serde(default)]
@@ -776,10 +774,6 @@ pub struct AppConfig {
     pub desktop_cards: Vec<DesktopCardState>,
 }
 
-fn default_typing_motion() -> bool {
-    true
-}
-
 impl Default for AppConfig {
     fn default() -> Self {
         let default_vault = dirs::document_dir()
@@ -793,7 +787,6 @@ impl Default for AppConfig {
             api_port: 7878,
             api_token: generate_token(),
             shortcuts: ShortcutConfig::default(),
-            typing_motion: default_typing_motion(),
             folder_order: Vec::new(),
             backup: BackupConfig::default(),
             profiles: Default::default(),
@@ -951,15 +944,18 @@ mod tests {
     }
 
     #[test]
-    fn typing_motion_defaults_on_and_remembers_opt_out() {
+    fn obsolete_typing_switch_is_ignored() {
         let mut legacy = serde_json::to_value(AppConfig::default()).unwrap();
-        legacy.as_object_mut().unwrap().remove("typingMotion");
-        let mut c: AppConfig = serde_json::from_value(legacy).unwrap();
-        assert!(c.typing_motion);
-        c.typing_motion = false;
-        let saved: AppConfig = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
-        assert!(!saved.typing_motion);
+        legacy["typingMotion"] = false.into();
+        let config: AppConfig = serde_json::from_value(legacy).unwrap();
+        assert!(
+            serde_json::to_value(config)
+                .unwrap()
+                .get("typingMotion")
+                .is_none()
+        );
     }
+
     #[test]
     fn api_only_opens_after_explicit_opt_in() {
         let mut c = AppConfig::default();

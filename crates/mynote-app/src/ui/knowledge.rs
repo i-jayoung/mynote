@@ -223,7 +223,7 @@ impl MyNoteApp {
                 !note.encrypted
                     && active_id != Some(note.id.as_str())
                     && (query.is_empty()
-                        || self.search.matches(&note.id, &query)
+                        || self.search_note(note, &query)
                         || note.rel_path.to_lowercase().contains(&query))
             })
             .collect::<Vec<_>>();
@@ -418,7 +418,8 @@ impl MyNoteApp {
         let title = format!("{} {}", note.title, Local::now().format("%Y-%m-%d"));
         let (body, cursor) = template(&note.body, &title, Local::now());
         self.tab_ui.templates = false;
-        self.create_new_note(Some(title), Some(body), Some("收件箱".into()), window, cx);
+        let target = self.backend.vault.read().unwrap().default_folder();
+        self.create_new_note(Some(title), Some(body), Some(target.into()), window, cx);
         if let Some(offset) = cursor
             && self
                 .active_note
@@ -606,7 +607,7 @@ impl MyNoteApp {
                                 .child(if note.folder.is_empty() {
                                     "根目录".into()
                                 } else {
-                                    note.folder.clone()
+                                    self.folder_names.label(&note.folder)
                                 }),
                         ),
                 );

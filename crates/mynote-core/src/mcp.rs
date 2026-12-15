@@ -182,7 +182,7 @@ fn handle_mcp_request(
                     },
                     {
                         "name": "organize_inbox",
-                        "description": "Review notes in 收件箱 and suggest folders and tags"
+                        "description": "Review notes in the default folder and suggest folders and tags"
                     }
                 ]
             })),
@@ -198,7 +198,7 @@ fn handle_mcp_request(
                             "role": "user",
                             "content": {
                                 "type": "text",
-                                "text": "Use list_notes and read_note to review my recent notes in MyNote (skip encrypted notes), extract key highlights and unfinished `- [ ]` tasks, then use create_note to save a clean Markdown summary titled 'AI 每日摘要' in folder '收件箱'."
+                                "text": "Use list_notes and read_note to review my recent notes in MyNote (skip encrypted notes), extract key highlights and unfinished `- [ ]` tasks, then use create_note to save a clean Markdown summary titled 'AI 每日摘要' without specifying a folder."
                             }
                         }]
                     })),
@@ -211,7 +211,7 @@ fn handle_mcp_request(
                             "role": "user",
                             "content": {
                                 "type": "text",
-                                "text": "Use list_folders and list_notes(folder='收件箱') to inspect my inbox notes. Suggest appropriate folders and tags, and update them after I confirm."
+                                "text": format!("Use list_folders and list_notes(folder={:?}) to inspect notes in my default folder. Suggest appropriate folders and tags, and update them after I confirm.",client.scope.as_deref().unwrap_or_else(||vault.default_folder()))
                             }
                         }]
                     })),
@@ -263,7 +263,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Full-text search keyword (matches title/folder/tags only for encrypted notes)" },
-                    "folder": { "type": "string", "description": "Folder path, e.g. '收件箱' or '工作/周报'" },
+                    "folder": { "type": "string", "description": "Folder path, e.g. '默认文件夹' or '工作/周报'" },
                     "tag": { "type": "string", "description": "Tag name without #" },
                     "pinned": { "type": "boolean" },
                     "source": { "type": "string", "enum": ["user", "api", "mcp"], "description": "Filter by note source" },
@@ -290,7 +290,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "title": { "type": "string", "description": "Note title" },
                     "body": { "type": "string", "description": "Markdown body content" },
-                    "folder": { "type": "string", "description": "Target folder path (default: '收件箱')" },
+                    "folder": { "type": "string", "description": "Omit to use the granted directory or the vault's default folder" },
                     "tags": { "type": "array", "items": { "type": "string" } },
                     "pinned": { "type": "boolean", "default": false }
                 },
@@ -607,7 +607,12 @@ fn call_tool(
             if input.folder.is_none() {
                 input.folder = client.scope.clone();
             }
-            if !client.allows(input.folder.as_deref().unwrap_or("收件箱")) {
+            if !client.allows(
+                input
+                    .folder
+                    .as_deref()
+                    .unwrap_or_else(|| vault.default_folder()),
+            ) {
                 return (tool_err("没有目录权限".into()), None);
             }
             match vault.create_note(input) {
@@ -946,7 +951,6 @@ mod tests {
             .create_note(CreateNoteInput {
                 title: Some("私密测试".into()),
                 body: Some("机密内容12345".into()),
-                folder: Some("收件箱".into()),
                 ..Default::default()
             })
             .unwrap();

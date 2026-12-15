@@ -70,7 +70,7 @@ fn staging_worker() -> Result<()> {
         .encrypt_note(&note.id, "per-note-test")?;
     let mut x = SyncEngine::open(&t.path().join("left"), &v)?;
     let mut y = SyncEngine::open(&t.path().join("right"), &v)?;
-    assert_eq!(note.folder, "收件箱");
+    assert_eq!(note.folder, mynote_core::vault::DEFAULT_FOLDER);
     assert_eq!(x.run(&left, &p, &first, false)?.sent, 2); // inbox directory + note
     assert_eq!(x.run(&left, &p, &first, false)?.sent, 0);
     assert!(y.run(&right, &q, &second, false)?.changed);

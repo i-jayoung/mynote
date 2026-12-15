@@ -35,7 +35,7 @@ impl Cascade {
         self.keyboard = None;
         self.scroll("#tags/").set_offset(Default::default())
     }
-    pub fn prepare(&mut self, folders: &[FolderInfo], order: &[String]) {
+    pub fn prepare(&mut self, folders: &[FolderInfo], order: &[String], default_folder: &str) {
         let rank: HashMap<_, _> = order
             .iter()
             .enumerate()
@@ -51,7 +51,7 @@ impl Cascade {
             list.sort_by_key(|(p, _)| {
                 (
                     rank.get(p.as_str()).copied().unwrap_or(usize::MAX),
-                    p != "收件箱",
+                    p != default_folder,
                 )
             });
         }

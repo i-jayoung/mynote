@@ -134,7 +134,7 @@ impl MyNoteApp {
                 let vault_open = vault_str.clone();
                 let mut tree = vec![vault_str.clone()];
                 for f in &self.folders {
-                    tree.push(format!("├─ {}/  ({} 篇)", f.path, f.note_count));
+                    tree.push(format!("├─ {}/  ({} 篇)", self.folder_names.label(&f.path), f.note_count));
                 }
                 tree.push("└─ assets/  (附件图片)".into());
                 v_flex()
@@ -192,41 +192,10 @@ impl MyNoteApp {
                     .into_any_element()
             }
             SettingsTab::Shortcuts => {
-                let enabled = self.config.typing_motion;
                 v_flex()
                     .w_full()
                     .min_w(px(0.))
                     .gap(px(10.))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap(px(12.))
-                            .pb(px(12.))
-                            .border_b_1()
-                            .border_color(t::line())
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .gap(px(3.))
-                                    .child(section_h3("输入动效"))
-                                    .child(section_hint("光标跟随拼音和英文输入，确认文字时柔和渐显。独立于系统动画设置。")),
-                            )
-                            .child(
-                                action_btn("typing-motion", if enabled { "已开启" } else { "已关闭" }, enabled)
-                                    .on_click(cx.listener(move |a, _, _, c| {
-                                        if a.backend.set_typing_motion(!enabled).is_ok() {
-                                            a.config.typing_motion = !enabled;
-                                            c.set_global(super::editor::TypingMotion(!enabled));
-                                            c.refresh_windows();
-                                            c.notify();
-                                        } else {
-                                            a.show_toast("输入动效设置保存失败", false, c)
-                                        }
-                                    })),
-                            ),
-                    )
                     .child(
                         h_flex()
                             .w_full()
@@ -346,7 +315,7 @@ impl MyNoteApp {
                 };
                 let sample_host = "127.0.0.1";
                 let curl = format!(
-                    "curl -X POST http://{}:{}/v1/notes \\\n  -H \"Authorization: Bearer {}\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{{\"title\":\"AI 每日摘要\",\"folder\":\"收件箱\",\"body\":\"## 今日重点\\n- ...\"}}'",
+                    "curl -X POST http://{}:{}/v1/notes \\\n  -H \"Authorization: Bearer {}\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{{\"title\":\"AI 每日摘要\",\"body\":\"## 今日重点\\n- ...\"}}'",
                     sample_host, self.config.api_port, self.config.api_token
                 );
                 let curl_cp = curl.clone();

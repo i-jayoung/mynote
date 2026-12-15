@@ -452,7 +452,7 @@ impl MyNoteApp {
                             .text_ellipsis()
                             .text_size(px(11.5))
                             .text_color(t::fg3())
-                            .child(n.folder.clone()),
+                            .child(self.folder_names.label(&n.folder)),
                     )
                     .into_any_element()
             })
@@ -638,7 +638,7 @@ impl MyNoteApp {
                         div()
                             .text_size(px(12.))
                             .text_color(t::fg3())
-                            .child("存入「收件箱」"),
+                            .child("存入「默认文件夹」"),
                     ),
             )
             .child(
@@ -715,10 +715,13 @@ impl MyNoteApp {
                 "支持多级路径，例如「工作/项目A」。",
             ),
             FolderDialogMode::Create(p) => (
-                format!("在「{}」下新建子文件夹", p),
+                format!("在「{}」下新建子文件夹", self.folder_names.label(p)),
                 "直接输入子文件夹名称即可（自动归属到该父文件夹下）。",
             ),
-            FolderDialogMode::Rename(old) => (format!("重命名「{}」", old), "输入新的文件夹路径："),
+            FolderDialogMode::Rename(old) => (
+                format!("重命名「{}」", self.folder_names.label(old)),
+                "输入新的文件夹路径：",
+            ),
         };
 
         v_flex()
@@ -1110,7 +1113,7 @@ impl MyNoteApp {
                 "回收站中的所有笔记将被永久删除，无法恢复！".to_string(),
             ),
             DeleteTarget::Folder(path) => (
-                format!("确认删除文件夹「{}」？", path),
+                format!("确认删除文件夹「{}」？", self.folder_names.label(path)),
                 if self.config.secure {
                     "该文件夹将被删除，其中的笔记将移入左侧「回收站」。".to_string()
                 } else if cfg!(target_os = "macos") {

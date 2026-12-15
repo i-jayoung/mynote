@@ -474,9 +474,14 @@ impl MyNoteApp {
             }
             let heading = core::valid_date(&n.title);
             let note_hit = q.is_empty()
-                || format!("{} {} {}", n.title, n.folder, n.tags.join(" "))
-                    .to_lowercase()
-                    .contains(&q);
+                || format!(
+                    "{} {} {}",
+                    n.title,
+                    self.folder_names.label(&n.folder),
+                    n.tags.join(" ")
+                )
+                .to_lowercase()
+                .contains(&q);
             for t in &doc.tasks {
                 let date = core::dates(&t.text).next().or(heading);
                 let hit = target

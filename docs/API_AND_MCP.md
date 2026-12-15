@@ -42,13 +42,15 @@ MyNote 提供三种自动化与 AI 接入方式，访问当前已授权的本地
 
 ### 示例：创建与追加笔记
 
+新建笔记时可省略 `folder`，应用将写入默认文件夹。限定目录的 MCP 客户端优先使用授权目录。新库的实际路径为 `默认文件夹`。只有旧版 `收件箱` 的库继续使用原路径，在桌面端显示为「默认文件夹」。如需指定目录，请使用 `GET /v1/folders` 或 `list_folders` 返回的实际路径。
+
 ```bash
 # 请先设置环境变量 MYNOTE_TOKEN，指向设置中复制的本机令牌。
 # 新建笔记
 curl -X POST http://127.0.0.1:7878/v1/notes \
   -H "Authorization: Bearer $MYNOTE_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"title":"AI 每日摘要","folder":"收件箱","tags":["AI"],"body":"## 今日重点\n- 完成架构整理"}'
+  -d '{"title":"AI 每日摘要","tags":["AI"],"body":"## 今日重点\n- 完成架构整理"}'
 
 # 设置 NOTE_ID 后，向已有笔记末尾追加内容
 curl -X PATCH "http://127.0.0.1:7878/v1/notes/$NOTE_ID" \
@@ -99,7 +101,7 @@ curl -X PATCH "http://127.0.0.1:7878/v1/notes/$NOTE_ID" \
 - 知识库工具包括 `search_notes`、`list_tasks`、`get_backlinks`、`list_templates`。搜索位置使用 UTF-8 字节偏移量。
 - 全库授权还提供 `list_note_history`（仅时间与来源）、`list_trash`、`restore_note`、`list_folders`、`create_folder`、`rename_folder`、`list_tags`、`rename_tag`、`get_vault_info`。以客户端实际收到的 `tools/list` 为准。
 - **Resources** 仅列出授权范围内的 `mynote://notes/{id}`，加密笔记隐藏正文。
-- **Prompts**：`daily_summary`（汇总近期笔记并提炼待办）、`organize_inbox`（整理收件箱文件夹与标签）
+- **Prompts**：`daily_summary`（汇总近期笔记并提炼待办）、`organize_inbox`（整理默认文件夹与标签）
 
 ---
 

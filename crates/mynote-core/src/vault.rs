@@ -12,6 +12,9 @@ use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 use walkdir::WalkDir;
 
+pub const DEFAULT_FOLDER: &str = "默认文件夹";
+pub const LEGACY_DEFAULT_FOLDER: &str = "收件箱";
+
 const IGNORED_DIRS: &[&str] = &[
     ".mynote",
     ".git",
@@ -137,6 +140,25 @@ impl Vault {
             && fs::read(path).is_ok_and(|bytes| content_hash(&bytes) == fingerprint)
     }
 
+    /// Keep existing links, sync identities, and MCP grants on their original paths.
+    /// An independently created new folder takes precedence without merging the two.
+    pub fn default_folder(&self) -> &'static str {
+        if self
+            .is_folder(&self.root.join(DEFAULT_FOLDER))
+            .unwrap_or(false)
+        {
+            return DEFAULT_FOLDER;
+        }
+        if self
+            .is_folder(&self.root.join(LEGACY_DEFAULT_FOLDER))
+            .unwrap_or(false)
+        {
+            LEGACY_DEFAULT_FOLDER
+        } else {
+            DEFAULT_FOLDER
+        }
+    }
+
     fn ensure_seeded(&self) -> Result<()> {
         let mut has_any = false;
         for entry in fs::read_dir(&self.root)? {
@@ -151,7 +173,7 @@ impl Vault {
             return Ok(());
         }
 
-        for dir in ["收件箱", "工作", "读书"] {
+        for dir in [DEFAULT_FOLDER, "工作", "读书"] {
             let _ = fs::create_dir_all(self.root.join(dir));
         }
 
@@ -208,8 +230,8 @@ flowchart LR
             fmt(&defaults.next_note),
         );
         let _ = self.create_note(CreateNoteInput {
+            folder: None,
             title: Some("欢迎使用 MyNote".to_string()),
-            folder: Some("收件箱".to_string()),
             pinned: Some(true),
             source: Some("user".to_string()),
             tags: Some(vec!["指南".to_string()]),
@@ -217,8 +239,8 @@ flowchart LR
         });
 
         let _ = self.create_note(CreateNoteInput {
+            folder: None,
             title: Some("本地 API 与 MCP 接入说明".to_string()),
-            folder: Some("收件箱".to_string()),
             pinned: Some(false),
             source: Some("user".to_string()),
             tags: Some(vec!["API".to_string(), "AI".to_string()]),
@@ -234,7 +256,7 @@ flowchart LR
 curl -X POST http://127.0.0.1:7878/v1/notes \
   -H "Authorization: Bearer $MYNOTE_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"title":"AI 每日摘要","folder":"收件箱","body":"## 今日重点\n- ..."}'
+  -d '{"title":"AI 每日摘要","body":"## 今日重点\n- ..."}'
 ```
 
 ## 3. Streamable HTTP MCP 端点
@@ -393,7 +415,12 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         let now = Utc::now().timestamp_millis();
         let id = new_id();
         let title = input.title.unwrap_or_default().trim().to_string();
-        let folder = normalize_folder(input.folder.as_deref().unwrap_or("收件箱"));
+        let folder = normalize_folder(
+            input
+                .folder
+                .as_deref()
+                .unwrap_or_else(|| self.default_folder()),
+        );
         let body = input.body.unwrap_or_default();
         let pinned = input.pinned.unwrap_or(false);
         let source = input.source.unwrap_or_else(|| "user".to_string());
@@ -1115,6 +1142,11 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
                 current = parent;
             }
         }
+        let preferred = if dirs.contains(DEFAULT_FOLDER) {
+            DEFAULT_FOLDER
+        } else {
+            LEGACY_DEFAULT_FOLDER
+        };
         let mut list: Vec<FolderInfo> = dirs
             .into_iter()
             .map(|path| {
@@ -1137,11 +1169,11 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             })
             .collect();
 
-        // Keep "收件箱" and its subfolders first if present
         list.sort_by(|a, b| {
-            let a_inbox = a.path == "收件箱" || a.path.starts_with("收件箱/");
-            let b_inbox = b.path == "收件箱" || b.path.starts_with("收件箱/");
-            b_inbox.cmp(&a_inbox).then_with(|| a.path.cmp(&b.path))
+            let is_default = |f: &FolderInfo| f.path.split('/').next() == Some(preferred);
+            is_default(b)
+                .cmp(&is_default(a))
+                .then_with(|| a.path.cmp(&b.path))
         });
         Ok(list)
     }
@@ -1238,7 +1270,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         if norm.is_empty() {
             return Err(anyhow!("Cannot delete vault root"));
         }
-        anyhow::ensure!(norm != "收件箱", "无法删除默认文件夹「收件箱」");
+        anyhow::ensure!(norm != self.default_folder(), "无法删除默认文件夹");
         let target = self.safe_join(&norm)?;
         if !self.is_folder(&target)? {
             return Err(anyhow!("Folder not found: {}", norm));
@@ -2315,6 +2347,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_folder_is_seeded_and_protected() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let v = Vault::open(temp.path().into())?;
+        assert_eq!(v.list_folders()?[0].path, DEFAULT_FOLDER);
+        assert_eq!(v.create_note(Default::default())?.folder, DEFAULT_FOLDER);
+        assert!(!temp.path().join(LEGACY_DEFAULT_FOLDER).exists());
+        assert!(v.delete_folder(DEFAULT_FOLDER).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn old_vault_keeps_real_paths_and_does_not_merge_existing_roots() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let old = temp.path().join(LEGACY_DEFAULT_FOLDER);
+        fs::create_dir_all(old.join("子目录"))?;
+        fs::write(old.join("子目录/原文.md"), "旧内容")?;
+        let v = Vault::open(temp.path().into())?;
+        let note = v.create_note(Default::default())?;
+        assert_eq!(note.folder, LEGACY_DEFAULT_FOLDER);
+        assert!(v.delete_folder(LEGACY_DEFAULT_FOLDER).is_err());
+        assert!(!temp.path().join(DEFAULT_FOLDER).exists());
+        v.create_folder(DEFAULT_FOLDER)?;
+        assert_eq!(v.create_note(Default::default())?.folder, DEFAULT_FOLDER);
+        assert_eq!(v.get_note(&note.id)?.folder, LEGACY_DEFAULT_FOLDER);
+        assert_eq!(fs::read_to_string(old.join("子目录/原文.md"))?, "旧内容");
+        assert_eq!(v.list_folders()?[0].path, DEFAULT_FOLDER);
+        Ok(())
+    }
+
+    #[test]
     fn encrypted_notes_require_removing_encryption_before_delete() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let vault = Vault::open(temp.path().into())?;
@@ -2434,7 +2496,7 @@ mod tests {
         let (fm, actual) = parse_markdown(&raw);
         assert_eq!(actual, body);
         assert!(fm.unwrap().tags.is_empty());
-        assert!(v.delete_folder("收件箱/").is_err());
+        assert!(v.delete_folder("默认文件夹/").is_err());
         assert!(v.rename_folder("../工程", "错位").is_err());
         assert!(v.delete_folder(&n.rel_path).is_err());
         assert!(Path::new(&n.file_path).is_file());

@@ -364,7 +364,7 @@ impl MyNoteApp {
             let describe = |folder: &str, tags: &[String], pinned: bool| {
                 format!(
                     "{} · {} · {}",
-                    folder,
+                    self.folder_names.label(folder),
                     if pinned { "置顶" } else { "未置顶" },
                     tags.join("、")
                 )

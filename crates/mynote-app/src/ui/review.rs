@@ -12,10 +12,10 @@ pub(super) struct Review {
     preview: Option<(Note, Note)>,
 }
 
-fn describe(note: &Note) -> String {
+fn describe(note: &Note, names: super::folder_names::FolderNames) -> String {
     format!(
         "{} / {}   ·   {}   ·   {}",
-        note.folder,
+        names.label(&note.folder),
         note.title,
         if note.pinned { "置顶" } else { "未置顶" },
         if note.tags.is_empty() {
@@ -171,7 +171,7 @@ impl MyNoteApp {
                     .id(("review-scroll", index))
                     .text_size(px(13.))
                     .gap(px(10.))
-                    .child(format!("原文   {}", describe(current)))
+                    .child(format!("原文   {}", describe(current, self.folder_names)))
                     .child(
                         div()
                             .bg(t::amber_bg())
@@ -179,7 +179,7 @@ impl MyNoteApp {
                             .rounded(px(6.))
                             .child(old.to_owned()),
                     )
-                    .child(format!("提案   {}", describe(proposed)))
+                    .child(format!("提案   {}", describe(proposed, self.folder_names)))
                     .child(
                         div()
                             .bg(t::violet_bg())

@@ -5,7 +5,7 @@
 MyNote 坚持**本地优先**与**隐私保护**：不登录即可直接管理任意本地 `.md` 目录，登录云端后自动切换到端到端加密的专属云空间；内置多标签工作区、双向链接、悬浮桌面便签、多平台加密备份，以及开箱即用的 **本地 HTTP API**、**MCP Server** 与 **AI Skill**。
 
 - **当前正式版本**：`v0.5.0`（[GitHub Releases](https://github.com/i-jayoung/mynote/releases/latest) · [历次更新](docs/CHANGELOG.md)）
-- **源码测试版本**为 [v0.5.2](https://github.com/i-jayoung/mynote/tree/v0.5.2)，下方下载链接仍指向已发布的正式版。
+- **源码测试版本**为 [v0.5.3](https://github.com/i-jayoung/mynote/tree/v0.5.3)，下方下载链接仍指向已发布的正式版。
 - **云端同步服务**：[mynote.demoo.org](https://mynote.demoo.org/v1/health)
 - **开源协议**：[MIT License](LICENSE)
 

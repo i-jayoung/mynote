@@ -286,7 +286,7 @@ impl MyNoteApp {
                     .any(|other| other.parent.as_deref() == Some(f.path.as_str()));
                 let chevron_collapsed = self.folder_tree.collapsed.contains(&f.path);
                 let indent = px(11. + (f.depth as f32) * 14.);
-                let can_del = f.path != "收件箱";
+                let can_del = f.path != self.folder_names.root();
 
                 h_flex()
                     .id(("folder-row", idx))

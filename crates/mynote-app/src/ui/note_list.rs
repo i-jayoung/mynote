@@ -613,7 +613,7 @@ impl MyNoteApp {
                                                 || fmt_rel_time(n.updated),
                                                 |visit| fmt_rel_time(visit.time),
                                             ))
-                                            .child(n.folder.clone())
+                                            .child(self.folder_names.label(&n.folder))
                                             .when(n.source == "api", |s| {
                                                 s.child(
                                                     div()

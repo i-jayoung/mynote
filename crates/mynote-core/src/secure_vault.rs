@@ -627,6 +627,25 @@ mod tests {
     use super::*;
     use crate::{CreateNoteInput, UpdateNoteInput, snapshot};
     #[test]
+    fn secure_default_folder_follows_existing_tree() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (key, _) = KeyManager::create(VaultMode::Secure, "password-1")?;
+        let v = Vault::create_secure(&temp.path().join("library"), key, &Tree::new())?;
+        assert_eq!(v.default_folder(), crate::vault::DEFAULT_FOLDER);
+        v.create_folder(crate::vault::LEGACY_DEFAULT_FOLDER)?;
+        assert_eq!(
+            v.create_note(Default::default())?.folder,
+            crate::vault::LEGACY_DEFAULT_FOLDER
+        );
+        v.create_folder(crate::vault::DEFAULT_FOLDER)?;
+        assert_eq!(
+            v.create_note(Default::default())?.folder,
+            crate::vault::DEFAULT_FOLDER
+        );
+        Ok(())
+    }
+
+    #[test]
     fn deleted_secure_folder_notes_survive_collisions_and_reopen() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("library");

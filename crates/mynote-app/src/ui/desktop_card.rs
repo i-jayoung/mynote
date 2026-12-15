@@ -889,6 +889,7 @@ pub struct DesktopCardView {
 
     note_id: Option<String>,
     folder: String,
+    folder_names: super::folder_names::FolderNames,
     encrypted: bool,
     note_title_cache: String,
     edit_base: Option<Note>,
@@ -979,10 +980,11 @@ impl DesktopCardView {
         };
 
         let note_id = initial_note.as_ref().map(|n| n.id.clone());
+        let default_folder = backend.vault.read().unwrap().default_folder();
         let folder = initial_note
             .as_ref()
             .map(|n| n.folder.clone())
-            .unwrap_or_else(|| "收件箱".to_string());
+            .unwrap_or_else(|| default_folder.to_string());
         let encrypted = initial_note.as_ref().map(|n| n.encrypted).unwrap_or(false);
         let init_title = initial_note
             .as_ref()
@@ -1012,7 +1014,7 @@ impl DesktopCardView {
 
         let body_input = cx.new(|cx| {
             let mut s =
-                TextareaState::new(window, cx).placeholder("直接输入内容，自动保存至收件箱…");
+                TextareaState::new(window, cx).placeholder("直接输入内容，自动保存至默认文件夹…");
             let end = init_body.len();
             s.set_value(init_body, window, cx);
             s.set_selected_range(end..end, cx);
@@ -1172,6 +1174,7 @@ impl DesktopCardView {
             focus_handle,
             note_id,
             folder,
+            folder_names: super::folder_names::FolderNames::new(default_folder),
             encrypted,
             note_title_cache: init_title,
             edit_base: initial_note.filter(|note| !note.encrypted || is_unlocked),
@@ -3761,7 +3764,7 @@ impl DesktopCardView {
                                     .bg(t::bg3())
                                     .text_color(t::fg2())
                                     .text_size(px(10.5))
-                                    .child(self.folder.clone()),
+                                    .child(self.folder_names.label(&self.folder)),
                             )
                             .child(div().text_color(t::fg3()).child(self.status_text.clone())),
                     )

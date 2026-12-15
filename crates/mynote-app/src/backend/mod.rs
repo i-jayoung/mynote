@@ -507,14 +507,6 @@ impl AppBackend {
         Ok(next)
     }
 
-    pub fn set_typing_motion(&self, enabled: bool) -> anyhow::Result<()> {
-        let mut cfg = self.config.write().unwrap();
-        let mut next = cfg.clone();
-        next.typing_motion = enabled;
-        next.save()?;
-        *cfg = next;
-        Ok(())
-    }
     pub fn set_folder_order(&self, order: Vec<String>) -> anyhow::Result<AppConfig> {
         let mut cfg = self.config.write().unwrap();
         cfg.folder_order = order;
@@ -631,7 +623,7 @@ impl AppBackend {
         let now = chrono::Local::now().format("%m月%d日 %H:%M").to_string();
         let note = self.vault.read().unwrap().create_note(CreateNoteInput {
             title: Some(format!("AI 自动化摘要 {}", now)),
-            folder: Some("收件箱".into()),
+            folder: None,
             pinned: Some(false),
             source: Some("api".into()),
             tags: Some(vec!["AI".into(), "摘要".into()]),

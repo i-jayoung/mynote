@@ -10,6 +10,7 @@ mod context_menu;
 pub mod desktop_card;
 mod editing;
 mod editor;
+mod folder_names;
 mod helpers;
 mod history;
 mod knowledge;
@@ -158,6 +159,7 @@ pub struct MyNoteApp {
     pub(super) notes: Vec<NoteSummary>,
     pub(super) trash_notes: Vec<NoteSummary>,
     pub(super) folders: Vec<FolderInfo>,
+    folder_names: folder_names::FolderNames,
     pub(super) tags: Vec<TagInfo>,
     pub(super) api_log: Vec<ApiLogEntry>,
     pub(super) mcp_info: McpInfo,
@@ -931,7 +933,6 @@ impl MyNoteApp {
         });
 
         let config = backend.config.read().unwrap().clone();
-        cx.set_global(editor::TypingMotion(config.typing_motion));
         let mcp_info = backend.get_mcp_info();
         let api_log = backend.api_log.read().unwrap().clone();
 
@@ -948,6 +949,7 @@ impl MyNoteApp {
             notes: Vec::new(),
             trash_notes: Vec::new(),
             folders: Vec::new(),
+            folder_names: Default::default(),
             tags: Vec::new(),
             api_log,
             mcp_info,
@@ -1192,7 +1194,7 @@ impl MyNoteApp {
                 self.search = index;
                 self.todos.stamp = None;
                 if complete {
-                    self.folders = folders;
+                    self.set_folders(folders);
                     self.trash_notes = trash;
                     self.tags = tags;
                     self.workspace
@@ -1373,7 +1375,7 @@ impl MyNoteApp {
                 this.search = index;
                 this.todos.stamp = None;
                 this.trash_notes = trash;
-                this.folders = folders;
+                this.set_folders(folders);
                 this.workspace
                     .retain(&this.notes.iter().map(|note| note.id.as_str()).collect());
                 this.tags = tags;
@@ -1559,7 +1561,7 @@ impl MyNoteApp {
             if let Some(pos) = order.iter().position(|p| p == path) {
                 (pos, false, path.to_string())
             } else {
-                let not_inbox = !(path == "收件箱" || path.starts_with("收件箱/"));
+                let not_inbox = path.split('/').next() != Some(self.folder_names.root());
                 (usize::MAX, not_inbox, path.to_string())
             }
         };
@@ -2305,9 +2307,14 @@ impl MyNoteApp {
                 .iter()
                 .filter(|n| {
                     q.is_empty()
-                        || format!("{}\n{}\n{}", n.title, n.snippet, n.folder)
-                            .to_lowercase()
-                            .contains(&q)
+                        || format!(
+                            "{}\n{}\n{}",
+                            n.title,
+                            n.snippet,
+                            self.folder_names.label(&n.folder)
+                        )
+                        .to_lowercase()
+                        .contains(&q)
                 })
                 .collect();
         }
@@ -2333,7 +2340,7 @@ impl MyNoteApp {
                 {
                     return false;
                 }
-                self.search.matches(&n.id, &q)
+                self.search_note(n, &q)
             })
             .collect()
     }
@@ -2343,7 +2350,7 @@ impl MyNoteApp {
         let mut matches = self
             .notes
             .iter()
-            .filter(|note| self.search.matches(&note.id, &query))
+            .filter(|note| self.search_note(note, &query))
             .collect::<Vec<_>>();
         if !query.is_empty() {
             matches.sort_by_cached_key(|note| {
@@ -2369,7 +2376,7 @@ impl MyNoteApp {
             "pinned" => "置顶笔记".into(),
             "api" => "来自 AI / API".into(),
             "trash" => "回收站".into(),
-            v if v.starts_with("f:") => v[2..].to_string(),
+            v if v.starts_with("f:") => self.folder_names.label(&v[2..]),
             v if v.starts_with("t:") => format!("#{}", &v[2..]),
             _ => "全部笔记".into(),
         }
@@ -3146,13 +3153,7 @@ impl MyNoteApp {
             return;
         }
         self.folder_dropdown = None;
-        let target_folder = folder.unwrap_or_else(|| {
-            if let Some(f) = self.view.strip_prefix("f:") {
-                f.to_string()
-            } else {
-                "收件箱".into()
-            }
-        });
+        let target_folder = folder.or_else(|| self.view.strip_prefix("f:").map(str::to_owned));
         self.backend.mark_internal_write();
         let created = self
             .backend
@@ -3162,11 +3163,11 @@ impl MyNoteApp {
             .create_note(CreateNoteInput {
                 title,
                 body,
-                folder: Some(target_folder.clone()),
+                folder: target_folder,
                 ..Default::default()
             });
         if let Ok(note) = created {
-            if self.view != "all" && self.view != format!("f:{}", target_folder) {
+            if self.view != "all" && self.view != format!("f:{}", note.folder) {
                 self.view = "all".into();
             }
             self.guard.local_change(&self.config, true);
@@ -3475,7 +3476,7 @@ impl MyNoteApp {
                 folder: Some(folder.clone()),
                 ..Default::default()
             },
-            format!("已移动到「{folder}」"),
+            format!("已移动到「{}」", self.folder_names.label(&folder)),
             cx,
         );
     }
@@ -3595,8 +3596,11 @@ impl MyNoteApp {
             kind,
             ContextMenuKind::Note { .. } | ContextMenuKind::Batch | ContextMenuKind::Move
         ) {
-            self.cascade
-                .prepare(&self.folders, &self.config.folder_order);
+            self.cascade.prepare(
+                &self.folders,
+                &self.config.folder_order,
+                self.folder_names.root(),
+            );
         }
         self.modal_focus_pending = true;
         self.context_menu_seq = self.context_menu_seq.wrapping_add(1);
@@ -3675,7 +3679,6 @@ impl MyNoteApp {
             .create_note(CreateNoteInput {
                 title: Some(title.clone()),
                 body: Some(body),
-                folder: Some("收件箱".into()),
                 ..Default::default()
             });
         if let Ok(note) = created {
@@ -3686,7 +3689,7 @@ impl MyNoteApp {
                 self.view = "all".into();
             }
             self.open_from_list(note.id, true, window, cx);
-            self.show_toast(format!("已存入收件箱：「{}」", title), false, cx);
+            self.show_toast(format!("已存入默认文件夹：「{}」", title), false, cx);
         } else {
             self.show_toast("保存失败，快速记录内容已保留", false, cx);
         }
@@ -3701,7 +3704,7 @@ impl MyNoteApp {
     ) {
         let initial = match &mode {
             FolderDialogMode::Create(_) => String::new(),
-            FolderDialogMode::Rename(old) => old.clone(),
+            FolderDialogMode::Rename(old) => self.folder_names.label(old),
         };
         self.folder_input
             .update(cx, |s, cx| s.set_value(initial, window, cx));
@@ -3721,11 +3724,13 @@ impl MyNoteApp {
         };
         match mode {
             FolderDialogMode::Create(parent) => {
-                let full_path = if parent.is_empty() || val.starts_with(&format!("{}/", parent)) {
-                    val.clone()
-                } else {
-                    format!("{}/{}", parent, val.trim_start_matches(['/', '\\']))
-                };
+                let resolved = self.folder_names.resolve(&val);
+                let full_path =
+                    if parent.is_empty() || resolved.starts_with(&format!("{}/", parent)) {
+                        resolved
+                    } else {
+                        format!("{}/{}", parent, val.trim_start_matches(['/', '\\']))
+                    };
                 self.backend.mark_internal_write();
                 let res = self.backend.vault.read().unwrap().create_folder(&full_path);
                 match res {
@@ -3737,7 +3742,11 @@ impl MyNoteApp {
                         self.refresh_vault_data(cx);
                         let first = self.filtered_notes(cx).first().map(|n| n.id.clone());
                         self.select_note(first, window, cx);
-                        self.show_toast(format!("已创建文件夹「{}」", f.path), false, cx);
+                        self.show_toast(
+                            format!("已创建文件夹「{}」", self.folder_names.label(&f.path)),
+                            false,
+                            cx,
+                        );
                     }
                     Err(e) => self.show_toast(format!("创建失败：{}", e), false, cx),
                 }
@@ -3748,7 +3757,12 @@ impl MyNoteApp {
                     return;
                 }
                 self.backend.mark_internal_write();
-                let res = self.backend.vault.read().unwrap().rename_folder(&old, &val);
+                let res = self
+                    .backend
+                    .vault
+                    .read()
+                    .unwrap()
+                    .rename_folder(&old, &self.folder_names.resolve(&val));
                 match res {
                     Ok(new_p) => {
                         self.close_overlay(cx);
@@ -3762,7 +3776,11 @@ impl MyNoteApp {
                         self.refresh_vault_data(cx);
                         let active_id = self.active_note.as_ref().map(|n| n.id.clone());
                         self.select_note(active_id, window, cx);
-                        self.show_toast(format!("已重命名为「{}」", new_p), false, cx);
+                        self.show_toast(
+                            format!("已重命名为「{}」", self.folder_names.label(&new_p)),
+                            false,
+                            cx,
+                        );
                     }
                     Err(e) => self.show_toast(format!("重命名失败：{}", e), false, cx),
                 }

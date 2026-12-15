@@ -219,9 +219,9 @@ impl MyNoteApp {
                             })
                             .when_some(note, |s, n| {
                                 let (crumb_text, hint) = breadcrumb(
-                                    &n.folder,
+                                    &self.folder_names.label(&n.folder),
                                     &n.title,
-                                    local_storage.then_some(n.rel_path.as_str()),
+                                    local_storage.then(||self.folder_names.label(&n.rel_path)).as_deref(),
                                 );
                                 s.tooltip(move |_, cx| {
                                     cx.new(|_| super::tab_view::TabBadge(0, hint.clone())).into()
@@ -1051,7 +1051,7 @@ impl MyNoteApp {
                                                             .child(if n.folder.is_empty() {
                                                                 "根目录".to_string()
                                                             } else {
-                                                                n.folder.clone()
+                                                                self.folder_names.label(&n.folder)
                                                             })
                                                             .child(
                                                                 Icon::new(IconName::ChevronDown)
@@ -1381,7 +1381,7 @@ impl MyNoteApp {
                                                                             .child(if n.folder.is_empty() {
                                                                                 "根目录".to_string()
                                                                             } else {
-                                                                                n.folder.clone()
+                                                                                self.folder_names.label(&n.folder)
                                                                             })
                                                                             .child("·")
                                                                             .child(format!(
@@ -1798,9 +1798,6 @@ struct CaretSample {
     clip: Bounds<Pixels>,
 }
 
-pub(super) struct TypingMotion(pub bool);
-impl gpui::Global for TypingMotion {}
-
 enum CaretTarget {
     Textarea(Entity<TextareaState>),
     Input(Entity<InputState>),
@@ -2066,10 +2063,6 @@ impl Render for SmoothCaretOverlay {
                         return;
                     };
                     let mut st = anim.borrow_mut();
-                    if cx.try_global::<TypingMotion>().is_some_and(|m| !m.0) {
-                        *st = Default::default();
-                        return;
-                    }
                     let now = Instant::now();
                     let gliding = st.advance(sample, now);
                     if !gliding && st.ink_fades.is_empty() {
