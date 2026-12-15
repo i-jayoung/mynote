@@ -38,6 +38,8 @@ fn sync_badge(status: &str) -> (&'static str, gpui::Hsla) {
         ("等待解锁", t::violet())
     } else if status.starts_with("同步已暂停") {
         ("已暂停", gpui::rgb(0x99a9c4).into())
+    } else if status.starts_with("同步耗时较长") {
+        ("同步较慢", t::amber())
     } else if status.starts_with("正在同步") {
         ("同步中", gpui::rgb(0x70b7f5).into())
     } else if status.starts_with("已同步") {
@@ -70,6 +72,36 @@ pub(super) fn sync_indicator(status: &str, reduce_motion: bool) -> (&'static str
     (sync_label, sync_dot)
 }
 
+// The result of the last completed sync survives routine background polls.
+// Only an active request can produce the blue progress indicator.
+struct SyncAttempt {
+    started: Instant,
+    quiet: bool,
+}
+
+impl SyncAttempt {
+    const SLOW: Duration = Duration::from_secs(30);
+
+    fn new(automatic: bool, dirty: bool, status: &str) -> Self {
+        Self {
+            started: Instant::now(),
+            quiet: automatic && !dirty && status != "等待同步" && status != "待同步",
+        }
+    }
+
+    fn display<'a>(&self, status: &'a str, now: Instant) -> &'a str {
+        if self.quiet && status != "已同步" {
+            status
+        } else if now.saturating_duration_since(self.started) >= Self::SLOW {
+            "同步耗时较长，请检查网络连接"
+        } else if self.quiet {
+            status
+        } else {
+            "正在同步…"
+        }
+    }
+}
+
 pub(super) struct Guard {
     pub locked: bool,
     pub pending: bool,
@@ -80,6 +112,7 @@ pub(super) struct Guard {
     active: bool,
     failures: u32,
     dirty_during_sync: bool,
+    attempt: Option<SyncAttempt>,
     realtime: Option<RealtimeHandle>,
     inputs: HashMap<&'static str, Entity<InputState>>,
     carets: HashMap<&'static str, Entity<SmoothCaretOverlay>>,
@@ -165,6 +198,7 @@ impl Guard {
             menu: "",
             failures: 0,
             dirty_during_sync: false,
+            attempt: None,
             realtime: None,
             quitting: None,
             last_transition_stage: String::new(),
@@ -245,6 +279,22 @@ impl Guard {
             cx.listener(move |this, _, window, cx| this.dispatch_security(cmd.clone(), window, cx)),
         )
     }
+    pub(super) fn display_status(&self) -> &str {
+        self.attempt.as_ref().map_or(&self.status, |attempt| {
+            attempt.display(&self.status, self.tick)
+        })
+    }
+
+    fn begin_sync(&mut self, automatic: bool) {
+        self.attempt = Some(SyncAttempt::new(
+            automatic,
+            self.dirty_during_sync,
+            &self.status,
+        ));
+        self.next = None;
+        self.dirty_during_sync = false;
+    }
+
     pub fn local_change(&mut self, config: &AppConfig, immediate: bool) {
         if config.username.is_empty()
             || !config.linked.contains_key(&config.vault_path)
@@ -266,10 +316,7 @@ impl Guard {
         } else {
             self.next = Some(target);
         }
-        if self.failures == 0
-            && !self.status.contains("冲突副本")
-            && self.status != "待同步"
-            && !matches!(&self.running, Some((Cmd::Sync(_), _)))
+        if self.failures == 0 && !self.status.contains("冲突副本") && self.status != "待同步"
         {
             self.status = "待同步".into();
         }
@@ -293,6 +340,16 @@ impl MyNoteApp {
     pub(super) fn dispatch_security(
         &mut self,
         cmd: Cmd,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.launch_security(cmd, false, window, cx)
+    }
+
+    fn launch_security(
+        &mut self,
+        cmd: Cmd,
+        automatic: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -385,10 +442,8 @@ impl MyNoteApp {
         self.guard.last_transition_stage = self.backend.transition_stage();
         self.guard.running = Some((cmd.clone(), rx));
         let backend = self.backend.clone();
-        if matches!(cmd, Cmd::Sync(_)) {
-            self.guard.next = None;
-            self.guard.dirty_during_sync = false;
-            self.guard.status = "正在同步…".into();
+        if matches!(cmd, Cmd::Sync(_) | Cmd::Acknowledge) {
+            self.guard.begin_sync(automatic);
         }
         std::thread::spawn(move || {
             let _ = tx.send(backend.execute(cmd, f));
@@ -409,9 +464,7 @@ impl MyNoteApp {
             let backend = self.backend.clone();
             let (tx, rx) = mpsc::channel();
             // Match normal sync dispatch so only edits made during the final sync keep it dirty.
-            self.guard.dirty_during_sync = false;
-            self.guard.next = None;
-            self.guard.status = "正在同步…".into();
+            self.guard.begin_sync(false);
             self.guard.running = Some((Cmd::Sync(false), rx));
             std::thread::spawn(move || {
                 let _ = tx.send(backend.execute(Cmd::Sync(false), Default::default()));
@@ -470,6 +523,7 @@ impl MyNoteApp {
             // Drop editor entities, subscriptions, previews, undo stacks and passwords together.
             let mut fresh = Self::new(self.backend.clone(), window, cx);
             fresh.guard.running = self.guard.running.take();
+            fresh.guard.attempt = self.guard.attempt.take();
             fresh.guard.quitting = self.guard.quitting.take();
             if self.backup.busy() {
                 std::mem::swap(&mut fresh.backup, &mut self.backup);
@@ -484,6 +538,12 @@ impl MyNoteApp {
     pub fn poll_security(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let now = Instant::now();
         let gap = now.duration_since(self.guard.tick);
+        if let Some(attempt) = &self.guard.attempt
+            && self.guard.tick < attempt.started + SyncAttempt::SLOW
+            && now >= attempt.started + SyncAttempt::SLOW
+        {
+            cx.notify();
+        }
         self.guard.tick = now;
         // Always drain OS session-lock signals so stale macOS notifications cannot lock a
         // vault opened or unlocked later.
@@ -491,7 +551,9 @@ impl MyNoteApp {
         let active = window.is_window_active();
         // Only trigger a catch-up sync on wake-from-sleep or when focusing in non-WS fallback mode;
         // when WebSocket push is connected, do ZERO redundant HTTP syncs on window focus!
-        if gap.as_secs() > 15 || (active && !self.guard.active && !self.guard.realtime_connected())
+        if self.guard.failures == 0
+            && (gap.as_secs() > 15
+                || (active && !self.guard.active && !self.guard.realtime_connected()))
         {
             self.guard.schedule_sync(now);
         }
@@ -506,20 +568,16 @@ impl MyNoteApp {
         {
             self.guard.schedule_sync(now + delay);
         }
-        if let Some(ref rt) = self.guard.realtime {
-            let mut remote_changed = false;
-            while let Ok(RealtimeSignal::RemoteChanged) = rt.rx.try_recv() {
-                remote_changed = true;
-            }
-            if remote_changed {
-                // The completed request may already have read its final remote cursor.
-                // Preserve this signal when the success path clears the polling timer.
-                if matches!(
-                    self.guard.running,
-                    Some((Cmd::Sync(_) | Cmd::Acknowledge, _))
-                ) {
+        if let Some(rt) = &self.guard.realtime {
+            let mut wake = false;
+            for signal in rt.rx.try_iter() {
+                wake = true;
+                if matches!(signal, RealtimeSignal::RemoteChanged) {
                     self.guard.dirty_during_sync = true;
                 }
+            }
+            // Reconnects must not bypass a failed HTTP request's retry timer.
+            if wake && (self.guard.failures == 0 || self.guard.next.is_none()) {
                 self.guard.schedule_sync(now);
             }
         }
@@ -544,6 +602,7 @@ impl MyNoteApp {
                 let unlocked = matches!(cmd, Cmd::Unlock | Cmd::Recover);
                 let restore = matches!(cmd, Cmd::RestoreCopy(_));
                 self.guard.running = None;
+                self.guard.attempt = None;
                 self.backend.set_transition_stage("");
                 self.guard.last_transition_stage.clear();
                 self.config = self.backend.config.read().unwrap().clone();
@@ -717,12 +776,16 @@ impl MyNoteApp {
                         }
                     }
                 }
-                if sync && self.guard.dirty_during_sync && self.guard.failures == 0 {
-                    if self.guard.status == "已同步" {
+                if sync
+                    && (self.guard.dirty_during_sync || self.guard.next.is_some())
+                    && self.guard.failures == 0
+                {
+                    if self.guard.dirty_during_sync && self.guard.status == "已同步" {
                         self.guard.status = "待同步".into();
                     }
                     // Follow up local edits and remote pushes received during this request.
-                    self.guard.schedule_sync(now + Duration::from_millis(200));
+                    // Replace an expired timer, or the next request starts in this very tick.
+                    self.guard.next = Some(now + Duration::from_millis(200));
                 } else if sync {
                     if self.guard.failures > 0 {
                         // Exponential backoff ONLY after an error (5s -> 10s -> 20s -> 40s -> 60s).
@@ -772,7 +835,7 @@ impl MyNoteApp {
             && self.config.linked.contains_key(&self.config.vault_path)
             && !self.config.paused.contains(&self.config.vault_path)
         {
-            self.dispatch_security(Cmd::Sync(false), window, cx);
+            self.launch_security(Cmd::Sync(false), true, window, cx);
         }
         replaced
     }
@@ -947,7 +1010,7 @@ impl MyNoteApp {
         let status = if paused {
             "同步已暂停"
         } else {
-            g.status.as_str()
+            g.display_status()
         };
         let is_synced = !paused && status == "已同步";
         let (_, sync_dot) = sync_indicator(status, cx.reduce_motion());
@@ -1668,6 +1731,38 @@ fn session_locked() -> bool {
 #[cfg(test)]
 mod sync_tests {
     use super::sync_badge;
+
+    #[test]
+    fn background_poll_preserves_result_but_sync_and_slow_requests_are_visible() {
+        use super::SyncAttempt;
+        let poll = SyncAttempt::new(true, false, "已同步");
+        assert_eq!(poll.display("已同步", poll.started), "已同步");
+        assert_eq!(poll.display("待同步", poll.started), "待同步");
+        let late = poll.started + SyncAttempt::SLOW;
+        assert_eq!(sync_badge(poll.display("已同步", late)).0, "同步较慢");
+        for status in ["同步失败 · 连接异常", "请查看冲突副本", "等待解锁"] {
+            assert_eq!(
+                SyncAttempt::new(true, false, status).display(status, late),
+                status
+            );
+        }
+        for (auto, dirty, status) in [
+            (true, true, "已同步"),
+            (false, false, "已同步"),
+            (true, false, "等待同步"),
+            (true, false, "待同步"),
+        ] {
+            let active = SyncAttempt::new(auto, dirty, status);
+            assert_eq!(
+                sync_badge(active.display(status, active.started)).0,
+                "同步中"
+            );
+            assert_eq!(
+                sync_badge(active.display(status, active.started + SyncAttempt::SLOW)).0,
+                "同步较慢"
+            );
+        }
+    }
 
     #[test]
     fn lost_push_connection_restores_a_bounded_poll_interval() {

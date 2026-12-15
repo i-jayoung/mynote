@@ -1686,17 +1686,22 @@ impl MyNoteApp {
                         text.into_any_element()
                     }),
             )
-            .when(
-                !multi && self.workspace.todo.desktop.pins.contains(&row.pin()),
-                |r| {
-                    use gpui_component::Sizable as _;
-                    r.child(
-                        gpui_component::Icon::new(gpui_kit_assets::IconName::Pin)
-                            .xsmall()
-                            .text_color(t::amber()),
-                    )
-                },
-            )
+            .when(!multi, |r| {
+                let pinned = self.workspace.todo.desktop.pins.contains(&row.pin());
+                if !selected && !pinned {
+                    // Reserve the same width when selection moves to a different row.
+                    return r.child(div().w(px(helpers::DESKTOP_PIN_SIZE)).flex_shrink_0());
+                }
+                let task = row.clone();
+                r.child(helpers::desktop_pin_button(
+                    ("todo-desktop-pin", idx),
+                    &row.key,
+                    pinned,
+                    c.listener(move |a, _, w, c| {
+                        a.pin_todos(std::slice::from_ref(&task), !pinned, w, c);
+                    }),
+                ))
+            })
             .into_any_element()
     }
     pub(super) fn todo_menu(&self, w: &Window, c: &mut Context<Self>) -> Option<AnyElement> {

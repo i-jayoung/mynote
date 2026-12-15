@@ -124,7 +124,7 @@ impl MyNoteApp {
         }
         let compact_footer = self.widths()[0] < 210.;
         let (sync_label, sync_dot) =
-            super::security::sync_indicator(&self.guard.status, cx.reduce_motion());
+            super::security::sync_indicator(self.guard.display_status(), cx.reduce_motion());
         let total = self.notes.len();
         let pinned = self.notes.iter().filter(|n| n.pinned).count();
         let api_cnt = self

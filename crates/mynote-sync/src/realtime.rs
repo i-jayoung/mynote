@@ -39,6 +39,7 @@ impl RealtimeState {
 
 #[derive(Debug, Clone)]
 pub enum RealtimeSignal {
+    Connected,
     RemoteChanged,
 }
 
@@ -101,6 +102,14 @@ fn sleep_interruptible(stop: &AtomicBool, total: Duration) -> bool {
     stop.load(Ordering::Acquire)
 }
 
+fn reconnect_delay(backoff_secs: u64, lifetime: Duration) -> u64 {
+    if lifetime >= Duration::from_secs(30) {
+        1
+    } else {
+        backoff_secs
+    }
+}
+
 /// Spawns a background WebSocket listener for a cloud vault.
 /// Dropping the returned `RealtimeHandle` cleanly stops the background thread.
 pub fn spawn_realtime_listener(server: String, vault_id: String) -> RealtimeHandle {
@@ -150,9 +159,9 @@ pub fn spawn_realtime_listener(server: String, vault_id: String) -> RealtimeHand
                 Ok((mut socket, _resp)) => {
                     set_stream_timeout(&socket, Duration::from_millis(500));
                     state_bg.store(RealtimeState::Connected as u8, Ordering::Release);
-                    backoff_secs = 1;
-                    // Cover edits between the initial HTTP pull and first handshake, too.
-                    let _ = tx.try_send(RealtimeSignal::RemoteChanged);
+                    let connected_at = Instant::now();
+                    // Catch up after a handshake without reporting an actual remote edit.
+                    let _ = tx.try_send(RealtimeSignal::Connected);
 
                     // Zero-cost NAT keepalive (handled by Cloudflare Hibernation auto-response
                     // without waking the Durable Object). No forced 12-minute disconnects or
@@ -203,6 +212,13 @@ pub fn spawn_realtime_listener(server: String, vault_id: String) -> RealtimeHand
                         let _ = socket.close(None);
                         break;
                     }
+                    // A proxy may accept the upgrade and immediately drop the socket.
+                    // Back off those sessions just like a failed handshake.
+                    backoff_secs = reconnect_delay(backoff_secs, connected_at.elapsed());
+                    if sleep_interruptible(&stop_bg, Duration::from_secs(backoff_secs)) {
+                        break;
+                    }
+                    backoff_secs = (backoff_secs * 2).min(30);
                 }
                 Err(WsError::Http(resp))
                     if matches!(
@@ -248,5 +264,17 @@ pub fn spawn_realtime_listener(server: String, vault_id: String) -> RealtimeHand
         rx,
         vault_id,
         server,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_connections_preserve_backoff_until_stable() {
+        assert_eq!(reconnect_delay(16, Duration::from_millis(300)), 16);
+        assert_eq!(reconnect_delay(30, Duration::from_secs(29)), 30);
+        assert_eq!(reconnect_delay(30, Duration::from_secs(30)), 1);
     }
 }

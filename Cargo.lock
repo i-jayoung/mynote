@@ -4476,7 +4476,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "mynote"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "anyhow",
  "axum",
@@ -4522,7 +4522,7 @@ dependencies = [
 
 [[package]]
 name = "mynote-cloud"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4539,7 +4539,7 @@ dependencies = [
 
 [[package]]
 name = "mynote-core"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",
@@ -4570,7 +4570,7 @@ dependencies = [
 
 [[package]]
 name = "mynote-mcp"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -4582,7 +4582,7 @@ dependencies = [
 
 [[package]]
 name = "mynote-sync"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

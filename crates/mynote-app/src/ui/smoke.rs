@@ -1526,6 +1526,56 @@ async fn check_task_card(
     frame(cx, Some((70., 80.)));
     wait(170).await;
     assert_eq!(frame(cx, None), empty);
+    cx.update(|c| {
+        handle
+            .update(c, |_, w, c| {
+                // The hidden list has not drawn since the card changed completion and sort order.
+                let scroll = view.read(c).tab_ui.task_scroll.clone();
+                let offset = scroll.offset();
+                scroll.set_offset(Default::default());
+                w.draw(c).clear(c);
+                let previous = view.read(c).workspace.todo.selected.clone();
+                let key = view.read(c).todos.rows[0].key.clone();
+                let note = view.read(c).workspace.id().map(str::to_owned);
+                view.update(c, |a, c| {
+                    a.workspace.todo.selected = key.clone();
+                    c.notify()
+                });
+                w.draw(c).clear(c);
+                let text = view.read(c).todos.first_text.bounds();
+                let point = gpui::point(text.right() + px(20.), text.center().y);
+                for count in [1, 0] {
+                    assert_eq!(view.read(c).todos.rows[0].key, key, "first task changed");
+                    assert!(
+                        view.read(c)
+                            .todos
+                            .row_probe
+                            .get()
+                            .unwrap()
+                            .1
+                            .contains(&point)
+                    );
+                    click_at(point, w, c);
+                    let app = view.read(c);
+                    assert_eq!(
+                        app.probe_card_status(),
+                        (count, false, true),
+                        "row pin toggle"
+                    );
+                    assert_eq!(app.todos.first_text.bounds(), text);
+                    assert_eq!(app.workspace.todo.selected, key);
+                    assert_eq!(app.workspace.id(), note.as_deref());
+                    assert!(!app.todos.busy);
+                }
+                scroll.set_offset(offset);
+                view.update(c, |a, c| {
+                    a.workspace.todo.selected = previous;
+                    c.notify()
+                });
+            })
+            .unwrap();
+    });
+    eprintln!("selected task row pin toggled without moving text or opening a note");
     pin(cx);
     wait(80).await;
     assert_eq!(status(cx), (2, false, true));

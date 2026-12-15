@@ -657,59 +657,17 @@ impl MyNoteApp {
                                         )
                                     })
                                     .when(show_pin_btn, |s| {
-                                        let pin_anim_id = SharedString::from(format!(
-                                            "note-desk-pin-{}-{}",
-                                            n.id, is_on_desktop
-                                        ));
-                                        s.child(
-                                            div()
-                                                .id(("note-desktop-pin", idx))
-                                                .w(px(22.))
-                                                .h(px(22.))
-                                                .rounded(px(6.))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .flex_shrink_0()
-                                                .pressable()
-                                                .bg(if is_on_desktop {
-                                                    t::amber_bg()
-                                                } else {
-                                                    gpui::transparent_black()
-                                                })
-                                                .hover(|h| {
-                                                    h.bg(if is_on_desktop {
-                                                        t::amber_bg_hover()
-                                                    } else {
-                                                        t::bg4()
-                                                    })
-                                                })
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.toggle_note_desktop_card(
-                                                        pin_note_id.clone(),
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(
-                                                    Icon::new(LucideIcon::Pin)
-                                                        .size(px(12.5))
-                                                        .text_color(if is_on_desktop {
-                                                            t::amber()
-                                                        } else {
-                                                            t::fg2()
-                                                        }),
-                                                )
-                                                .with_animation(
-                                                    pin_anim_id,
-                                                    Animation::new(Duration::from_millis(160))
-                                                        .with_easing(ease_out_cubic),
-                                                    |el, d| el.opacity(0.25 + 0.75 * d),
-                                                ),
-                                        )
+                                        s.child(super::helpers::desktop_pin_button(
+                                            ("note-desktop-pin", idx),
+                                            &n.id,
+                                            is_on_desktop,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.toggle_note_desktop_card(
+                                                    pin_note_id.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        ))
                                     }),
                             ),
                     );

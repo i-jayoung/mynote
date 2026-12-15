@@ -356,6 +356,57 @@ impl Pressable for Stateful<gpui::Div> {
     }
 }
 
+pub(super) const DESKTOP_PIN_SIZE: f32 = 22.;
+
+pub(super) fn desktop_pin_button(
+    id: (&'static str, usize),
+    key: &str,
+    pinned: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    use gpui::{Animation, AnimationExt, MouseButton, SharedString};
+    use gpui_component::Icon;
+    use gpui_kit_assets::IconName;
+    let animation = SharedString::from(format!("{}-{key}-{pinned}", id.0));
+    div()
+        .id(id)
+        .size(px(DESKTOP_PIN_SIZE))
+        .rounded(px(6.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .pressable()
+        .bg(if pinned {
+            t::amber_bg()
+        } else {
+            gpui::transparent_black()
+        })
+        .hover(|h| {
+            h.bg(if pinned {
+                t::amber_bg_hover()
+            } else {
+                t::bg4()
+            })
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            on_click(event, window, cx);
+        })
+        .child(
+            Icon::new(IconName::Pin)
+                .size(px(12.5))
+                .text_color(if pinned { t::amber() } else { t::fg2() }),
+        )
+        .with_animation(
+            animation,
+            Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_cubic),
+            |el, d| el.opacity(0.25 + 0.75 * d),
+        )
+        .into_any_element()
+}
+
 pub fn action_btn(
     id: impl Into<gpui::ElementId>,
     label: &'static str,
