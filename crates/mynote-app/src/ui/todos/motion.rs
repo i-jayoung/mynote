@@ -160,3 +160,77 @@ mod tests {
         assert_eq!(forward.sample(end).strike, 1.);
     }
 }
+
+/// Time-based scalar track. Mid-flight reversals start at the painted value.
+/// Only the compositor-sized content box changes on each frame.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Track(Option<Segment>);
+
+#[derive(Clone, Copy)]
+struct Segment {
+    start: Instant,
+    from: f32,
+    to: f32,
+    seconds: f32,
+}
+
+impl Segment {
+    fn sample(self, now: Instant) -> f32 {
+        let x = (now.saturating_duration_since(self.start).as_secs_f32() / self.seconds).min(1.);
+        if x >= 1. {
+            self.to
+        } else {
+            self.from + (self.to - self.from) * ease_out_cubic(x)
+        }
+    }
+}
+
+impl Track {
+    pub(super) fn value(
+        &mut self,
+        target: f32,
+        initial: f32,
+        ms: f32,
+        now: Instant,
+        reduced: bool,
+    ) -> f32 {
+        let segment = self.0.get_or_insert(Segment {
+            start: now,
+            from: initial,
+            to: target,
+            seconds: ms / 1000.,
+        });
+        if reduced {
+            segment.to = target;
+            segment.from = target;
+            return target;
+        }
+        if segment.to != target {
+            segment.from = segment.sample(now);
+            segment.start = now;
+            segment.to = target;
+            segment.seconds = ms / 1000.;
+        }
+        segment.sample(now)
+    }
+}
+
+#[cfg(test)]
+mod track_tests {
+    use super::*;
+    #[test]
+    fn card_reverses_without_snapping_and_stops() {
+        let mut track = Track::default();
+        let start = Instant::now();
+        assert_eq!(track.value(218., 58., 260., start, false), 58.);
+        let now = start + Duration::from_millis(70);
+        let y = track.value(218., 58., 260., now, false);
+        assert!(y > 58. && y < 218.);
+        assert_eq!(track.value(58., 58., 210., now, false), y);
+        assert_eq!(
+            track.value(58., 58., 210., now + Duration::from_millis(250), false),
+            58.
+        );
+        assert_eq!(track.value(218., 58., 260., now, true), 218.);
+    }
+}

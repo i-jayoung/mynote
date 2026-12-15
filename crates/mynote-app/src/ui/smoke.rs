@@ -1412,12 +1412,15 @@ async fn check_task_card(
     handle: gpui::AnyWindowHandle,
     cx: &mut gpui::AsyncApp,
 ) {
-    cx.update(|c| {
-        c.update_window(handle, |_, w, c| {
-            view.update(c, |app, c| app.probe_pin_todos(w, c));
-        })
-        .unwrap()
-    });
+    let pin = |cx: &mut gpui::AsyncApp| {
+        cx.update(|c| {
+            c.update_window(handle, |_, w, c| {
+                view.update(c, |app, c| app.probe_pin_todos(w, c));
+            })
+            .unwrap()
+        });
+    };
+    pin(cx);
     for _ in 0..120 {
         if cx.update(|c| view.read(c).probe_card(0).is_some()) {
             break;
@@ -1426,21 +1429,34 @@ async fn check_task_card(
             .timer(Duration::from_millis(20))
             .await;
     }
-    for index in 0..2 {
-        let (card, original) =
-            cx.update(|c| view.read(c).probe_card(index).expect("desktop todo window"));
-        for done in [!original, original] {
-            cx.background_executor()
-                .timer(Duration::from_millis(100))
-                .await;
-            cx.update(|c| {
-                card.update(c, |_, w, c| {
-                    w.resize(size(px(350.), px(218.)));
+    let frame = |cx: &mut gpui::AsyncApp, click: Option<(f32, f32)>| {
+        cx.update(|c| {
+            let card = view
+                .read(c)
+                .probe_card_window()
+                .expect("desktop todo window");
+            card.update(c, |_, w, c| {
+                w.draw(c).clear(c);
+                if let Some((x, y)) = click {
+                    click_at(gpui::point(px(x), px(y)), w, c);
                     w.draw(c).clear(c);
-                    click_at(gpui::point(px(28.), px(84. + 55. * index as f32)), w, c);
-                })
-                .unwrap()
-            });
+                }
+            })
+            .unwrap();
+            view.read(c).probe_card_frame()
+        })
+    };
+    let reduced = cx.update(|c| c.reduce_motion());
+    let background = cx.background_executor().clone();
+    let wait = |ms| background.timer(Duration::from_millis(ms));
+    wait(380).await;
+    let initial = frame(cx, None);
+    assert_eq!((initial.0, initial.3), (218., 2));
+    assert!(frame(cx, Some((120., 84.))).4, "card-local selection");
+    for index in 0..2 {
+        let original = cx.update(|c| view.read(c).probe_card(index).unwrap().1);
+        for done in [!original, original] {
+            let before = frame(cx, Some((28., 84. + 55. * index as f32))).1;
             for _ in 0..150 {
                 if cx.update(|c| {
                     let a = view.read(c);
@@ -1456,13 +1472,117 @@ async fn check_task_card(
                 cx.update(|c| view.read(c).probe_card(index).unwrap().1),
                 done
             );
+            frame(cx, None);
+            wait(70).await;
+            let mid = frame(cx, None).1;
+            wait(330).await;
+            let after = frame(cx, None).1;
+            if !reduced {
+                assert!(
+                    mid > before.min(after) && mid < before.max(after),
+                    "progress {before} -> {mid} -> {after}"
+                );
+            }
         }
     }
+    for (x, goal, menu) in [(258., 58., false), (290., 218., true), (290., 218., false)] {
+        frame(cx, Some((x, 28.)));
+        wait(25).await;
+        frame(cx, None);
+        wait(50).await;
+        let mid = frame(cx, None).0;
+        wait(300).await;
+        let state = frame(cx, None);
+        assert_eq!(
+            (state.0, state.2, state.3),
+            (goal, menu, if goal == 58. { 0 } else { 2 })
+        );
+        if !reduced && (goal == 58. || menu) {
+            assert!(mid > 58. && mid < 218., "card height {mid}");
+        }
+    }
+    frame(cx, Some((290., 28.)));
+    wait(180).await;
+    assert!(frame(cx, None).2);
+    frame(cx, Some((245., 134.)));
+    let status = |cx: &mut gpui::AsyncApp| cx.update(|c| view.read(c).probe_card_status());
+    wait(40).await;
+    frame(cx, None);
+    wait(320).await;
+    let empty = frame(cx, None);
+    assert_eq!(
+        status(cx),
+        (0, false, true),
+        "clearing pins keeps the card open"
+    );
+    assert_eq!(empty, (163., 0., false, 0, false));
+    frame(cx, Some((290., 28.)));
+    wait(300).await;
+    assert_eq!(
+        frame(cx, None),
+        (163., 0., true, 0, false),
+        "menu must fit the empty card"
+    );
+    frame(cx, Some((70., 80.)));
+    wait(170).await;
+    assert_eq!(frame(cx, None), empty);
+    pin(cx);
+    wait(80).await;
+    assert_eq!(status(cx), (2, false, true));
+    frame(cx, Some((290., 28.)));
+    wait(185).await;
+    frame(cx, Some((245., 100.)));
+    wait(350).await;
+    assert_eq!(status(cx), (2, true, false), "hide retains both pins");
     cx.update(|c| {
-        c.update_window(handle, |_, w, c| {
-            view.update(c, |a, c| a.probe_unpin_todos(w, c));
-        })
-        .unwrap()
+        handle
+            .update(c, |_, w, c| view.update(c, |a, c| a.show_todo_card(w, c)))
+            .unwrap()
     });
-    eprintln!("desktop task card batch pin, two-way checks and unpin passed");
+    wait(380).await;
+    assert_eq!(frame(cx, None).3, 2);
+    for remaining in [1, 0] {
+        cx.update(|c| {
+            let card = view.read(c).probe_card_window().unwrap();
+            card.update(c, |_, w, c| {
+                w.dispatch_event(
+                    gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                        position: gpui::point(px(316.), px(84.)),
+                        ..Default::default()
+                    }),
+                    c,
+                );
+                w.draw(c).clear(c);
+            })
+            .unwrap();
+        });
+        frame(cx, Some((316., 84.)));
+        wait(40).await;
+        assert_eq!(
+            status(cx),
+            (remaining, false, true),
+            "row removal keeps the card"
+        );
+        frame(cx, None);
+        wait(300).await;
+        assert_eq!(frame(cx, None).0, 163.);
+    }
+    pin(cx);
+    wait(90).await;
+    frame(cx, Some((258., 28.)));
+    wait(40).await;
+    frame(cx, None);
+    wait(300).await;
+    assert_eq!(frame(cx, None).0, 58.);
+    frame(cx, Some((322., 28.)));
+    for _ in 0..60 {
+        wait(20).await;
+        if status(cx) == (0, true, false) {
+            eprintln!(
+                "desktop task card selection, checks, progress, fold, menu, clear while open and close with unpin passed"
+            );
+            return;
+        }
+    }
+    panic!("close did not remove pins and dismiss the desktop task card");
 }

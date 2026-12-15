@@ -105,6 +105,8 @@ pub(super) struct Handle {
     window: Option<AnyWindowHandle>,
     opening: bool,
     attempted: bool,
+    #[cfg(all(test, windows))]
+    frame: std::cell::Cell<(f32, f32, bool, usize, bool)>,
 }
 
 fn available(a: &MyNoteApp) -> bool {
@@ -113,10 +115,12 @@ fn available(a: &MyNoteApp) -> bool {
 
 impl MyNoteApp {
     fn handle_card_action(&mut self, action: Action, w: &mut Window, c: &mut Context<Self>) {
-        if matches!(action, Action::Check(..) | Action::New | Action::Reveal(..)) {
+        if matches!(action, Action::Check(..) | Action::New) {
             if self.overlay != ActiveOverlay::None || self.batch.enabled {
-                show_current_process_window();
-                w.activate_window();
+                if matches!(action, Action::New) {
+                    show_current_process_window();
+                    w.activate_window();
+                }
                 self.show_toast("请先结束当前操作", false, c);
                 return;
             }
@@ -124,7 +128,10 @@ impl MyNoteApp {
         }
         let d = &mut self.workspace.todo.desktop;
         match action {
-            Action::Hide => {
+            Action::Close | Action::Hide => {
+                if matches!(action, Action::Close) {
+                    d.pins.clear();
+                }
                 d.hidden = true;
                 self.close_todo_card(c)
             }
@@ -142,20 +149,7 @@ impl MyNoteApp {
                     self.on_tasks(if expected { "取消完成" } else { "完成" }, vec![row], w, c);
                 }
             }
-            Action::Reveal(pin) => {
-                show_current_process_window();
-                w.activate_window();
-                if let Some(row) = self.desktop_rows().into_iter().find(|r| r.pin() == pin) {
-                    self.open_tasks(w, c);
-                    if self.view != "tasks" {
-                        return;
-                    }
-                    self.set_filter(0, c);
-                    self.search_input.update(c, |s, c| s.set_value("", w, c));
-                    self.todos.reveal = Some(row.key.clone());
-                    self.click_todo(&row, false, w, c)
-                }
-            }
+            Action::Expand => d.collapsed = false,
             Action::New => {
                 show_current_process_window();
                 w.activate_window();
@@ -255,7 +249,7 @@ impl MyNoteApp {
         }
         self.show_toast(
             if add {
-                "已钉到桌面待办"
+                "已钉到桌面"
             } else {
                 "已从桌面移除，原待办保留"
             },
@@ -366,6 +360,9 @@ impl MyNoteApp {
                     drag_seq: 0,
                     _observe: observe,
                     more: false,
+                    selection: None,
+                    closing: None,
+                    motion: Default::default(),
                     height: 0.,
                     scroll: Default::default(),
                 }
@@ -376,7 +373,7 @@ impl MyNoteApp {
             }
             let weak = card.downgrade();
             w.on_window_should_close(c, move |_, c| {
-                let _ = weak.update(c, |v, c| v.send(Action::Hide, c));
+                let _ = weak.update(c, |v, c| v.send(Action::Close, c));
                 false
             });
             card.update(c, |_, c| {
@@ -410,13 +407,26 @@ impl MyNoteApp {
                 let _ = a.update(c, |a, c| {
                     if Arc::ptr_eq(&a.session, &id) {
                         a.todos.card.opening = false;
-                        a.show_toast("无法打开桌面待办，请点击图钉重试", false, c)
+                        a.show_toast("无法打开待办事项卡片，请点击图钉重试", false, c)
                     }
                 });
             }
         })
         .detach()
     }
+}
+
+const HEADER: f32 = 58.;
+const CARD_ROW: f32 = 55.;
+const EXIT_MS: u64 = 145;
+
+#[derive(Default)]
+struct CardMotion {
+    height: motion::Track,
+    progress: motion::Track,
+    menu: motion::Track,
+    entrance: motion::Track,
+    arrow: motion::Track,
 }
 
 struct Card {
@@ -426,6 +436,9 @@ struct Card {
     drag_seq: usize,
     _observe: Option<Subscription>,
     more: bool,
+    selection: Option<Pin>,
+    closing: Option<Instant>,
+    motion: CardMotion,
     height: f32,
     scroll: ScrollHandle,
 }
@@ -433,8 +446,9 @@ struct Card {
 enum Action {
     Check(Pin, bool),
     Remove(Pin),
-    Reveal(Pin),
+    Expand,
     Clear,
+    Close,
     New,
     Hide,
     Fold,
@@ -447,13 +461,35 @@ impl Card {
         (Arc::ptr_eq(&self.session, &a.session) && !a.guard.locked).then_some(a)
     }
     fn send(&mut self, action: Action, c: &mut Context<Self>) {
-        if !matches!(action, Action::Move(..)) {
+        if self.closing.is_some() {
+            return;
+        }
+        let closing = matches!(action, Action::Hide | Action::Close);
+        let fade = closing && !c.reduce_motion();
+        if fade {
+            self.closing = Some(Instant::now())
+        }
+        if !matches!(action, Action::Move(..) | Action::Expand) {
             self.more = false;
         }
         let owner = self.owner.clone();
         let session = self.session.clone();
         let main = self.main;
-        c.spawn(async move |_, c| {
+        c.spawn(async move |weak, c| {
+            if fade {
+                c.background_executor()
+                    .timer(Duration::from_millis(EXIT_MS))
+                    .await;
+                if weak
+                    .update(c, |v, c| {
+                        v.closing = None;
+                        c.notify()
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
             c.update(|c| {
                 let _ = main.update(c, |_, w, c| {
                     let _ = owner.update(c, |a, c| {
@@ -477,13 +513,13 @@ fn button(id: &'static str, icon: I) -> gpui::Stateful<gpui::Div> {
         .size(px(26.))
         .rounded(px(6.))
         .justify_center()
-        .cursor_pointer()
+        .relative()
+        .pressable()
         .text_color(t::fg2())
         .hover(|s| s.bg(t::bg4()).text_color(t::fg()))
         .child(Icon::new(icon).small())
 }
-fn progress(done: usize, total: usize) -> impl IntoElement {
-    let fraction = done as f32 / total.max(1) as f32;
+fn progress(fraction: f32) -> impl IntoElement {
     gpui::canvas(
         |_, _, _| (),
         move |bounds, (), w, _| {
@@ -580,24 +616,37 @@ impl Card {
         })
         .detach()
     }
-    fn row(&self, row: &Row, ink: motion::Ink, c: &mut Context<Self>) -> AnyElement {
+    fn row(
+        &self,
+        row: &Row,
+        ink: motion::Ink,
+        track: &helpers::ChoiceTrack,
+        c: &mut Context<Self>,
+    ) -> AnyElement {
         let pin = row.pin();
-        let reveal = pin.clone();
+        let select = pin.clone();
+        let selected = self.selection.as_ref() == Some(&pin);
         let remove = pin.clone();
         let done = row.done;
         let key: SharedString = format!("pinned-{}", row.key).into();
         h_flex()
             .id(key)
-            .h(px(55.))
+            .h(px(CARD_ROW))
             .flex_shrink_0()
             .w_full()
             .px(px(9.))
             .gap(px(10.))
             .rounded(px(8.))
             .group("pinned-row")
-            .cursor_pointer()
-            .hover(|s| s.bg(t::bg3()))
-            .on_click(c.listener(move |v, _, _, c| v.send(Action::Reveal(reveal.clone()), c)))
+            .relative()
+            .when(selected, |r| r.child(track.mark()))
+            .list_feedback(selected)
+            .on_click(c.listener(move |v, _, _, c| {
+                if v.closing.is_none() {
+                    v.selection = Some(select.clone());
+                    c.notify()
+                }
+            }))
             .child(ink.checkbox().on_click(c.listener(move |v, _, _, c| {
                 c.stop_propagation();
                 v.send(Action::Check(pin.clone(), done), c)
@@ -607,7 +656,14 @@ impl Card {
                     .flex_1()
                     .min_w(px(0.))
                     .gap(px(3.))
-                    .child(ink.title(&row.text, t::fg()))
+                    .child(ink.title(
+                        &row.text,
+                        if selected {
+                            t::list_selected_text()
+                        } else {
+                            t::fg()
+                        },
+                    ))
                     .child(
                         div()
                             .text_size(px(11.5))
@@ -641,21 +697,58 @@ impl Render for Card {
         let rows = a.desktop_rows();
         let total = rows.len();
         let done = rows.iter().filter(|r| r.done).count();
-        let folded = d.collapsed;
+        let folded = d.collapsed && !self.more;
         let hide_done = d.hide_done;
         let count = d.pins.len();
+        if self.selection.as_ref().is_some_and(|p| !d.pins.contains(p)) {
+            self.selection = None;
+        }
         let visible: Vec<_> = rows
             .iter()
             .filter(|row| !hide_done || !row.done || a.todos.ticks.contains_key(&row.pin()))
             .collect();
         let n = visible.len();
-        let h = if folded {
-            58.
-        } else {
-            108. + 55. * n.clamp(1, 7) as f32
-        };
-        let height = if self.more { h.max(184.) } else { h };
-        let top = (-f32::from(self.scroll.offset().y) / 55.).max(0.) as usize;
+        let now = Instant::now();
+        let reduced = c.reduce_motion();
+        let motion = &mut self.motion;
+        let goal = done as f32 / total.max(1) as f32;
+        let fraction = motion.progress.value(goal, 0., 320., now, reduced);
+        let menu_target = u8::from(self.more) as f32;
+        let menu_alpha = motion.menu.value(menu_target, 0., 140., now, reduced);
+        let open = u8::from(!folded) as f32;
+        let arrow = motion.arrow.value(open, open, 220., now, reduced);
+        let entrance = motion.entrance.value(1., 0., 180., now, reduced);
+        let alpha = self.closing.map_or(entrance, |at| {
+            let p =
+                (now.saturating_duration_since(at).as_secs_f32() * 1000. / EXIT_MS as f32).min(1.);
+            entrance * (1. - p * p)
+        });
+        // A folded popover must restore the actual list, not just allocate blank space.
+        let expanded = 108. + CARD_ROW * n.clamp(1, 7) as f32;
+        // The menu fits the minimum expanded card, including its bottom margin.
+        let target = if folded { HEADER } else { expanded };
+        let height = motion.height.value(
+            target,
+            target,
+            if folded { 220. } else { 270. },
+            now,
+            reduced,
+        );
+        let body = ((height - HEADER) / (expanded - HEADER)).clamp(0., 1.);
+        if height != target
+            || fraction != goal
+            || arrow != open
+            || menu_alpha != menu_target
+            || alpha != 1.
+        {
+            w.request_animation_frame();
+        }
+        let max_top = (n as f32 * CARD_ROW - (expanded - 102.)).max(0.);
+        let offset = -f32::from(self.scroll.offset().y);
+        if offset > max_top {
+            self.scroll.set_offset(point(px(0.), px(-max_top)))
+        }
+        let top = (offset.clamp(0., max_top) / CARD_ROW) as usize;
         let start = top.saturating_sub(2).min(n);
         let end = (top + 11).min(n);
         let shown = visible[start..end]
@@ -667,18 +760,36 @@ impl Render for Card {
         } else if n == 0 && total > 0 {
             "全部完成"
         } else {
-            "右键待办，选择「钉到桌面」"
+            "右键待办选择「钉到桌面」，或在下方添加"
         };
         a.animate_todos(w);
-        self.resize(height, w, c);
+        #[cfg(all(test, windows))]
+        a.todos.card.frame.set((
+            height,
+            fraction,
+            self.more,
+            if height > HEADER { n } else { 0 },
+            self.selection.is_some(),
+        ));
+        // Allocate at most once before growing and once after shrinking. Keep
+        // the transparent native surface fixed throughout the painted motion.
+        if target > self.height || height == target {
+            self.resize(target, w, c)
+        }
         let menu = self.more;
+        let track = helpers::ChoiceTrack {
+            color: Some(t::list_selected()),
+            ..Default::default()
+        };
         let list = shown
             .into_iter()
-            .map(|(row, ink)| self.row(row, ink, c))
+            .map(|(row, ink)| self.row(row, ink, &track, c))
             .collect::<Vec<_>>();
         v_flex()
             .relative()
-            .size_full()
+            .w_full()
+            .h(px(height))
+            .opacity(alpha)
             .overflow_hidden()
             .rounded(px(14.))
             .border_1()
@@ -710,12 +821,12 @@ impl Render for Card {
                             .h_full()
                             .pl(px(4.))
                             .on_mouse_down(MouseButton::Left, c.listener(|v, _, w, c| v.drag(w, c)))
-                            .child(progress(done, total))
+                            .child(progress(fraction))
                             .child(
                                 div()
                                     .text_size(px(15.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("桌面待办"),
+                                    .child("待办事项"),
                             )
                             .child(
                                 div()
@@ -725,82 +836,164 @@ impl Render for Card {
                             ),
                     )
                     .child(
-                        button("fold", if folded { I::ChevronDown } else { I::ChevronUp })
+                        h_flex()
+                            .id("fold")
+                            .size(px(26.))
+                            .rounded(px(6.))
+                            .justify_center()
+                            .relative()
+                            .pressable()
+                            .hover(|s| s.bg(t::bg4()))
+                            .child(
+                                gpui::canvas(
+                                    |_, _, _| (),
+                                    move |b, (), w, _| {
+                                        let mut path = gpui::PathBuilder::stroke(px(1.6));
+                                        let dy = px(2.2 * (1. - 2. * arrow));
+                                        path.move_to(b.center() + point(px(-4.5), -dy));
+                                        path.line_to(b.center() + point(px(0.), dy));
+                                        path.line_to(b.center() + point(px(4.5), -dy));
+                                        if let Ok(path) = path.build() {
+                                            w.paint_path(path, t::fg2())
+                                        }
+                                    },
+                                )
+                                .size(px(16.)),
+                            )
                             .on_click(c.listener(|v, _, _, c| v.send(Action::Fold, c))),
                     )
                     .child(
                         button("more", I::Ellipsis)
+                            .when(menu, |s| s.bg(t::bg4()))
                             .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
-                            .on_click(c.listener(|v, _, _, c| {
+                            .on_click(c.listener(move |v, _, _, c| {
                                 v.more = !v.more;
+                                if v.more && folded {
+                                    v.send(Action::Expand, c)
+                                }
                                 c.notify()
                             })),
+                    )
+                    .child(
+                        button("close-task-card", I::X)
+                            .on_click(c.listener(|v, _, _, c| v.send(Action::Close, c))),
                     ),
             )
-            .when(!folded, |s| {
+            .when(height > HEADER, |s| {
                 s.child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_h(px(0.))
+                    v_flex()
+                        .h(px((height - HEADER).max(0.)))
+                        .w_full()
+                        .overflow_hidden()
+                        .opacity(body)
                         .child(
                             v_flex()
-                                .id("pinned-tasks")
-                                .size_full()
-                                .px(px(10.))
-                                .overflow_y_scroll()
-                                .track_scroll(&self.scroll)
-                                .on_scroll(c.listener(|_, _, _, c| c.notify()))
-                                .child(div().h(px(start as f32 * 55.)).flex_shrink_0())
-                                .children(list)
-                                .child(div().h(px((n - end) as f32 * 55.)).flex_shrink_0())
-                                .when(n == 0, |s| {
-                                    s.child(
-                                        div()
-                                            .p(px(14.))
-                                            .text_size(px(12.))
-                                            .text_color(t::fg2())
-                                            .child(message),
-                                    )
-                                }),
-                        )
-                        .vertical_scrollbar(&self.scroll),
-                )
-                .child(
-                    h_flex()
-                        .mx(px(17.))
-                        .h(px(44.))
-                        .border_t_1()
-                        .border_color(t::line())
-                        .justify_between()
-                        .text_size(px(12.))
-                        .text_color(t::fg2())
-                        .child(if count > total {
-                            format!("{} 项不可用", count - total)
-                        } else if done == total && done > 0 {
-                            "全部完成".into()
-                        } else {
-                            format!("还剩 {} 项", total - done)
-                        })
-                        .child(
-                            div()
-                                .id("add")
-                                .cursor_pointer()
-                                .py(px(6.))
-                                .hover(|s| s.text_color(t::amber()))
-                                .child("＋ 添加待办")
-                                .on_click(c.listener(|v, _, _, c| v.send(Action::New, c))),
+                                .h(px(expanded.max(height) - HEADER))
+                                .w_full()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .min_h(px(0.))
+                                        .child(
+                                            v_flex()
+                                                .id("pinned-tasks")
+                                                .size_full()
+                                                .px(px(10.))
+                                                .overflow_y_scroll()
+                                                .track_scroll(&self.scroll)
+                                                .on_scroll(c.listener(|_, _, _, c| c.notify()))
+                                                .child(
+                                                    v_flex()
+                                                        .relative()
+                                                        .w_full()
+                                                        .flex_shrink_0()
+                                                        .id("pinned-row-track")
+                                                        .child(track)
+                                                        .child(
+                                                            div()
+                                                                .h(px(start as f32 * CARD_ROW))
+                                                                .flex_shrink_0(),
+                                                        )
+                                                        .children(list)
+                                                        .child(
+                                                            div()
+                                                                .h(px((n - end) as f32 * CARD_ROW))
+                                                                .flex_shrink_0(),
+                                                        ),
+                                                )
+                                                .when(n == 0, |s| {
+                                                    s.child(
+                                                        div()
+                                                            .p(px(14.))
+                                                            .text_size(px(12.))
+                                                            .text_color(t::fg2())
+                                                            .child(message),
+                                                    )
+                                                }),
+                                        )
+                                        .vertical_scrollbar(&self.scroll),
+                                )
+                                .child(
+                                    h_flex()
+                                        .mx(px(17.))
+                                        .h(px(44.))
+                                        .border_t_1()
+                                        .border_color(t::line())
+                                        .justify_between()
+                                        .text_size(px(12.))
+                                        .text_color(t::fg2())
+                                        .child(if count > total {
+                                            format!("{} 项不可用", count - total)
+                                        } else if total == 0 {
+                                            "暂无待办".into()
+                                        } else if done == total {
+                                            "全部完成".into()
+                                        } else {
+                                            format!("还剩 {} 项", total - done)
+                                        })
+                                        .child(
+                                            div()
+                                                .id("add")
+                                                .relative()
+                                                .pressable()
+                                                .py(px(6.))
+                                                .hover(|s| s.text_color(t::amber()))
+                                                .child("＋ 添加待办")
+                                                .on_click(
+                                                    c.listener(|v, _, _, c| v.send(Action::New, c)),
+                                                ),
+                                        ),
+                                ),
                         ),
                 )
             })
             .when(menu, |s| {
                 s.child(
+                    div()
+                        .id("dismiss-card-menu")
+                        .absolute()
+                        .top(px(55.))
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .occlude()
+                        .on_click(c.listener(|v, _, _, c| {
+                            v.more = false;
+                            c.notify()
+                        })),
+                )
+            })
+            .when(menu_alpha > 0., |s| {
+                s.child(
                     v_flex()
+                        .opacity(menu_alpha)
                         .absolute()
                         .id("card-menu")
                         .occlude()
                         .right(px(12.))
-                        .top(px(45.))
+                        .top(px(45. - 4. * (1. - menu_alpha)))
                         .w(px(148.))
                         .p(px(5.))
                         .rounded(px(9.))
@@ -825,12 +1018,18 @@ impl Render for Card {
                                 div()
                                     .id(("card-option", i))
                                     .px(px(10.))
-                                    .py(px(7.))
+                                    .h(px(32.))
+                                    .flex()
+                                    .items_center()
                                     .rounded(px(6.))
-                                    .cursor_pointer()
+                                    .relative()
+                                    .pressable()
                                     .hover(|s| s.bg(t::bg4()))
                                     .child(label)
                                     .on_click(c.listener(move |v, _, _, c| {
+                                        if !v.more {
+                                            return;
+                                        }
                                         v.send(
                                             match i {
                                                 0 => Action::Filter,
@@ -878,12 +1077,15 @@ impl MyNoteApp {
         let row = self.desktop_rows().into_iter().nth(index)?;
         Some((self.todos.card.window?, row.done))
     }
-    pub(in crate::ui) fn probe_unpin_todos(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        let rows = self.desktop_rows();
-        assert_eq!(rows.len(), 2);
-        self.pin_todos(&rows, false, w, c);
-        assert!(self.desktop_rows().is_empty());
-        self.close_todo_card(c);
+    pub(in crate::ui) fn probe_card_window(&self) -> Option<AnyWindowHandle> {
+        self.todos.card.window
+    }
+    pub(in crate::ui) fn probe_card_frame(&self) -> (f32, f32, bool, usize, bool) {
+        self.todos.card.frame.get()
+    }
+    pub(in crate::ui) fn probe_card_status(&self) -> (usize, bool, bool) {
+        let d = &self.workspace.todo.desktop;
+        (d.pins.len(), d.hidden, self.todos.card.window.is_some())
     }
 }
 #[cfg(test)]
