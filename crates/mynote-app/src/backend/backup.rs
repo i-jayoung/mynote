@@ -198,6 +198,9 @@ impl AppBackend {
                 let vault = self.vault.read().unwrap();
                 anyhow::ensure!(vault.root() == root && !vault.locked(), "笔记库已变化");
                 let mut visit = |path: &str, raw: &str| -> Result<()> {
+                    if mynote_core::todos::marked(raw) {
+                        return Ok(());
+                    }
                     if let Some((target, _)) = &pick {
                         if target == path {
                             selected = Some((path.to_owned(), raw.to_owned()));

@@ -31,6 +31,7 @@ impl MyNoteApp {
         let bounds = window.viewport_size();
         let local_storage = super::show_local_storage(&self.config);
         let menu_w = match &menu.kind {
+            ContextMenuKind::ListSort => px(super::list_sort::SORT_MENU_WIDTH),
             ContextMenuKind::Note { .. } if self.is_trash_view() => px(176.),
             ContextMenuKind::Note { .. } => px(220.),
             ContextMenuKind::Folder { .. } => px(188.),
@@ -49,6 +50,7 @@ impl MyNoteApp {
             *est_h += h;
         };
         match &menu.kind {
+            ContextMenuKind::ListSort => rows = self.sort_menu_rows(cx),
             ContextMenuKind::Note {
                 note_id,
                 title,
@@ -57,6 +59,25 @@ impl MyNoteApp {
                 folder,
                 file_path,
             } => {
+                let key = note_id.clone();
+                rows.push(
+                    h_flex()
+                        .id("pick-note")
+                        .h(px(30.))
+                        .px(px(10.))
+                        .items_center()
+                        .rounded(px(6.))
+                        .text_size(px(12.5))
+                        .text_color(t::fg())
+                        .hover(|s| s.bg(t::bg3()))
+                        .child("多选")
+                        .on_click(cx.listener(move |a, _, w, c| {
+                            a.context_menu = None;
+                            w.focus(&a.list_focus, c);
+                            a.select_batch(key.clone(), false, c)
+                        }))
+                        .into_any_element(),
+                );
                 if self.is_trash_view() {
                     let id_restore = note_id.clone();
                     let id_del = note_id.clone();
@@ -276,9 +297,9 @@ impl MyNoteApp {
                                     .items_center()
                                     .rounded(px(6.))
                                     .text_size(px(12.5))
-                                    .text_color(t::teal())
-                                    .hover(|s| s.bg(t::teal_bg()))
-                                    .active(|a| a.bg(t::teal_bg_hover()))
+                                    .text_color(t::unlocked())
+                                    .hover(|s| s.bg(t::unlocked_bg()))
+                                    .active(|a| a.bg(t::unlocked_bg_hover()))
                                     .pressable()
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.context_menu = None;
@@ -287,7 +308,7 @@ impl MyNoteApp {
                                     .child(
                                         Icon::new(LucideIcon::LockOpen)
                                             .xsmall()
-                                            .text_color(t::teal()),
+                                            .text_color(t::unlocked()),
                                     )
                                     .child("解锁笔记")
                                     .into_any_element(),
@@ -479,7 +500,7 @@ impl MyNoteApp {
                                 .child(
                                     v_flex()
                                         .w_full()
-                                        .pr(px(12.))
+                                        .pr(px(super::SCROLL_GUTTER))
                                         .gap(px(2.))
                                         .children(other_folders),
                                 )
@@ -725,15 +746,20 @@ impl MyNoteApp {
 
         // Compute exact height for non-folder-list rows we pushed above
         match &menu.kind {
+            ContextMenuKind::ListSort => {
+                for _ in &rows {
+                    add_row(&mut est_h, 30.);
+                }
+            }
             ContextMenuKind::Note { .. } if self.is_trash_view() => {
-                // 2 action rows (restore, purge)
+                add_row(&mut est_h, 30.);
                 add_row(&mut est_h, 30.0);
                 add_row(&mut est_h, 30.0);
             }
             ContextMenuKind::Note { encrypted, .. } => {
                 // open + pin + (1 encrypt OR 3 encrypted actions) + (2 local path actions if local)
                 let action_rows =
-                    2 + if *encrypted { 3 } else { 1 } + if local_storage { 2 } else { 0 };
+                    3 + if *encrypted { 3 } else { 1 } + if local_storage { 2 } else { 0 };
                 for _ in 0..action_rows {
                     add_row(&mut est_h, 30.0);
                 }
@@ -776,6 +802,7 @@ impl MyNoteApp {
         } else {
             (bounds.height - menu_h - px(12.)).max(px(42.))
         };
+        let reduced = cx.reduce_motion();
         let slide_px = if flipped_up { 6.0_f32 } else { -6.0_f32 };
 
         let anim_id: SharedString = format!("ctx-menu-{}", menu.seq).into();
@@ -825,6 +852,7 @@ impl MyNoteApp {
                                 }))
                                 .with_easing(ease_out_cubic),
                                 move |el, d| {
+                                    let d = if reduced { 1. } else { d };
                                     if closing {
                                         let k = 1.0 - d;
                                         el.opacity(k).mt(px(d * slide_px))
@@ -969,7 +997,7 @@ impl MyNoteApp {
                                         v_flex()
                                             .w_full()
                                             .p(px(5.))
-                                            .pr(px(14.))
+                                            .pr(px(super::SCROLL_GUTTER))
                                             .gap(px(2.))
                                             .children(rows),
                                     ),

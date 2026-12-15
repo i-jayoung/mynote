@@ -46,6 +46,16 @@ pub fn amber_bg() -> Hsla {
 pub fn amber_bg_hover() -> Hsla {
     rgba(0xe3b25f3a).into()
 }
+/// Temporary access to an encrypted note, distinct from teal API/MCP provenance.
+pub fn unlocked() -> Hsla {
+    rgb(0x91cd78).into()
+}
+pub fn unlocked_bg() -> Hsla {
+    unlocked().opacity(0.14)
+}
+pub fn unlocked_bg_hover() -> Hsla {
+    unlocked().opacity(0.23)
+}
 pub fn teal() -> Hsla {
     rgb(0x6fc3b2).into()
 }
@@ -75,6 +85,22 @@ pub fn red_bg() -> Hsla {
 }
 pub fn red_bg_hover() -> Hsla {
     rgba(0xe0736a38).into()
+}
+/// Warm selection stands out against the quieter, neutral hover surface.
+pub fn list_selected() -> Hsla {
+    rgb(0x393126).into()
+}
+pub fn list_selected_text() -> Hsla {
+    rgb(0xf7e0b8).into()
+}
+pub fn list_selected_count() -> Hsla {
+    rgb(0xd0b994).into()
+}
+pub fn list_selected_meta() -> Hsla {
+    rgb(0xb2b4bf).into()
+}
+pub fn list_hover() -> Hsla {
+    rgb(0x22242b).into()
 }
 pub fn hover_subtle() -> Hsla {
     rgba(0xffffff0a).into()

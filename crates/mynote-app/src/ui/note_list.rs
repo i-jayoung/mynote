@@ -8,7 +8,7 @@ use crate::theme as t;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, ScrollHandle, SharedString, SpringAnimation, SpringConfig,
+    MouseDownEvent, ParentElement, ScrollHandle, SharedString, SpringAnimation,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_component::input::Input;
@@ -17,12 +17,26 @@ use gpui_component::{Icon, IconName, InteractiveElementExt as _, Sizable as _, h
 use gpui_kit_assets::IconName as LucideIcon;
 use std::time::{Duration, Instant};
 
+fn note_accent(trash: bool, source: &str, folder: &str, title: &str) -> gpui::Hsla {
+    if trash {
+        return t::red();
+    }
+    if matches!(source, "api" | "mcp") {
+        return t::teal();
+    }
+    if super::list_sort::daily(folder, title) {
+        return gpui::rgb(0x77b8f5).into();
+    }
+    t::amber()
+}
+
 const CARD_HEIGHT: f32 = 92.;
 const GAP: f32 = 4.;
 const STRIDE: f32 = CARD_HEIGHT + GAP;
 
 #[derive(Default)]
 pub(super) struct ListFollow {
+    pub(super) sort_anchor: ScrollHandle,
     scroll: ScrollHandle,
     last: Option<Selection>,
     viewport: (f32, f32),
@@ -134,6 +148,16 @@ impl ListFollow {
             )
     }
 
+    pub(super) fn reset_order(&mut self, view: usize) {
+        // A sort changes the row positions, not which note is open.
+        if let Some(last) = self.last.as_mut() {
+            last.view = view;
+        }
+        self.pending_reveal = None;
+        self.scroll.set_offset(Default::default());
+        self.motion = None;
+    }
+
     pub(super) fn reset(&mut self) {
         self.last = None;
         self.motion = None;
@@ -237,8 +261,8 @@ impl MyNoteApp {
         };
         let active_id = self.active_note.as_ref().map(|n| n.id.clone());
         let count_label = if list.is_empty() {
-            if self.catalog_job.is_some() {
-                "正在索引…".to_string()
+            if self.catalog_job.is_some() && self.catalog_started.elapsed().as_millis() > 300 {
+                "正在加载…".to_string()
             } else {
                 String::new()
             }
@@ -266,18 +290,20 @@ impl MyNoteApp {
             window.request_animation_frame();
         }
 
+        let trash = self.is_trash_view();
         let active_bar_color = active_idx
-            .and_then(|i| list.get(i))
-            .map(|n| {
-                if n.source == "mcp" {
-                    t::violet()
-                } else if n.source == "api" {
-                    t::teal()
-                } else {
-                    t::amber()
-                }
+            .map(|i| {
+                let n = list[i];
+                note_accent(trash, &n.source, &n.folder, &n.title)
             })
             .unwrap_or_else(t::amber);
+        let active_bar = || {
+            div()
+                .w(px(3.))
+                .h(px(32.))
+                .rounded(px(2.))
+                .bg(active_bar_color)
+        };
 
         let frame = frame.filter(|_| !recent);
         let sliding_indicator: Option<AnyElement> = active_idx.filter(|_| !recent).map(|curr| {
@@ -289,23 +315,17 @@ impl MyNoteApp {
                 .h(px(CARD_HEIGHT))
                 .pl(px(5.))
                 .rounded(px(8.))
-                .bg(t::bg3())
+                .bg(t::list_selected())
                 .flex()
                 .items_center()
-                .child(
-                    div()
-                        .w(px(3.))
-                        .h(px(32.))
-                        .rounded(px(2.))
-                        .bg(active_bar_color),
-                );
+                .child(active_bar());
             if let Some(frame) = frame {
                 return indicator.top(px(frame.card_top)).into_any_element();
             }
             indicator
                 .with_spring(
                     "note-active-spring",
-                    SpringAnimation::new(SpringConfig::new(420.0, 38.0, 1.0))
+                    SpringAnimation::new(super::helpers::selection_spring())
                         .to(px(to_y))
                         .with_epsilon(0.25),
                     |el, y| el.top(y),
@@ -342,6 +362,7 @@ impl MyNoteApp {
             .filter_map(|(idx, n)| {
                 let id = n.id.clone();
                 let is_active = active_id.as_deref() == Some(n.id.as_str());
+                let selected = is_active || self.batch.ids.contains(&n.id);
                 let is_just_created = self.last_created_id.as_deref() == Some(n.id.as_str());
 
                 let ctx_id = n.id.clone();
@@ -369,16 +390,31 @@ impl MyNoteApp {
                     .items_center()
                     .rounded(px(8.))
                     .overflow_hidden()
-                    .when(recent && is_active, |row| row.bg(t::bg3()))
-                    .when(self.batch.ids.contains(&n.id), |row| {
-                        row.bg(t::amber_bg()).border_1().border_color(t::amber())
+                    .list_feedback(selected)
+                    .when(recent && is_active, |row| {
+                        row.relative().bg(t::list_selected()).child(
+                            active_bar()
+                                .absolute()
+                                .left(px(5.))
+                                .top(px((CARD_HEIGHT - 32.) / 2.)),
+                        )
                     })
-                    .when(!is_active, |s| s.hover(|h| h.bg(t::hover_subtle())))
-                    .pressable()
+                    .when(self.batch.enabled, |row| {
+                        row.child(self.pick_box(self.batch.ids.contains(&n.id), idx))
+                    })
+                    .when(self.batch.ids.contains(&n.id), |row| {
+                        row.bg(t::list_selected())
+                            .border_1()
+                            .border_color(if trash { t::red() } else { t::amber() })
+                    })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
+                            if this.batch.enabled {
+                                this.note_batch_menu(&ctx_id, cx);
+                                return;
+                            }
                             this.open_context_menu(
                                 ContextMenuKind::Note {
                                     note_id: ctx_id.clone(),
@@ -423,6 +459,9 @@ impl MyNoteApp {
                         MouseButton::Middle,
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
+                            if this.batch.enabled {
+                                return;
+                            }
                             this.open_from_list(middle_id.clone(), true, window, cx);
                         }),
                     )
@@ -430,13 +469,15 @@ impl MyNoteApp {
                         cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                             this.close_context_menu(cx);
                             let modifiers = event.modifiers();
-                            if modifiers.shift
+                            if this.batch.enabled
+                                || modifiers.shift
                                 || (if cfg!(target_os = "macos") {
                                     modifiers.platform
                                 } else {
                                     modifiers.control
                                 })
                             {
+                                window.focus(&this.list_focus, cx);
                                 this.select_batch(id.clone(), modifiers.shift, cx);
                             } else {
                                 this.batch = Default::default();
@@ -479,7 +520,7 @@ impl MyNoteApp {
                                             })
                                             .xsmall()
                                             .text_color(if is_unlocked {
-                                                t::teal()
+                                                t::unlocked()
                                             } else {
                                                 t::amber()
                                             }),
@@ -492,7 +533,11 @@ impl MyNoteApp {
                                             .text_size(px(13.5))
                                             .line_height(px(20.))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(t::fg())
+                                            .text_color(if selected {
+                                                t::list_selected_text()
+                                            } else {
+                                                t::fg()
+                                            })
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
@@ -510,7 +555,11 @@ impl MyNoteApp {
                                     .text_size(px(12.))
                                     .line_height(px(18.))
                                     .text_color(if n.encrypted {
-                                        if is_unlocked { t::teal() } else { t::amber() }
+                                        if is_unlocked {
+                                            t::unlocked()
+                                        } else {
+                                            t::amber()
+                                        }
                                     } else if n.snippet.is_empty() {
                                         t::fg3()
                                     } else {
@@ -545,7 +594,11 @@ impl MyNoteApp {
                                             .min_w(px(0.))
                                             .text_size(px(11.))
                                             .line_height(px(16.))
-                                            .text_color(t::fg3())
+                                            .text_color(if selected {
+                                                t::list_selected_meta()
+                                            } else {
+                                                t::fg3()
+                                            })
                                             .child(visit.map_or_else(
                                                 || fmt_rel_time(n.updated),
                                                 |visit| fmt_rel_time(visit.time),
@@ -567,8 +620,8 @@ impl MyNoteApp {
                                                     div()
                                                         .px(px(5.))
                                                         .rounded(px(4.))
-                                                        .bg(t::violet_bg())
-                                                        .text_color(t::violet())
+                                                        .bg(t::teal_bg())
+                                                        .text_color(t::teal())
                                                         .text_size(px(10.))
                                                         .child("MCP"),
                                                 )
@@ -687,7 +740,7 @@ impl MyNoteApp {
             })
             .collect();
 
-        let items = if recent {
+        let items = if recent && self.list_sort() == super::list_sort::ListSort::Default {
             let mut grouped = Vec::new();
             let mut last_group = None;
             for (note, row) in list.iter().zip(items) {
@@ -721,6 +774,7 @@ impl MyNoteApp {
         let list_len = list.len();
         drop(list);
         self.note_list_follow = follow;
+        let reduce = cx.reduce_motion();
         let list_anim_id: SharedString = format!("list-view-{}", self.view_switch_seq).into();
 
         let query_str = self.search_input.read(cx).value().to_string();
@@ -729,6 +783,7 @@ impl MyNoteApp {
         let search_anim_id: SharedString = format!("search-focus-{}", self.search_focus_seq).into();
 
         v_flex()
+            .track_focus(&self.list_focus)
             .w(px(self.widths()[1]))
             .h_full()
             .flex_shrink_0()
@@ -741,207 +796,225 @@ impl MyNoteApp {
                     .p(px(14.))
                     .pb(px(10.))
                     .gap(px(10.))
+                    .when(self.batch.enabled || tasks, |panel| {
+                        panel.child(self.selection_header(cx))
+                    })
+                    .when(!self.batch.enabled && !tasks, |panel| {
+                        panel.child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(5.))
+                                .child(
+                                    h_flex()
+                                        .items_baseline()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .text_size(px(15.))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(t::fg())
+                                                .child(self.view_title()),
+                                        )
+                                        .when(self.widths()[1] >= 300., |row| {
+                                            row.child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(t::fg3())
+                                                    .child(count_label),
+                                            )
+                                        }),
+                                )
+                                .when(self.view == "api", |row| {
+                                    row.child(
+                                        div()
+                                            .id("review-proposals")
+                                            .pressable()
+                                            .text_size(px(12.))
+                                            .text_color(t::amber())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_reviews(0, cx)
+                                            }))
+                                            .child("审阅提案"),
+                                    )
+                                })
+                                .when(self.view == "recent", |row| {
+                                    row.child(
+                                        h_flex()
+                                            .gap(px(10.))
+                                            .text_size(px(11.5))
+                                            .text_color(t::fg2())
+                                            .child(
+                                                div()
+                                                    .id("toggle-recent")
+                                                    .pressable()
+                                                    .hover(|hover| hover.text_color(t::amber()))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.workspace.paused =
+                                                            !this.workspace.paused;
+                                                        this.show_toast(
+                                                            if this.workspace.paused {
+                                                                "已暂停访问记录"
+                                                            } else {
+                                                                "已恢复访问记录"
+                                                            },
+                                                            false,
+                                                            cx,
+                                                        );
+                                                        this.checkpoint_workspace(true, cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(if self.workspace.paused {
+                                                        "恢复记录"
+                                                    } else {
+                                                        "暂停记录"
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("clear-recent")
+                                                    .pressable()
+                                                    .hover(|hover| hover.text_color(t::red()))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.workspace.recent.clear();
+                                                        this.show_toast(
+                                                            "已清空最近访问",
+                                                            false,
+                                                            cx,
+                                                        );
+                                                        this.checkpoint_workspace(true, cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .child("清空"),
+                                            ),
+                                    )
+                                })
+                                .when(self.is_trash_view() && !self.trash_notes.is_empty(), |s| {
+                                    s.child(
+                                        div()
+                                            .id("btn-empty-trash")
+                                            .px(px(8.))
+                                            .py(px(3.))
+                                            .rounded(px(6.))
+                                            .bg(t::red_bg())
+                                            .text_size(px(11.5))
+                                            .text_color(t::red())
+                                            .hover(|h| h.bg(t::red_bg_hover()))
+                                            .active(|a| a.bg(t::red()).text_color(t::fg()))
+                                            .pressable()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.request_empty_trash(cx);
+                                            }))
+                                            .child("清空"),
+                                    )
+                                }),
+                        )
+                    })
                     .child(
                         h_flex()
+                            .w_full()
                             .items_center()
-                            .justify_between()
+                            .gap(px(6.))
                             .child(
                                 h_flex()
-                                    .items_baseline()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_size(px(15.))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(t::fg())
-                                            .child(self.view_title()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(t::fg3())
-                                            .child(count_label),
-                                    ),
-                            )
-                            .when(self.view == "api", |row| {
-                                row.child(
-                                    div()
-                                        .id("review-proposals")
-                                        .pressable()
-                                        .text_size(px(12.))
-                                        .text_color(t::amber())
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.open_reviews(0, cx)),
-                                        )
-                                        .child("审阅提案"),
-                                )
-                            })
-                            .when(self.view == "recent", |row| {
-                                row.child(
-                                    h_flex()
-                                        .gap(px(10.))
-                                        .text_size(px(11.5))
-                                        .text_color(t::fg2())
-                                        .child(
-                                            div()
-                                                .id("toggle-recent")
-                                                .pressable()
-                                                .hover(|hover| hover.text_color(t::amber()))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.workspace.paused = !this.workspace.paused;
-                                                    this.show_toast(
-                                                        if this.workspace.paused {
-                                                            "已暂停访问记录"
-                                                        } else {
-                                                            "已恢复访问记录"
-                                                        },
-                                                        false,
-                                                        cx,
-                                                    );
-                                                    this.checkpoint_workspace(true, cx);
-                                                    cx.notify();
-                                                }))
-                                                .child(if self.workspace.paused {
-                                                    "恢复记录"
-                                                } else {
-                                                    "暂停记录"
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("clear-recent")
-                                                .pressable()
-                                                .hover(|hover| hover.text_color(t::red()))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.workspace.recent.clear();
-                                                    this.show_toast("已清空最近访问", false, cx);
-                                                    this.checkpoint_workspace(true, cx);
-                                                    cx.notify();
-                                                }))
-                                                .child("清空"),
-                                        ),
-                                )
-                            })
-                            .when(self.is_trash_view() && !self.trash_notes.is_empty(), |s| {
-                                s.child(
-                                    div()
-                                        .id("btn-empty-trash")
-                                        .px(px(8.))
-                                        .py(px(3.))
-                                        .rounded(px(6.))
-                                        .bg(t::red_bg())
-                                        .text_size(px(11.5))
-                                        .text_color(t::red())
-                                        .hover(|h| h.bg(t::red_bg_hover()))
-                                        .active(|a| a.bg(t::red()).text_color(t::fg()))
-                                        .pressable()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.request_empty_trash(cx);
-                                        }))
-                                        .child("清空"),
-                                )
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .id("note-search-box")
-                            .w_full()
-                            .h(px(super::helpers::FIELD_HEIGHT))
-                            .flex_shrink_0()
-                            .px(px(10.))
-                            .gap(px(7.))
-                            .items_center()
-                            .rounded(px(10.))
-                            .bg(t::bg0())
-                            .border_1()
-                            .border_color(if has_query { t::line2() } else { t::line() })
-                            .when(!search_focused, |s| {
-                                s.hover(|h| h.bg(t::bg2()).border_color(t::line2()))
-                            })
-                            .when(search_focused, super::helpers::input_focus)
-                            .cursor_text()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.search_input.update(cx, |s, cx| s.focus(window, cx));
-                                }),
-                            )
-                            .child(
-                                Icon::new(IconName::Search)
-                                    .xsmall()
-                                    .flex_shrink_0()
-                                    .text_color(if search_focused || has_query {
-                                        t::amber()
-                                    } else {
-                                        t::fg3()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .relative()
+                                    .id("note-search-box")
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .child(
-                                        Input::new(&self.search_input)
-                                            .xsmall()
-                                            .appearance(false)
-                                            .bordered(false),
+                                    .h(px(super::helpers::FIELD_HEIGHT))
+                                    .px(px(10.))
+                                    .gap(px(7.))
+                                    .items_center()
+                                    .rounded(px(10.))
+                                    .bg(t::bg0())
+                                    .border_1()
+                                    .border_color(if has_query { t::line2() } else { t::line() })
+                                    .when(!search_focused, |s| {
+                                        s.hover(|h| h.bg(t::bg2()).border_color(t::line2()))
+                                    })
+                                    .when(search_focused, super::helpers::input_focus)
+                                    .cursor_text()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.search_input
+                                                .update(cx, |s, cx| s.focus(window, cx));
+                                        }),
                                     )
-                                    .children(self.caret_for(&self.search_input)),
-                            )
-                            .when(has_query, |row| {
-                                row.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded_full()
-                                        .bg(t::amber_bg())
-                                        .text_size(px(10.5))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(t::amber())
-                                        .child(format!("{}", list_len)),
-                                )
-                                .child(
-                                    div()
-                                        .id("btn-clear-search")
-                                        .size(px(18.))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(t::bg3())
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(11.5))
-                                        .text_color(t::fg2())
-                                        .hover(|h| h.bg(t::red_bg()).text_color(t::red()))
-                                        .active(|a| a.bg(t::red_bg_hover()))
-                                        .pressable()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.search_input.update(cx, |s, cx| {
-                                                    s.set_value("", window, cx);
-                                                    s.focus(window, cx);
-                                                });
-                                                cx.notify();
+                                    .child(
+                                        Icon::new(IconName::Search)
+                                            .xsmall()
+                                            .flex_shrink_0()
+                                            .text_color(if search_focused || has_query {
+                                                t::amber()
+                                            } else {
+                                                t::fg3()
                                             }),
+                                    )
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .child(
+                                                Input::new(&self.search_input)
+                                                    .xsmall()
+                                                    .appearance(false)
+                                                    .bordered(false),
+                                            )
+                                            .children(self.caret_for(&self.search_input)),
+                                    )
+                                    .when(has_query, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded_full()
+                                                .bg(t::amber_bg())
+                                                .text_size(px(10.5))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(t::amber())
+                                                .child(format!("{}", list_len)),
                                         )
-                                        .child("×"),
-                                )
-                            })
-                            .with_animation(
-                                search_anim_id,
-                                Animation::new(Duration::from_millis(180))
-                                    .with_easing(ease_out_cubic),
-                                |el, d| el.opacity(0.82 + 0.18 * d),
-                            ),
+                                        .child(
+                                            div()
+                                                .id("btn-clear-search")
+                                                .size(px(18.))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(t::bg3())
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(11.5))
+                                                .text_color(t::fg2())
+                                                .hover(|h| h.bg(t::red_bg()).text_color(t::red()))
+                                                .active(|a| a.bg(t::red_bg_hover()))
+                                                .pressable()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.search_input.update(cx, |s, cx| {
+                                                            s.set_value("", window, cx);
+                                                            s.focus(window, cx);
+                                                        });
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("×"),
+                                        )
+                                    })
+                                    .with_animation(
+                                        search_anim_id,
+                                        Animation::new(Duration::from_millis(180))
+                                            .with_easing(ease_out_cubic),
+                                        |el, d| el.opacity(0.82 + 0.18 * d),
+                                    ),
+                            )
+                            .child(self.sort_button(cx)),
                     ),
             )
-            .when(!self.batch.ids.is_empty(), |panel| {
-                panel.child(self.batch_bar(cx))
-            })
             .when(tasks, |panel| panel.child(self.task_panel(cx)))
             .when(!tasks, |panel| {
                 panel.child(
@@ -983,7 +1056,16 @@ impl MyNoteApp {
                                                     .text_color(t::fg3())
                                                     .text_size(px(12.5))
                                                     .child(if self.catalog_job.is_some() {
-                                                        "正在读取笔记…"
+                                                        if self
+                                                            .catalog_started
+                                                            .elapsed()
+                                                            .as_millis()
+                                                            > 300
+                                                        {
+                                                            "正在读取笔记…"
+                                                        } else {
+                                                            ""
+                                                        }
                                                     } else {
                                                         "这里还没有笔记"
                                                     })
@@ -1022,19 +1104,49 @@ impl MyNoteApp {
                                             list_anim_id,
                                             Animation::new(Duration::from_millis(180))
                                                 .with_easing(ease_out_cubic),
-                                            |el, d| el.opacity(0.35 + 0.65 * d),
+                                            move |el, d| {
+                                                el.opacity(if reduce {
+                                                    1.
+                                                } else {
+                                                    0.35 + 0.65 * d
+                                                })
+                                            },
                                         ),
                                 ),
                         )
                         .vertical_scrollbar(&self.note_list_follow.scroll),
                 )
             })
+            .when(self.batch.enabled, |panel| panel.child(self.batch_bar(cx)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trash_overrides_source_and_daily_colors() {
+        let folder = "每日笔记/2026/12";
+        let date = "2026-12-15";
+        for source in ["api", "mcp"] {
+            assert_eq!(note_accent(false, source, folder, date), t::teal());
+            assert_eq!(note_accent(true, source, folder, date), t::red());
+        }
+        assert_eq!(note_accent(true, "user", folder, date), t::red());
+        assert_eq!(
+            note_accent(false, "user", folder, date),
+            gpui::Hsla::from(gpui::rgb(0x77b8f5))
+        );
+        for (path, title) in [
+            ("模板", date),
+            ("工作", date),
+            (folder, "2026-12-32"),
+            (folder, "2026-11-15"),
+        ] {
+            assert_eq!(note_accent(false, "user", path, title), t::amber());
+        }
+    }
 
     #[test]
     fn edited_card_stays_in_view_on_the_way_to_the_top() {

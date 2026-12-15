@@ -8,13 +8,21 @@ use crate::theme as t;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnimationExt, AnyElement, AppContext as _, Context, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Render, SpringAnimation, SpringConfig,
+    MouseButton, MouseDownEvent, ParentElement, Render, SpringAnimation,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
+
+fn navigation_accent(view: &str) -> gpui::Hsla {
+    match view {
+        "api" => t::teal(),
+        "trash" => t::red(),
+        _ => t::amber(),
+    }
+}
 
 const FOLDER_DURATION: Duration = Duration::from_millis(220);
 
@@ -114,6 +122,9 @@ impl MyNoteApp {
         if self.folder_tree.advance(now, cx.reduce_motion()) {
             window.request_animation_frame();
         }
+        let compact_footer = self.widths()[0] < 210.;
+        let (sync_label, sync_dot) =
+            super::security::sync_indicator(&self.guard.status, cx.reduce_motion());
         let total = self.notes.len();
         let pinned = self.notes.iter().filter(|n| n.pinned).count();
         let api_cnt = self
@@ -129,15 +140,21 @@ impl MyNoteApp {
                        icon: IconName,
                        count: usize,
                        active: bool,
-                       accent_teal: bool,
                        cx: &mut Context<Self>| {
             let icon_color = if active {
-                if accent_teal { t::teal() } else { t::amber() }
+                navigation_accent(view_key)
             } else {
                 t::fg3()
             };
             h_flex()
                 .id(id)
+                .when(view_key == "tasks", |s| {
+                    let hint = format!("未完成 {count} 项，逾期 {} 项", self.todos.late);
+                    s.tooltip(move |_, cx| {
+                        cx.new(|_| super::tab_view::TabBadge(0, hint.clone()))
+                            .into()
+                    })
+                })
                 .h(px(32.))
                 .flex_shrink_0()
                 .pl(px(14.))
@@ -145,19 +162,16 @@ impl MyNoteApp {
                 .gap(px(8.))
                 .items_center()
                 .rounded(px(7.))
-                .when(active, |s| s.text_color(t::fg()))
-                .when(!active, |s| {
-                    s.text_color(t::fg2())
-                        .hover(|h| h.bg(t::hover_subtle()).text_color(t::fg()))
-                })
-                .pressable()
+                .when(active, |s| s.text_color(t::list_selected_text()))
+                .when(!active, |s| s.text_color(t::fg2()))
+                .list_feedback(active)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.flush_save_sync(cx);
                     if this.saving {
                         return;
                     }
                     if view_key == "tasks" {
-                        this.open_recent(window, cx);
+                        this.open_tasks(window, cx);
                         this.view = "tasks".into();
                         return;
                     }
@@ -195,7 +209,13 @@ impl MyNoteApp {
                     s.child(
                         div()
                             .text_size(px(11.5))
-                            .text_color(t::fg3())
+                            .text_color(if view_key == "tasks" && self.todos.late > 0 {
+                                t::red()
+                            } else if active {
+                                t::list_selected_count()
+                            } else {
+                                t::fg3()
+                            })
                             .child(count.to_string()),
                     )
                 })
@@ -211,47 +231,46 @@ impl MyNoteApp {
             })
             .collect();
 
-        let active_sidebar_target: Option<(f32, bool)> = match self.view.as_str() {
-            "recent" => Some((0., false)),
-            "all" => Some((34., false)),
-            "pinned" => Some((68., false)),
-            "tasks" => Some((102., false)),
-            "api" => Some((136., true)),
-            "trash" => Some((170., false)),
+        let active_sidebar_target: Option<f32> = match self.view.as_str() {
+            "recent" => Some(0.),
+            "all" => Some(34.),
+            "pinned" => Some(68.),
+            "tasks" => Some(102.),
+            "api" => Some(136.),
+            "trash" => Some(170.),
             v if v.starts_with("f:") => {
                 let target_path = &v[2..];
                 visible_folders
                     .iter()
                     .position(|(f, _)| f.path == target_path)
-                    .map(|vis_idx| (246.0 + (vis_idx as f32) * 34.0, false))
+                    .map(|vis_idx| 246.0 + (vis_idx as f32) * 34.0)
             }
             _ => None,
         };
 
-        let sidebar_spring_pill: Option<AnyElement> =
-            active_sidebar_target.map(|(target_y, is_teal)| {
-                let target_y = target_y + 34.;
-                let bar_color = if is_teal { t::teal() } else { t::amber() };
-                div()
-                    .absolute()
-                    .left(px(10.))
-                    .right(px(16.))
-                    .h(px(32.))
-                    .pl(px(5.))
-                    .rounded(px(7.))
-                    .bg(t::bg2())
-                    .flex()
-                    .items_center()
-                    .child(div().w(px(2.5)).h(px(16.)).rounded(px(2.)).bg(bar_color))
-                    .with_spring(
-                        "sidebar-active-spring",
-                        SpringAnimation::new(SpringConfig::new(420.0, 38.0, 1.0))
-                            .to(px(target_y))
-                            .with_epsilon(0.25),
-                        |el, y| el.top(y),
-                    )
-                    .into_any_element()
-            });
+        let sidebar_spring_pill: Option<AnyElement> = active_sidebar_target.map(|target_y| {
+            let target_y = target_y + 34.;
+            let bar_color = navigation_accent(&self.view);
+            div()
+                .absolute()
+                .left(px(10.))
+                .right(px(16.))
+                .h(px(32.))
+                .pl(px(5.))
+                .rounded(px(7.))
+                .bg(t::list_selected())
+                .flex()
+                .items_center()
+                .child(div().w(px(2.5)).h(px(16.)).rounded(px(2.)).bg(bar_color))
+                .with_spring(
+                    "sidebar-active-spring",
+                    SpringAnimation::new(super::helpers::selection_spring())
+                        .to(px(target_y))
+                        .with_epsilon(0.25),
+                    |el, y| el.top(y),
+                )
+                .into_any_element()
+        });
 
         let folder_rows: Vec<AnyElement> = visible_folders
             .iter()
@@ -285,12 +304,9 @@ impl MyNoteApp {
                     .rounded(px(7.))
                     .border_t_2()
                     .border_color(gpui::transparent_black())
-                    .when(active, |s| s.text_color(t::fg()))
-                    .when(!active, |s| {
-                        s.text_color(t::fg2())
-                            .hover(|h| h.bg(t::hover_subtle()).text_color(t::fg()))
-                    })
-                    .pressable()
+                    .when(active, |s| s.text_color(t::list_selected_text()))
+                    .when(!active, |s| s.text_color(t::fg2()))
+                    .list_feedback(active)
                     .on_drag(
                         DragFolder {
                             path: f.path.clone(),
@@ -402,7 +418,11 @@ impl MyNoteApp {
                         s.child(
                             div()
                                 .text_size(px(11.5))
-                                .text_color(t::fg3())
+                                .text_color(if active {
+                                    t::list_selected_count()
+                                } else {
+                                    t::fg3()
+                                })
                                 .child(f.note_count.to_string()),
                         )
                     })
@@ -549,7 +569,6 @@ impl MyNoteApp {
                                 IconName::File,
                                 0,
                                 false,
-                                false,
                                 cx,
                             ))
                             .child(nav_row(
@@ -559,7 +578,6 @@ impl MyNoteApp {
                                 IconName::File,
                                 self.workspace.recent.len(),
                                 self.view == "recent",
-                                false,
                                 cx,
                             ))
                             .child(nav_row(
@@ -569,7 +587,6 @@ impl MyNoteApp {
                                 IconName::File,
                                 total,
                                 self.view == "all",
-                                false,
                                 cx,
                             ))
                             .child(nav_row(
@@ -579,7 +596,6 @@ impl MyNoteApp {
                                 IconName::Star,
                                 pinned,
                                 self.view == "pinned",
-                                false,
                                 cx,
                             ))
                             .child(nav_row(
@@ -587,14 +603,8 @@ impl MyNoteApp {
                                 "tasks",
                                 "待办事项",
                                 IconName::File,
-                                self.search
-                                    .knowledge
-                                    .values()
-                                    .flat_map(|doc| &doc.tasks)
-                                    .filter(|task| !task.checked)
-                                    .count(),
+                                self.todos.pending,
                                 self.view == "tasks",
-                                false,
                                 cx,
                             ))
                             .child(nav_row(
@@ -604,7 +614,6 @@ impl MyNoteApp {
                                 IconName::Bot,
                                 api_cnt,
                                 self.view == "api",
-                                true,
                                 cx,
                             ))
                             .child(nav_row(
@@ -614,7 +623,6 @@ impl MyNoteApp {
                                 IconName::Delete,
                                 trash_cnt,
                                 self.view == "trash",
-                                false,
                                 cx,
                             ))
                             .child(
@@ -709,13 +717,13 @@ impl MyNoteApp {
             .child(
                 h_flex()
                     .flex_shrink_0()
-                    .mx(px(10.))
+                    .mx(px(if compact_footer { 4. } else { 10. }))
                     .mb(px(10.))
                     .mt(px(6.))
                     .pt(px(8.))
                     .border_t_1()
                     .border_color(t::line())
-                    .gap(px(4.))
+                    .gap(px(if compact_footer { 2. } else { 4. }))
                     .items_center()
                     .child(
                         h_flex()
@@ -728,16 +736,9 @@ impl MyNoteApp {
                             }))
                             .flex_1()
                             .h(px(30.))
-                            .px(px(8.))
-                            .gap(px(8.))
+                            .px(px(if compact_footer { 2. } else { 8. }))
+                            .whitespace_nowrap()
                             .items_center()
-                            .child(div().w(px(7.)).h(px(7.)).rounded(px(99.)).bg(
-                                if self.backend.updates.lock().unwrap().available.is_some() {
-                                    t::amber()
-                                } else {
-                                    t::teal()
-                                },
-                            ))
                             .child(
                                 div()
                                     .text_size(px(11.5))
@@ -770,7 +771,7 @@ impl MyNoteApp {
                         h_flex()
                             .id("sync-link")
                             .h(px(30.))
-                            .px(px(6.))
+                            .px(px(if compact_footer { 2. } else { 6. }))
                             .rounded(px(7.))
                             .text_size(px(11.5))
                             .text_color(if self.guard.status.starts_with("同步失败") {
@@ -783,12 +784,16 @@ impl MyNoteApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_settings(SettingsTab::Account, cx)
                             }))
-                            .child(self.guard.short_status()),
+                            .items_center()
+                            .gap(px(if compact_footer { 4. } else { 6. }))
+                            .whitespace_nowrap()
+                            .child(sync_dot)
+                            .child(sync_label),
                     )
                     .child(
                         div()
                             .id("btn-settings")
-                            .w(px(30.))
+                            .w(px(if compact_footer { 24. } else { 30. }))
                             .h(px(30.))
                             .flex()
                             .items_center()

@@ -130,6 +130,11 @@ pub fn prepare(mut tree: Tree, cfg: &BackupConfig, keys: &KeyManager) -> Result<
                 && !p.starts_with(".trash/")
                 && !p.starts_with("assets/")
                 && p.to_ascii_lowercase().ends_with(".md")
+                && !crate::todos::reserved(p)
+                && !data
+                    .as_deref()
+                    .and_then(|d| std::str::from_utf8(d).ok())
+                    .is_some_and(crate::todos::marked)
         })
         .count();
     let file_count = tree.values().filter(|v| v.is_some()).count();

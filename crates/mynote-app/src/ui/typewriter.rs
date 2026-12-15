@@ -71,6 +71,8 @@ impl MyNoteApp {
     }
 
     pub(super) fn manual_scroll(&mut self, cx: &mut Context<Self>) {
+        self.todos.glide = None;
+        self.todos.jump = None;
         let follow = &mut self.tab_ui.typing;
         follow.interrupt();
         if follow.inset > 0. {

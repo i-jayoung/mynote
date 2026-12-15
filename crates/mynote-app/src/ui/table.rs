@@ -303,8 +303,8 @@ impl MyNoteApp {
             .id("table-grid")
             .flex_1()
             .min_h(px(0.))
-            .pr(px(12.))
-            .pb(px(12.))
+            .pr(px(super::SCROLL_GUTTER))
+            .pb(px(super::SCROLL_GUTTER))
             .overflow_scrollbar()
             .gap(px(3.));
         let grid_width = table

@@ -5,13 +5,13 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 fn safe_markdown(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) &&
+    !crate::todos::reserved(&path.to_string_lossy()) && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) &&
         path.components().all(|segment| matches!(segment, Component::Normal(name)
             if !name.to_string_lossy().starts_with('.') && !matches!(name.to_str(), Some("assets"|"node_modules"|"__pycache__"))))
 }
 
 impl Vault {
-    fn location_db(&self) -> Result<Connection> {
+    pub(crate) fn location_db(&self) -> Result<Connection> {
         anyhow::ensure!(!self.secure(), "安全库仅使用内存索引");
         let dir = self.data_dir()?;
         std::fs::create_dir_all(&dir)?;
@@ -19,7 +19,8 @@ impl Vault {
         let _ = db.busy_timeout(std::time::Duration::from_millis(500));
         let _ = db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
         db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS paths(id TEXT PRIMARY KEY, path TEXT NOT NULL);
+            "CREATE TABLE IF NOT EXISTS stamps_v1(path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, digest INTEGER, id TEXT);
+            CREATE TABLE IF NOT EXISTS paths(id TEXT PRIMARY KEY, path TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS catalog(id TEXT PRIMARY KEY, summary BLOB NOT NULL);",
         )?;
         Ok(db)
@@ -43,15 +44,47 @@ impl Vault {
     }
 
     pub fn cached_catalog(&self) -> Result<Vec<NoteSummary>> {
+        match self.read_catalog() {
+            Ok(rows) => Ok(rows),
+            Err(e) => {
+                // Rebuild only a proven corrupt disposable database. A busy or
+                // read-only database is left alone.
+                if !self.secure()
+                    && e.downcast_ref::<rusqlite::Error>()
+                        .and_then(|e| e.sqlite_error_code())
+                        .is_some_and(|code| {
+                            matches!(
+                                code,
+                                rusqlite::ErrorCode::DatabaseCorrupt
+                                    | rusqlite::ErrorCode::NotADatabase
+                            )
+                        })
+                {
+                    let dir = self.data_dir()?;
+                    let suffix = crate::key_manager::id();
+                    for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
+                        let src = dir.join(name);
+                        if src.try_exists()? {
+                            std::fs::rename(&src, dir.join(format!("{name}.{suffix}.damaged")))?;
+                        }
+                    }
+                    return self.read_catalog();
+                }
+                Err(e)
+            }
+        }
+    }
+    fn read_catalog(&self) -> Result<Vec<NoteSummary>> {
         let db = self.location_db()?;
         let mut query = db.prepare("SELECT summary FROM catalog")?;
         let mut rows = query.query([])?;
         let mut notes = Vec::new();
         while let Some(row) = rows.next()? {
             let note: NoteSummary = serde_json::from_slice(row.get_ref(0)?.as_blob()?)?;
-            if Path::new(&note.file_path)
-                .strip_prefix(&self.root)
-                .is_ok_and(safe_markdown)
+            if note.id != "mynote_todos_store"
+                && Path::new(&note.file_path)
+                    .strip_prefix(&self.root)
+                    .is_ok_and(safe_markdown)
             {
                 notes.push(note);
             }

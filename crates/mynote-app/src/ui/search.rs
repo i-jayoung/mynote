@@ -3,119 +3,150 @@ use mynote_core::knowledge::Document;
 pub(super) use mynote_core::knowledge::locate;
 use std::collections::HashMap;
 
+use super::workspace::Workspace;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 pub(super) struct Catalog {
-    root: std::path::PathBuf,
     pub notes: Vec<mynote_core::NoteSummary>,
     pub index: Index,
     pub folders: Vec<mynote_core::FolderInfo>,
     pub trash: Vec<mynote_core::NoteSummary>,
-    /// True when the startup thread already completed a full scan (cold cache fallback),
-    /// allowing `MyNoteApp` to skip the redundant post-window `start_catalog` scan.
-    pub full_ready: bool,
+    pub tags: Vec<mynote_core::TagInfo>,
+    pub complete: bool,
 }
-
-impl Catalog {
-    fn load(backend: &super::AppBackend, allow_cold_scan: bool) -> Option<Self> {
-        let root = {
-            let vault = backend.vault.read().ok()?;
-            if vault.secure() {
-                return None;
-            }
-            vault.root().to_owned()
-        };
-        if let Ok(vault) = backend.vault.read()
-            && vault.root() == root
-            && !vault.secure()
-            && let Ok(notes) = vault.cached_catalog()
-            && !notes.is_empty()
-        {
-            drop(vault);
-            let mut index = Index::default();
-            for note in &notes {
-                index.add_metadata(note);
-            }
-            return Some(Self {
-                root,
-                notes,
-                index,
-                folders: Vec::new(),
-                trash: Vec::new(),
-                full_ready: false,
-            });
-        }
-        if !allow_cold_scan {
-            return None;
-        }
-        // Cold start (first open or empty index.sqlite): scan immediately on the startup thread
-        // while GPUI initializes GPU/fonts so normal vaults display all notes on frame 1 without
-        // ever flashing "正在索引… / 正在读取笔记…".
-        let vault = mynote_core::Vault::open_existing_plain(root.clone()).ok()?;
-        let mut index = Index::default();
-        let notes = vault
-            .list_with_visitor(&mynote_core::SearchFilter::default(), |note| {
-                index.update(note)
-            })
-            .ok()?;
-        let folders = vault.list_folders().unwrap_or_default();
-        let trash = vault.list_trash().unwrap_or_default();
-        Some(Self {
-            root,
-            notes,
-            index,
-            folders,
-            trash,
-            full_ready: true,
-        })
-    }
+pub(super) enum Stage {
+    Session(Box<anyhow::Result<Option<Workspace>>>),
+    Data(Box<Catalog>),
+    Failed,
 }
-
-/// Read the disposable catalog (or complete a cold scan for small/medium vaults)
-/// while the application initializes the GPU and fonts.
 #[derive(Default)]
-pub(crate) struct StartupCatalog(Option<std::thread::JoinHandle<Option<Catalog>>>);
-
+pub(crate) struct StartupCatalog(pub(super) Option<(std::path::PathBuf, UnboundedReceiver<Stage>)>);
 impl StartupCatalog {
     pub(crate) fn start(backend: &std::sync::Arc<super::AppBackend>) -> Self {
-        if backend.config.read().unwrap().secure {
+        let root = backend.config.read().unwrap().vault_path.clone();
+        let path = root.clone();
+        let backend = backend.clone();
+        let (tx, rx) = unbounded_channel();
+        let job = std::thread::Builder::new()
+            .name("catalog".into())
+            .spawn(move || {
+                let run = || -> anyhow::Result<()> {
+                    let guard = backend
+                        .vault
+                        .read()
+                        .map_err(|_| anyhow::anyhow!("笔记库不可用"))?;
+                    if guard.locked() || guard.root() != path {
+                        return Ok(());
+                    }
+                    let v = &*guard;
+                    let workspace = Workspace::load(v);
+                    let last = workspace
+                        .as_ref()
+                        .ok()
+                        .and_then(Option::as_ref)
+                        .and_then(Workspace::id)
+                        .map(str::to_owned);
+                    if tx.send(Stage::Session(Box::new(workspace))).is_err() {
+                        return Ok(());
+                    }
+                    let mut notes = if v.secure() {
+                        vec![]
+                    } else {
+                        v.cached_catalog().unwrap_or_default()
+                    };
+                    let warm = !notes.is_empty();
+                    if warm {
+                        let mut index = Index::default();
+                        for n in &notes {
+                            index.add_metadata(n);
+                        }
+                        let active = last
+                            .as_deref()
+                            .or_else(|| notes.first().map(|n| n.id.as_str()));
+                        if let Some(n) = active.and_then(|id| v.known_note(id)) {
+                            index.update(&n)
+                        }
+                        if tx
+                            .send(Stage::Data(Box::new(Catalog {
+                                notes: std::mem::take(&mut notes),
+                                index,
+                                folders: vec![],
+                                tags: vec![],
+                                trash: vec![],
+                                complete: false,
+                            })))
+                            .is_err()
+                        {
+                            return Ok(());
+                        }
+                    }
+                    let mut index = Index::default();
+                    let folders = v.visit_catalog(|note| {
+                        if tx.is_closed() {
+                            return false;
+                        }
+                        notes.push(note.into());
+                        index.update(note);
+                        if !warm && notes.len() == 48 {
+                            let mut batch = Index::default();
+                            for row in &notes {
+                                if let Some(n) = index.cached(&row.id) {
+                                    batch.update(n)
+                                }
+                            }
+                            return tx
+                                .send(Stage::Data(Box::new(Catalog {
+                                    notes: notes.clone(),
+                                    index: batch,
+                                    folders: vec![],
+                                    tags: vec![],
+                                    trash: vec![],
+                                    complete: false,
+                                })))
+                                .is_ok();
+                        }
+                        true
+                    })?;
+                    if tx.is_closed() {
+                        return Ok(());
+                    }
+                    notes.sort_by_key(|n| std::cmp::Reverse((n.pinned, n.updated)));
+                    let tags = mynote_core::Vault::count_tags(
+                        notes.iter().flat_map(|n| n.tags.iter().cloned()),
+                    );
+                    let cache = (!v.secure()).then(|| notes.clone());
+                    let data = Catalog {
+                        notes,
+                        index,
+                        folders,
+                        trash: v.list_trash()?,
+                        tags,
+                        complete: true,
+                    };
+                    if tx.send(Stage::Data(Box::new(data))).is_ok()
+                        && let Some(cache) = cache
+                    {
+                        let _ = v.index_catalog(&cache);
+                    }
+                    Ok(())
+                };
+                if run().is_err() {
+                    let _ = tx.send(Stage::Failed);
+                }
+            });
+        if job.is_err() {
             return Self::default();
         }
-        let backend = backend.clone();
-        Self(
-            std::thread::Builder::new()
-                .name("catalog".into())
-                .spawn(move || Catalog::load(&backend, true))
-                .ok(),
-        )
-    }
-
-    pub(super) fn take(
-        self,
-        backend: &super::AppBackend,
-        root: &std::path::Path,
-    ) -> Option<Catalog> {
-        let catalog = match self.0 {
-            Some(task) => {
-                // Wait briefly (up to 60ms) if the startup thread is nearly done;
-                // never block window creation on huge 10k-note cold vaults.
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(60);
-                while !task.is_finished() && std::time::Instant::now() < deadline {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-                if task.is_finished() {
-                    task.join().ok().flatten()
-                } else {
-                    None
-                }
-            }
-            None => Catalog::load(backend, false),
-        }?;
-        (catalog.root == root && backend.vault.read().ok()?.root() == root).then_some(catalog)
+        Self(Some((root, rx)))
     }
 }
 
 #[derive(Default)]
 pub(super) struct Index {
-    documents: HashMap<String, (String, String, String)>,
+    documents: HashMap<String, (String, String, Option<std::sync::Arc<Note>>)>,
+    pub revision: u64,
+    pending: usize,
+    due: std::collections::BTreeMap<chrono::NaiveDate, usize>,
+    pending_dates: HashMap<String, Vec<Option<chrono::NaiveDate>>>,
     pub knowledge: HashMap<String, Document>,
     pub relations: std::cell::RefCell<Option<super::knowledge::Relations>>,
 }
@@ -127,15 +158,51 @@ impl Index {
             (
                 format!("{}\n{}\n{}", note.title, note.folder, note.tags.join(" ")).to_lowercase(),
                 String::new(),
-                String::new(),
+                None,
             ),
         );
     }
 
+    fn track_dates(&mut self, id: &str, dates: Vec<Option<chrono::NaiveDate>>) {
+        if let Some(old) = self.pending_dates.remove(id) {
+            self.pending -= old.len();
+            for d in old.into_iter().flatten() {
+                if let Some(n) = self.due.get_mut(&d) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.due.remove(&d);
+                    }
+                }
+            }
+        }
+        if dates.is_empty() {
+            return;
+        }
+        self.pending += dates.len();
+        for d in dates.iter().flatten() {
+            *self.due.entry(*d).or_default() += 1
+        }
+        self.pending_dates.insert(id.to_string(), dates);
+    }
+    pub fn task_counts(&self, day: chrono::NaiveDate) -> (usize, usize) {
+        (self.pending, self.due.range(..day).map(|(_, n)| n).sum())
+    }
     pub fn update(&mut self, note: &Note) {
+        self.revision += 1;
         self.relations.get_mut().take();
-        self.knowledge
-            .insert(note.id.clone(), Document::parse(note));
+        let doc = Document::parse(note);
+        let dates = doc
+            .tasks
+            .iter()
+            .filter(|t| !t.checked)
+            .map(|t| {
+                mynote_core::todos::dates(&t.text)
+                    .next()
+                    .or_else(|| mynote_core::todos::valid_date(&note.title))
+            })
+            .collect();
+        self.track_dates(&note.id, dates);
+        self.knowledge.insert(note.id.clone(), doc);
         self.documents.insert(
             note.id.clone(),
             (
@@ -145,16 +212,13 @@ impl Index {
                 } else {
                     note.body.to_lowercase()
                 },
-                if note.encrypted {
-                    String::new()
-                } else {
-                    note.body.clone()
-                },
+                (!note.encrypted).then(|| std::sync::Arc::new(note.clone())),
             ),
         );
     }
 
     pub fn transfer(&mut self, id: &str, previous: &mut Self) {
+        self.track_dates(id, previous.pending_dates.remove(id).unwrap_or_default());
         if let Some(data) = previous.documents.remove(id) {
             self.documents.insert(id.into(), data);
         }
@@ -163,12 +227,14 @@ impl Index {
         }
     }
 
+    pub fn cached(&self, id: &str) -> Option<&Note> {
+        self.documents.get(id)?.2.as_deref()
+    }
     pub fn same_body(&self, left: &str, right: &str) -> bool {
-        self.documents
-            .get(left)
-            .zip(self.documents.get(right))
+        self.cached(left)
+            .zip(self.cached(right))
             .is_some_and(|(first, second)| {
-                !first.2.trim().is_empty() && first.2.trim() == second.2.trim()
+                !first.body.trim().is_empty() && first.body.trim() == second.body.trim()
             })
     }
 
@@ -184,7 +250,7 @@ impl Index {
         if query.is_empty() {
             return None;
         }
-        let body = &self.documents.get(id)?.2;
+        let body = &self.cached(id)?.body;
         Some(mynote_core::knowledge::snippet(body, locate(body, query)?))
     }
 }

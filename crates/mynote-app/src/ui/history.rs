@@ -302,7 +302,7 @@ impl MyNoteApp {
         };
         let mut versions = v_flex()
             .size_full()
-            .pr(px(12.))
+            .pr(px(super::SCROLL_GUTTER))
             .id("versions")
             .track_scroll(&history.list_scroll)
             .overflow_y_scroll()
@@ -344,7 +344,7 @@ impl MyNoteApp {
         let mut diff = v_flex()
             .id(("history-diff", history.selected))
             .size_full()
-            .pr(px(12.))
+            .pr(px(super::SCROLL_GUTTER))
             .track_scroll(&history.diff_scroll)
             .overflow_y_scroll()
             .gap(px(10.))

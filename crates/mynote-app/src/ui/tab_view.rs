@@ -198,7 +198,7 @@ impl MyNoteApp {
                     .items_center()
                     .pressable()
                     .border_b_2()
-                    .hover(|hover| hover.bg(t::bg3()))
+                    .hover(|hover| hover.bg(t::fg().opacity(0.05)))
                     .tooltip(move |_, cx| cx.new(|_| TabBadge(index, hint.clone())).into())
                     .on_drag(TabBadge(key, title.clone()), |data, _, _, cx| {
                         cx.new(|_| data.clone())
@@ -313,18 +313,8 @@ impl MyNoteApp {
                                 )
                             }),
                     )
-                    .with_spring(
-                        ("tab-selected", key),
-                        SpringAnimation::new(SpringConfig::new(1000., 62., 1.))
-                            .to(px(if active { 1. } else { 0. }))
-                            .with_epsilon(0.01),
-                        |row, value| {
-                            let p = f32::from(value).clamp(0., 1.);
-                            row.bg(t::bg1().blend(t::bg3().opacity(p)))
-                                .text_color(t::fg2().blend(t::fg().opacity(p)))
-                                .border_color(t::amber().opacity(p))
-                        },
-                    );
+                    .text_color(if active { t::fg() } else { t::fg2() })
+                    .border_color(gpui::transparent_black());
                 // Move only the painted contents, never the layout slot.
                 div()
                     .flex_shrink_0()
@@ -416,6 +406,30 @@ impl MyNoteApp {
                             cx.notify();
                         }
                     }))
+                    .when(
+                        !self.is_trash_view() && self.workspace.active < count,
+                        |strip| {
+                            let active = self.workspace.active;
+                            let last = edge(count - 1);
+                            strip.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .h_full()
+                                    .w(px(edge(active + 1) - edge(active)))
+                                    .bg(t::bg3())
+                                    .border_b_2()
+                                    .border_color(t::amber())
+                                    .with_spring(
+                                        "tab-selection",
+                                        SpringAnimation::new(super::helpers::selection_spring())
+                                            .to(px(edge(active)))
+                                            .with_epsilon(0.25),
+                                        move |el, x| el.left(px(f32::from(x).clamp(0., last))),
+                                    ),
+                            )
+                        },
+                    )
                     .when(before > 0., |strip| strip.child(spacer(before)))
                     .children(tabs)
                     .when(after > 0., |strip| strip.child(spacer(after)))
@@ -658,7 +672,7 @@ impl MyNoteApp {
                                 v_flex()
                                     .id("tabs-menu-scroll")
                                     .size_full()
-                                    .pr(px(9.))
+                                    .pr(px(super::SCROLL_GUTTER))
                                     .children(rows)
                                     .overflow_y_scrollbar(),
                             )

@@ -61,6 +61,8 @@ impl Visit {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Workspace {
+    pub list_sorts: HashMap<String, super::list_sort::ListSort>,
+    pub todo: super::todos::Position,
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub closed: Vec<Tab>,
@@ -80,6 +82,27 @@ fn push(stack: &mut Vec<String>, id: String) {
 }
 
 impl Workspace {
+    /// Preserve actions made while the previous session was being read.
+    pub fn merge_startup(&mut self, mut live: Self) {
+        if !live.tabs.is_empty() {
+            let open: HashSet<_> = live.tabs.iter().filter_map(|t| t.id.as_deref()).collect();
+            self.tabs
+                .retain(|t| !t.id.as_deref().is_some_and(|id| open.contains(id)));
+            if live.tabs.iter().any(|tab| tab.temporary) {
+                for tab in &mut self.tabs {
+                    tab.temporary = false;
+                }
+            }
+            self.active = self.tabs.len() + live.active.min(live.tabs.len() - 1);
+            self.tabs.append(&mut live.tabs);
+        }
+        for visit in live.recent.into_iter().rev() {
+            self.record(&visit.id, visit.time);
+        }
+        self.positions.extend(live.positions);
+        self.list_sorts.extend(live.list_sorts);
+    }
+
     pub fn id(&self) -> Option<&str> {
         self.tabs.get(self.active)?.id.as_deref()
     }
@@ -100,7 +123,11 @@ impl Workspace {
     }
 
     pub fn retain(&mut self, ids: &HashSet<&str>) {
-        let valid = |tab: &Tab| tab.id.as_deref().is_none_or(|id| ids.contains(id));
+        self.retain_notes(|id| ids.contains(id));
+    }
+
+    pub fn retain_notes(&mut self, keep: impl Fn(&str) -> bool) {
+        let valid = |tab: &Tab| tab.id.as_deref().is_none_or(&keep);
         let before = self
             .tabs
             .iter()
@@ -110,12 +137,12 @@ impl Workspace {
         self.tabs.retain(valid);
         self.closed.retain(valid);
         for tab in self.tabs.iter_mut().chain(&mut self.closed) {
-            tab.back.retain(|id| ids.contains(id.as_str()));
-            tab.forward.retain(|id| ids.contains(id.as_str()));
+            tab.back.retain(|id| keep(id));
+            tab.forward.retain(|id| keep(id));
         }
         self.active = before.min(self.tabs.len().saturating_sub(1));
-        self.recent.retain(|visit| ids.contains(visit.id.as_str()));
-        self.positions.retain(|id, _| ids.contains(id.as_str()));
+        self.recent.retain(|visit| keep(&visit.id));
+        self.positions.retain(|id, _| keep(id));
     }
 
     pub fn home(&mut self) {
@@ -371,6 +398,23 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_preserves_old_tabs_and_selection_before_catalog_completion() {
+        let mut saved = Workspace::default();
+        saved.open("unloaded", true);
+        saved.record("unloaded", 1);
+        let mut live = Workspace::default();
+        live.open("created", true);
+        live.home();
+        saved.merge_startup(live);
+        assert_eq!(saved.tabs.len(), 3);
+        assert_eq!(saved.active, 2);
+        saved.retain_notes(|id| id != "created");
+        assert_eq!(saved.tabs[0].id.as_deref(), Some("unloaded"));
+        assert_eq!(saved.recent[0].id, "unloaded");
+        assert_eq!(saved.active, 1);
+    }
 
     #[test]
     fn preview_promotes_without_duplicate_or_replacing_kept_tabs() {

@@ -408,6 +408,8 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
 
         let file_path = self.unique_md_path(&dir, &title)?;
         let fm = Frontmatter {
+            kind: None,
+            ignore_tasks: false,
             id: id.clone(),
             title: title.clone(),
             created: ms_to_iso(now),
@@ -426,6 +428,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         let rel_path = make_rel_path(&self.root, &file_path);
         self.remember_path(&id, &file_path);
         let note = Note {
+            ignore_tasks: false,
             id,
             title,
             folder,
@@ -530,10 +533,21 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         expected: Option<&Note>,
         source: &str,
     ) -> Result<Note> {
+        self.apply_with_ignore(id, input, expected, source, None)
+    }
+    pub(crate) fn apply_with_ignore(
+        &self,
+        id: &str,
+        input: UpdateNoteInput,
+        expected: Option<&Note>,
+        source: &str,
+        ignore: Option<bool>,
+    ) -> Result<Note> {
         let mut note = self.get_note(id)?;
         if let Some(base) = expected {
             anyhow::ensure!(
                 note.id == base.id
+                    && note.ignore_tasks == base.ignore_tasks
                     && note.title == base.title
                     && note.body == base.body
                     && note.encrypted == base.encrypted
@@ -563,6 +577,10 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             self.remember_revision(&note, source, None)?;
         }
 
+        if let Some(value) = ignore {
+            anyhow::ensure!(!note.encrypted && note.id == id, "无法修改受保护笔记");
+            note.ignore_tasks = value;
+        }
         Self::apply_fields(&mut note, input);
         note.updated = Utc::now().timestamp_millis();
 
@@ -594,6 +612,8 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         };
 
         let fm = Frontmatter {
+            kind: None,
+            ignore_tasks: note.ignore_tasks,
             id: note.id.clone(),
             title: note.title.clone(),
             created: ms_to_iso(note.created),
@@ -641,6 +661,8 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         note.updated = Utc::now().timestamp_millis();
 
         let fm = Frontmatter {
+            kind: None,
+            ignore_tasks: note.ignore_tasks,
             id: note.id.clone(),
             title: note.title.clone(),
             created: ms_to_iso(note.created),
@@ -787,6 +809,8 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         let ciphertext = encrypt_note_body(&plain_body, password)?;
         self.remember_verified_cipher(&note.id, &ciphertext, password);
         let fm = Frontmatter {
+            kind: None,
+            ignore_tasks: note.ignore_tasks,
             id: note.id.clone(),
             title: note.title.clone(),
             created: ms_to_iso(note.created),
@@ -833,6 +857,8 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         note.updated = Utc::now().timestamp_millis();
 
         let fm = Frontmatter {
+            kind: None,
+            ignore_tasks: note.ignore_tasks,
             id: note.id.clone(),
             title: note.title.clone(),
             created: ms_to_iso(note.created),
@@ -869,6 +895,8 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         note.updated = Utc::now().timestamp_millis();
 
         let fm = Frontmatter {
+            kind: None,
+            ignore_tasks: note.ignore_tasks,
             id: note.id.clone(),
             title: note.title.clone(),
             created: ms_to_iso(note.created),
@@ -1019,9 +1047,8 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
     }
 
     pub fn list_folders(&self) -> Result<Vec<FolderInfo>> {
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        let mut dirs: BTreeSet<String> = BTreeSet::new();
-
+        let mut dirs = BTreeSet::new();
+        let mut counts = BTreeMap::new();
         if self.secure() {
             for (p, dir) in self.virtual_paths()? {
                 if p.starts_with('.') || p == "assets" || p.starts_with("assets/") {
@@ -1029,7 +1056,12 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
                 }
                 if dir {
                     dirs.insert(p);
-                } else if p.to_lowercase().ends_with(".md") {
+                } else if p.to_ascii_lowercase().ends_with(".md")
+                    && !crate::todos::reserved(&p)
+                    && !self
+                        .bytes(&p)
+                        .is_ok_and(|raw| std::str::from_utf8(&raw).is_ok_and(crate::todos::marked))
+                {
                     *counts.entry(parent_folder(&p)).or_default() += 1;
                 }
             }
@@ -1038,30 +1070,38 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
                 .min_depth(1)
                 .into_iter()
                 .filter_entry(|e| !should_skip_walk_entry(e))
+                .flatten()
             {
-                let entry = match entry {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-                let rel = make_rel_path(&self.root, entry.path());
+                let path = entry.path();
+                let rel = make_rel_path(&self.root, path);
                 if entry.file_type().is_dir() {
                     dirs.insert(rel);
-                } else if entry.file_type().is_file()
-                    && entry
-                        .path()
+                    continue;
+                }
+                if entry.file_type().is_file()
+                    && path
                         .extension()
-                        .and_then(|s| s.to_str())
-                        .map(|s| s.eq_ignore_ascii_case("md"))
-                        .unwrap_or(false)
+                        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                    && !crate::todos::reserved(&rel)
                 {
-                    let folder = parent_folder(&rel);
-                    if !folder.is_empty() {
-                        dirs.insert(folder.clone());
-                        *counts.entry(folder).or_insert(0) += 1;
+                    use std::io::Read;
+                    let mut header = vec![];
+                    if let Ok(file) = fs::File::open(path) {
+                        let _ = file.take(8192).read_to_end(&mut header);
+                        if crate::todos::marked(&String::from_utf8_lossy(&header)) {
+                            continue;
+                        }
                     }
+                    *counts.entry(parent_folder(&rel)).or_default() += 1;
                 }
             }
         }
+        Self::folder_totals(dirs, counts)
+    }
+    fn folder_totals(
+        dirs: BTreeSet<String>,
+        counts: BTreeMap<String, usize>,
+    ) -> Result<Vec<FolderInfo>> {
         // Add each folder's direct count to its ancestors once. Scanning every
         // other folder per row made sidebar refresh quadratic in the folder count.
         let mut totals = BTreeMap::<&str, usize>::new();
@@ -1377,6 +1417,210 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         Err(anyhow!("无法生成唯一的附件文件名"))
     }
 
+    /// Stream plain notes without materializing a second full vault in memory.
+    pub fn visit_catalog(&self, mut visit: impl FnMut(&Note) -> bool) -> Result<Vec<FolderInfo>> {
+        let mut counts = BTreeMap::new();
+        let mut dirs = BTreeSet::new();
+        if self.secure() {
+            for (p, dir) in self.virtual_paths()? {
+                if dir && !p.starts_with('.') && p != "assets" && !p.starts_with("assets/") {
+                    dirs.insert(p);
+                }
+            }
+            for note in self.virtual_notes(false)? {
+                if !note.folder.is_empty() {
+                    *counts.entry(note.folder.clone()).or_default() += 1;
+                }
+                if !visit(&note) {
+                    break;
+                }
+            }
+            return Self::folder_totals(dirs, counts);
+        }
+        let mut paths = std::collections::HashMap::new();
+        let mut db = self.location_db().ok();
+        let mut cached = HashMap::new();
+        if let Some(db) = &db
+            && let Ok(mut stmt) = db.prepare(
+                "SELECT path,size,mtime,digest,summary FROM stamps_v1 JOIN catalog USING(id)",
+            )
+            && let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                ))
+            })
+        {
+            for (p, size, modified, digest, data) in rows.flatten() {
+                cached.insert(p, (size, modified, digest, data));
+            }
+        }
+        let mut stamps = Vec::new();
+        for entry in WalkDir::new(&self.root)
+            .min_depth(1)
+            .into_iter()
+            .filter_entry(|e| !should_skip_walk_entry(e))
+            .flatten()
+        {
+            if entry.file_type().is_dir() {
+                dirs.insert(make_rel_path(&self.root, entry.path()));
+                continue;
+            }
+            if !entry.file_type().is_file()
+                || !entry
+                    .path()
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            {
+                continue;
+            }
+            let path = entry.into_path();
+            let rel = make_rel_path(&self.root, &path);
+            if crate::todos::reserved(&rel) {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if meta.len() > MAX_NOTE_FILE_BYTES {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            if crate::todos::marked(&raw) {
+                continue;
+            }
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |t| t.as_nanos() as i64);
+            let size = meta.len() as i64;
+            // The catalog is published after the scan. A crash, cancellation or
+            // concurrent edit can leave the two tables at different revisions.
+            // Bind each stamp to both the file and the exact cached metadata.
+            let raw_hash = content_hash(raw.as_bytes());
+            let stamp_for = |data: &[u8]| {
+                use std::hash::{DefaultHasher, Hasher};
+                let mut h = DefaultHasher::new();
+                h.write_u64(raw_hash);
+                h.write(data);
+                h.finish() as i64
+            };
+            let hit = cached.remove(&rel).and_then(|(len, stamp, hash, data)| {
+                if size != len || modified != stamp || stamp_for(&data) != hash {
+                    return None;
+                }
+                let s = serde_json::from_slice::<NoteSummary>(&data).ok()?;
+                if s.rel_path != rel
+                    || s.file_path != path.to_string_lossy()
+                    || s.encrypted
+                    || s.id.starts_with("ext_")
+                {
+                    return None;
+                }
+                let body = crate::frontmatter::cached_body(&raw)?;
+                if is_encrypted_payload(&body) {
+                    return None;
+                }
+                Some((
+                    Note {
+                        id: s.id,
+                        title: s.title,
+                        folder: s.folder,
+                        body,
+                        pinned: s.pinned,
+                        ignore_tasks: s.ignore_tasks,
+                        encrypted: false,
+                        source: s.source,
+                        tags: s.tags,
+                        created: s.created,
+                        updated: s.updated,
+                        file_path: s.file_path,
+                        rel_path: s.rel_path,
+                    },
+                    hash,
+                ))
+            });
+            let (note, digest) = if let Some(hit) = hit {
+                hit
+            } else {
+                let mtime = modified / 1_000_000;
+                let ctime = meta
+                    .created()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(mtime, |t| t.as_millis() as i64);
+                let Ok(note) = self.decode_note(&path, &raw, ctime, mtime) else {
+                    continue;
+                };
+                let mut metadata = NoteSummary::from(&note);
+                metadata.snippet.clear();
+                (note, stamp_for(&serde_json::to_vec(&metadata)?))
+            };
+            if !visit(&note) {
+                return Ok(vec![]);
+            }
+            if !note.folder.is_empty() {
+                *counts.entry(note.folder.clone()).or_default() += 1;
+            }
+            paths.entry(note.id.clone()).or_insert(path);
+            stamps.push((rel, size, modified, digest, note.id))
+        }
+        self.refresh_paths(paths);
+        if let Some(db) = &mut db
+            && let Ok(tx) = db.transaction()
+        {
+            if let Ok(mut stmt) = tx.prepare(
+                "INSERT INTO stamps_v1 VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(path) DO UPDATE SET size=excluded.size,mtime=excluded.mtime,
+                 digest=excluded.digest,id=excluded.id
+                 WHERE digest!=excluded.digest OR mtime!=excluded.mtime OR id!=excluded.id",
+            ) {
+                for row in stamps {
+                    let _ = stmt.execute(row);
+                }
+            }
+            for p in cached.keys() {
+                let _ = tx.execute("DELETE FROM stamps_v1 WHERE path=?1", [p]);
+            }
+            let _ = tx.commit();
+        }
+        Self::folder_totals(dirs, counts)
+    }
+    /// A watcher notification may only refresh a known, unchanged identity.
+    /// Renames and unrecognized files require a directory reconciliation.
+    pub fn changed_note(&self, path: &Path) -> Option<Note> {
+        if self.secure() {
+            return None;
+        }
+        self.check_local_path(path).ok()?;
+        let note = self.read_note_file(path).ok()?;
+        if self.locations.lock().ok()?.get(&note.id)?.as_path() != path {
+            return None;
+        }
+        self.cache_summary(&note);
+        Some(note)
+    }
+    pub fn known_note(&self, id: &str) -> Option<Note> {
+        if self.secure() {
+            return None;
+        }
+        let path = self
+            .locations
+            .lock()
+            .ok()?
+            .get(id)
+            .cloned()
+            .or_else(|| self.cached_location(id))?;
+        self.check_local_path(&path).ok()?;
+        self.read_note_file(&path).ok().filter(|n| n.id == id)
+    }
+
     fn scan_all_notes(&self) -> Result<Vec<Note>> {
         if self.secure() {
             return self.virtual_notes(false);
@@ -1413,6 +1657,9 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         self.with_store(|store| {
             let mut notes = vec![];
             for (name, raw) in store.markdown(trash)? {
+                if crate::todos::reserved(&name) || crate::todos::marked(&raw) {
+                    continue;
+                }
                 let mut n = self.decode_note(&self.root.join(&name), &raw, 0, 0)?;
                 if trash {
                     n.rel_path = name[7..].to_string();
@@ -1443,6 +1690,9 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             && let Ok(raw) = String::from_utf8(old)
         {
             merged = crate::frontmatter::merge_fields(&raw, content);
+            if raw.contains("\r\n") && !raw.replace("\r\n", "").contains('\n') {
+                merged = merged.replace("\r\n", "\n").replace('\n', "\r\n");
+            }
         }
         self.write_file(path, merged.as_bytes())?;
         if !self.secure() {
@@ -1456,6 +1706,11 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
     }
 
     fn unique_md_path(&self, dir: &Path, title: &str) -> Result<PathBuf> {
+        anyhow::ensure!(
+            dir != self.root
+                || !crate::todos::reserved(&format!("{}.md", sanitize_filename(title))),
+            "该文件名由待办事项保留"
+        );
         if !self.secure() {
             return Ok(unique_md_path(dir, title));
         }
@@ -1514,6 +1769,8 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         let path = self.unique_md_path(&dir, &note.title)?;
         let now = Utc::now().timestamp_millis();
         let fm = Frontmatter {
+            kind: None,
+            ignore_tasks: note.ignore_tasks,
             id: new_id(),
             title: note.title,
             created: ms_to_iso(now),
@@ -1544,10 +1801,15 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             .unwrap_or("无标题")
             .to_string();
 
+        anyhow::ensure!(
+            !crate::todos::reserved(&rel_path) && !crate::todos::marked(raw),
+            "专用待办文件"
+        );
         let (fm_opt, body) = parse_markdown(raw);
         if let Some(fm) = fm_opt {
             let encrypted = fm.encrypted || is_encrypted_payload(&body);
             Ok(Note {
+                ignore_tasks: fm.ignore_tasks,
                 id: fm.id,
                 title: fm.title,
                 folder,
@@ -1567,6 +1829,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             let encrypted = is_encrypted_payload(&body);
             Ok(Note {
                 id,
+                ignore_tasks: false,
                 title: stem,
                 folder,
                 body,
@@ -1935,7 +2198,16 @@ pub fn copy_vault_contents(src: &Path, dst: &Path) -> Result<VaultMigrationState
             let src_len = fs::metadata(src_path)?.len();
             if target.exists() {
                 if !files_identical(src_path, &target)? {
-                    let non_conflict = unique_migrated_path(&target);
+                    let non_conflict = if crate::todos::reserved(&rel.to_string_lossy()) {
+                        // A generic "(迁移)" copy would be hidden from both lists.
+                        crate::todos::TodoStore::decode(&fs::read_to_string(src_path)?)
+                            .context("待办文件冲突，请先检查原库与目标库")?;
+                        let copy = dst.join(format!("_mynote_todos（冲突副本-{}）.md", new_id()));
+                        anyhow::ensure!(!copy.try_exists()?, "待办副本已存在");
+                        copy
+                    } else {
+                        unique_migrated_path(&target)
+                    };
                     fs::copy(src_path, &non_conflict).with_context(|| {
                         format!(
                             "复制文件失败：{} -> {}",

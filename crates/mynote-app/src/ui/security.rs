@@ -22,6 +22,54 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+// Keep the short label and its dot together, including errors that need user action.
+fn sync_badge(status: &str) -> (&'static str, gpui::Hsla) {
+    if status.contains("重新登录") || status.contains("请先登录") {
+        ("请登录", gpui::rgb(0xd59aeb).into())
+    } else if status.contains("批量删除") {
+        ("待确认", gpui::rgb(0xf39461).into())
+    } else if status.starts_with("同步失败 · 连接异常") {
+        ("连接异常", gpui::rgb(0xf1cf70).into())
+    } else if status.starts_with("同步失败") {
+        ("同步失败", t::red())
+    } else if status.contains("冲突副本") {
+        ("有冲突", gpui::rgb(0xea85af).into())
+    } else if status.starts_with("等待解锁") {
+        ("等待解锁", t::violet())
+    } else if status.starts_with("同步已暂停") {
+        ("已暂停", gpui::rgb(0x99a9c4).into())
+    } else if status.starts_with("正在同步") {
+        ("同步中", gpui::rgb(0x70b7f5).into())
+    } else if status.starts_with("已同步") {
+        ("已同步", t::teal())
+    } else if status == "本地笔记" {
+        ("本地笔记", t::fg3())
+    } else {
+        ("待同步", t::amber())
+    }
+}
+
+pub(super) fn sync_indicator(status: &str, reduce_motion: bool) -> (&'static str, AnyElement) {
+    let (sync_label, dot_color) = sync_badge(status);
+    let sync_dot = div()
+        .size(px(7.))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(dot_color);
+    let sync_dot = if sync_label == "同步中" && !reduce_motion {
+        sync_dot
+            .with_animation(
+                "sync-pulse",
+                gpui::Animation::new(Duration::from_millis(1400)).repeat(),
+                |dot, phase| dot.opacity(0.73 + 0.27 * (phase * std::f32::consts::TAU).cos()),
+            )
+            .into_any_element()
+    } else {
+        sync_dot.into_any_element()
+    };
+    (sync_label, sync_dot)
+}
+
 pub(super) struct Guard {
     pub locked: bool,
     pub pending: bool,
@@ -63,6 +111,15 @@ const PRIVATE: [(&str, &str); 4] = [
     ("pass", "主密码或恢复密钥"),
     ("new", "新主密码（至少 10 个字符）"),
 ];
+fn fallback_poll(state: RealtimeState, active: bool) -> Option<Duration> {
+    match state {
+        RealtimeState::Connected => None,
+        RealtimeState::Disconnected | RealtimeState::Unsupported => {
+            Some(Duration::from_secs(if active { 5 } else { 20 }))
+        }
+    }
+}
+
 impl Guard {
     pub fn new(c: &AppConfig, window: &mut Window, cx: &mut Context<MyNoteApp>) -> Self {
         let mut inputs = HashMap::new();
@@ -209,33 +266,12 @@ impl Guard {
         } else {
             self.next = Some(target);
         }
-        if self.failures == 0 && !self.status.contains("冲突副本") && self.status != "待同步"
+        if self.failures == 0
+            && !self.status.contains("冲突副本")
+            && self.status != "待同步"
+            && !matches!(&self.running, Some((Cmd::Sync(_), _)))
         {
             self.status = "待同步".into();
-        }
-    }
-    pub fn short_status(&self) -> &'static str {
-        let s = self.status.as_str();
-        if s.contains("重新登录") || s.contains("请先登录") {
-            "请登录"
-        } else if s.contains("批量删除") {
-            "待确认"
-        } else if s.starts_with("同步失败") {
-            "同步失败"
-        } else if s.contains("冲突副本") {
-            "有冲突"
-        } else if s.starts_with("等待解锁") {
-            "等待解锁"
-        } else if s.starts_with("同步已暂停") {
-            "已暂停"
-        } else if s.starts_with("正在同步") {
-            "同步中"
-        } else if s.starts_with("已同步") {
-            "已同步"
-        } else if s == "本地笔记" {
-            "本地笔记"
-        } else {
-            "待同步"
         }
     }
     pub fn exclusive(&self) -> bool {
@@ -260,7 +296,8 @@ impl MyNoteApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.guard.running.is_some() || self.backup.busy() {
+        if self.todos.busy || self.batch_busy || self.guard.running.is_some() || self.backup.busy()
+        {
             self.guard.message = "后台任务尚未完成，请稍后重试".into();
             cx.notify();
             return;
@@ -391,6 +428,10 @@ impl MyNoteApp {
         if self.config.local_path.is_some() {
             return;
         }
+        if self.todos.busy || self.batch_busy {
+            self.guard.pending = true;
+            return;
+        }
         self.clear_view(window, cx)
     }
     fn clear_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -405,6 +446,11 @@ impl MyNoteApp {
             return;
         }
         self.checkpoint_workspace(true, cx);
+        self.session = std::sync::Arc::new(());
+        self.catalog_job = None;
+        self.refresh_job = None;
+        self.todos = Default::default();
+        self.batch = Default::default();
         self.search = Default::default();
         self.backend.vault.read().unwrap().lock();
         self.backend.vault_signal("vault_locked");
@@ -444,6 +490,15 @@ impl MyNoteApp {
         }
         self.guard.active = active;
         self.guard.ensure_realtime(&self.config);
+        // A dropped WebSocket sets an atomic state but sends no RemoteChanged
+        // signal. Re-arm polling even if the window never loses focus.
+        if self.guard.realtime.is_some()
+            && self.guard.next.is_none()
+            && self.guard.running.is_none()
+            && let Some(delay) = fallback_poll(self.guard.realtime_state(), active)
+        {
+            self.guard.schedule_sync(now + delay);
+        }
         if let Some(ref rt) = self.guard.realtime {
             let mut remote_changed = false;
             while let Ok(RealtimeSignal::RemoteChanged) = rt.rx.try_recv() {
@@ -462,7 +517,12 @@ impl MyNoteApp {
             }
         }
         let mut replaced = false;
-        if let Some((cmd, rx)) = &self.guard.running {
+        // Applying an expired-login response can clear the entire view, including
+        // queued writes. Leave the result in the channel until they have drained.
+        if let Some((cmd, rx)) = &self.guard.running
+            && !self.todos.busy
+            && !self.batch_busy
+        {
             let res = match rx.try_recv() {
                 Ok(r) => Some(r),
                 Err(mpsc::TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!("后台任务中断"))),
@@ -559,7 +619,9 @@ impl MyNoteApp {
                                 } else {
                                     self.refresh_vault_data(cx);
                                     if unlocked && !result.switched && !self.saving {
-                                        self.restore_workspace(window, cx);
+                                        self.pending_refresh = false;
+                                        self.start_catalog(Default::default(), window, cx);
+                                        self.load_todos(cx);
                                     } else if !self.saving
                                         && self.save_inflight.is_none()
                                         && self.active_note.is_some()
@@ -627,7 +689,17 @@ impl MyNoteApp {
                             if !self.guard.locked {
                                 self.refresh_vault_async(true, window, cx);
                             }
-                            self.guard.status = format!("同步失败 · {e}");
+                            // A disconnected push channel alone does not imply failed HTTP sync.
+                            let network = e.chain().any(|cause| {
+                                cause
+                                    .downcast_ref::<reqwest::Error>()
+                                    .is_some_and(|err| err.is_connect() || err.is_timeout())
+                            });
+                            self.guard.status = if network {
+                                format!("同步失败 · 连接异常 · {e}")
+                            } else {
+                                format!("同步失败 · {e}")
+                            };
                             self.guard.failures = (self.guard.failures + 1).min(5);
                         } else {
                             self.guard.message = e.to_string();
@@ -649,22 +721,8 @@ impl MyNoteApp {
                         let secs = (5u64 << (self.guard.failures - 1)).min(60);
                         self.guard.next = Some(now + Duration::from_secs(secs));
                     } else {
-                        match self.guard.realtime_state() {
-                            // Pure event-driven mode: WebSocket pushes cloud changes instantly,
-                            // local edits push immediately — ZERO periodic HTTP polling!
-                            RealtimeState::Connected => {
-                                self.guard.next = None;
-                            }
-                            // Temporary reconnect window: one gentle safety check until WS connects.
-                            RealtimeState::Disconnected => {
-                                self.guard.next = Some(now + Duration::from_secs(15));
-                            }
-                            // Legacy server without WebSocket /events: gentle fallback only.
-                            RealtimeState::Unsupported => {
-                                let secs = if active { 20 } else { 90 };
-                                self.guard.next = Some(now + Duration::from_secs(secs));
-                            }
-                        }
+                        self.guard.next = fallback_poll(self.guard.realtime_state(), active)
+                            .map(|delay| now + delay);
                     }
                 }
                 cx.notify();
@@ -695,6 +753,8 @@ impl MyNoteApp {
             return replaced;
         }
         if self.guard.next.is_some_and(|t| now >= t)
+            && !self.todos.busy
+            && !self.batch_busy
             && self.guard.running.is_none()
             && !self.saving
             && self.save_inflight.is_none()
@@ -836,6 +896,7 @@ impl MyNoteApp {
         }
 
         let active_menu = g.menu;
+        let account_tabs = super::helpers::ChoiceTrack::default();
         let seg_tab = |key: &'static str, label: &'static str, cx: &mut Context<Self>| {
             let selected = active_menu == key;
             div()
@@ -853,15 +914,11 @@ impl MyNoteApp {
                 } else {
                     FontWeight::MEDIUM
                 })
-                .bg(if selected {
-                    t::bg4()
-                } else {
-                    gpui::transparent_black()
-                })
-                .text_color(if selected { t::fg() } else { t::fg2() })
-                .when(selected, |s| s.border_1().border_color(t::line2()))
+                .relative()
+                .text_color(t::fg2())
+                .when(selected, |s| account_tabs.selected(s))
                 .when(!selected, |s| {
-                    s.hover(|h| h.bg(t::bg3()).text_color(t::fg()))
+                    s.hover(|h| h.bg(t::fg().opacity(0.05)).text_color(t::fg()))
                 })
                 .pressable()
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -885,6 +942,7 @@ impl MyNoteApp {
             g.status.as_str()
         };
         let is_synced = !paused && status == "已同步";
+        let (_, sync_dot) = sync_indicator(status, cx.reduce_motion());
         let initial = self
             .config
             .username
@@ -1048,11 +1106,7 @@ impl MyNoteApp {
                                 } else {
                                     t::amber_bg()
                                 })
-                                .child(div().size(px(6.5)).rounded_full().bg(if is_synced {
-                                    t::teal()
-                                } else {
-                                    t::amber()
-                                }))
+                                .child(sync_dot)
                                 .child(
                                     div()
                                         .text_size(px(11.5))
@@ -1087,6 +1141,9 @@ impl MyNoteApp {
                 .bg(t::bg1())
                 .border_1()
                 .border_color(t::line())
+                .id("account-choices")
+                .relative()
+                .child(account_tabs.clone())
                 .child(seg_tab("devices", "已登录设备", cx))
                 .child(seg_tab("password", "修改密码", cx))
                 .when(self.config.account_owner, |r| {
@@ -1598,4 +1655,43 @@ fn session_locked() -> bool {
 #[cfg(not(any(windows, target_os = "macos")))]
 fn session_locked() -> bool {
     false
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::sync_badge;
+
+    #[test]
+    fn lost_push_connection_restores_a_bounded_poll_interval() {
+        use super::{RealtimeState::*, fallback_poll};
+        assert!(fallback_poll(Connected, true).is_none());
+        for state in [Disconnected, Unsupported] {
+            assert_eq!(fallback_poll(state, true).unwrap().as_secs(), 5);
+            assert_eq!(fallback_poll(state, false).unwrap().as_secs(), 20);
+        }
+    }
+
+    #[test]
+    fn footer_distinguishes_sync_states_and_preserves_error_priority() {
+        let mut colors = Vec::new();
+        for (full, short) in [
+            ("本地笔记", "本地笔记"),
+            ("等待同步", "待同步"),
+            ("正在同步…", "同步中"),
+            ("已同步", "已同步"),
+            ("同步已暂停", "已暂停"),
+            ("等待解锁 · 待下载 1", "等待解锁"),
+            ("请查看冲突副本 · 冲突 2", "有冲突"),
+            ("同步失败 · 请确认批量删除", "待确认"),
+            ("同步失败 · 需要重新登录", "请登录"),
+            ("同步失败 · 连接异常 · timeout", "连接异常"),
+            ("同步失败 · 写入错误", "同步失败"),
+        ] {
+            let (label, color) = sync_badge(full);
+            assert_eq!(label, short);
+            assert!(!colors.contains(&color), "{short} reused a status color");
+            colors.push(color);
+        }
+        assert_eq!(sync_badge("待同步 · 待上传 1"), sync_badge("等待同步"));
+    }
 }

@@ -449,7 +449,12 @@ pub fn markdown_semantically_equal(a_raw: &str, b_raw: &str) -> bool {
     let (Some(bf), b_body) = parse_markdown(b_raw) else {
         return false;
     };
-    if af.title != bf.title || af.pinned != bf.pinned || af.encrypted != bf.encrypted {
+    if af.title != bf.title
+        || af.pinned != bf.pinned
+        || af.encrypted != bf.encrypted
+        || af.ignore_tasks != bf.ignore_tasks
+        || af.kind != bf.kind
+    {
         return false;
     }
     let a_tags: HashSet<String> = af.tags.iter().map(|t| t.to_ascii_lowercase()).collect();
@@ -463,6 +468,9 @@ pub fn markdown_semantically_equal(a_raw: &str, b_raw: &str) -> bool {
 /// Lossless fallback merge when no common `base` snapshot exists yet (e.g. upgraded sync DB).
 /// Only succeeds when notes are semantically identical or one is a strict continuation of the other.
 pub fn merge_markdown_without_base(local_raw: &str, remote_raw: &str) -> Option<String> {
+    if mynote_core::todos::marked(local_raw) || mynote_core::todos::marked(remote_raw) {
+        return mynote_core::todos::merge(None, local_raw, remote_raw);
+    }
     let (Some(lf), local_body) = parse_markdown(local_raw) else {
         return None;
     };
@@ -525,6 +533,8 @@ pub fn merge_markdown_without_base(local_raw: &str, remote_raw: &str) -> Option<
     };
 
     let merged_fm = Frontmatter {
+        kind: lf.kind.clone(),
+        ignore_tasks: lf.ignore_tasks || rf.ignore_tasks,
         id: lf.id.clone(),
         title,
         created: if lf.created.is_empty() {
@@ -549,6 +559,12 @@ pub fn three_way_merge_markdown(
     local_raw: &str,
     remote_raw: &str,
 ) -> Option<String> {
+    if [base_raw, local_raw, remote_raw]
+        .into_iter()
+        .any(mynote_core::todos::marked)
+    {
+        return mynote_core::todos::merge(Some(base_raw), local_raw, remote_raw);
+    }
     let (Some(bf), base_body) = parse_markdown(base_raw) else {
         return None;
     };
@@ -602,6 +618,12 @@ pub fn three_way_merge_markdown(
     };
 
     let merged_fm = Frontmatter {
+        kind: lf.kind.clone(),
+        ignore_tasks: if lf.ignore_tasks == bf.ignore_tasks {
+            rf.ignore_tasks
+        } else {
+            lf.ignore_tasks
+        },
         id: lf.id.clone(),
         title,
         created: bf.created.clone(),
@@ -722,5 +744,56 @@ mod tests {
         let merged = merge_markdown_without_base(local, remote).expect("continuation should merge");
         let (_, body) = parse_markdown(&merged);
         assert_eq!(body, "三大时代阿克索德就啊啥的asked askedasda");
+    }
+}
+
+#[cfg(test)]
+mod desktop_todos {
+    use super::*;
+    #[test]
+    fn no_base_merge_keeps_task_visibility_even_with_an_older_timestamp() {
+        let visible = "---\nid: abc\ntitle: Plan\ncreated: 2026-01-01T00:00:00Z\nupdated: 2026-01-03T00:00:00Z\n---\n\n- [ ] task";
+        let hidden = visible.replace(
+            "updated: 2026-01-03",
+            "ignore_tasks: true\nupdated: 2026-01-02",
+        );
+        for (a, b) in [(visible, hidden.as_str()), (hidden.as_str(), visible)] {
+            let merged = merge_markdown_without_base(a, b).unwrap();
+            assert!(parse_markdown(&merged).0.unwrap().ignore_tasks);
+        }
+    }
+    use mynote_core::todos::{TodoItem, TodoStore};
+    fn doc(items: Vec<TodoItem>) -> String {
+        TodoStore { version: 2, items }.encode().unwrap()
+    }
+    #[test]
+    fn concurrent_creations_edits_deletes_and_conflicts() {
+        let a = TodoItem::new("left".into(), "2026-12-20".into());
+        let b = TodoItem::new("right".into(), "2026-12-20".into());
+        let base = doc(vec![a.clone()]);
+        let right = doc(vec![b.clone()]);
+        let union = merge_markdown_without_base(&base, &right).unwrap();
+        assert_eq!(TodoStore::decode(&union).unwrap().items.len(), 2);
+        let mut one = a.clone();
+        one.text = "edited".into();
+        let mut two = a.clone();
+        two.done = true;
+        two.completed_at = Some(100);
+        let edited = doc(vec![one.clone()]);
+        let done = doc(vec![two.clone()]);
+        let merged = three_way_merge_markdown(&base, &edited, &done).unwrap();
+        let result = TodoStore::decode(&merged).unwrap().items.remove(0);
+        assert!(result.done);
+        assert_eq!(result.text, "edited");
+        two.text = "other".into();
+        assert!(three_way_merge_markdown(&base, &edited, &doc(vec![two])).is_none());
+        assert!(three_way_merge_markdown(&base, &edited, &doc(vec![])).is_none());
+        let mut b2 = b.clone();
+        b2.done = true;
+        let merged =
+            three_way_merge_markdown(&union, &doc(vec![one, b]), &doc(vec![a, b2])).unwrap();
+        let items = TodoStore::decode(&merged).unwrap().items;
+        assert!(items.iter().any(|v| v.done));
+        assert!(items.iter().any(|v| v.text == "edited"))
     }
 }

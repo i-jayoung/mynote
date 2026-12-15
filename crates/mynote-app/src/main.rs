@@ -31,6 +31,7 @@ gpui_kit_assets::icon_assets!(
         ArrowRightToLine,
         ArrowUpRight,
         ArrowDownLeft,
+        ArrowUpDown,
         Files,
         Link,
         Unlink,
@@ -121,7 +122,7 @@ fn main() {
         ui::desktop_card::DesktopCardManager::init(cx);
         #[cfg(target_os = "macos")]
         backend::mac::start(backend.clone(), cx);
-        cx.set_reduce_motion(false);
+
         configure_theme(cx);
 
         let shortcuts = backend.config.read().unwrap().shortcuts.clone();
@@ -210,6 +211,7 @@ mod tests {
             IconName::ArrowRightToLine,
             IconName::ArrowUpRight,
             IconName::ArrowDownLeft,
+            IconName::ArrowUpDown,
             IconName::Files,
             IconName::Network,
             IconName::Link,
@@ -230,6 +232,31 @@ mod tests {
                 .expect("asset load error")
                 .unwrap_or_else(|| panic!("missing icon asset: {}", p));
             assert!(bytes.len() > 20, "empty svg for {}", p);
+        }
+    }
+
+    #[test]
+    fn sort_icon_renders_at_button_size() {
+        use resvg::{tiny_skia, usvg};
+        let path = IconName::ArrowUpDown.path();
+        let svg = AppAssets.load(path.as_ref()).unwrap().unwrap();
+        let tree =
+            usvg::Tree::from_str(std::str::from_utf8(&svg).unwrap(), &Default::default()).unwrap();
+        let mut image = tiny_skia::Pixmap::new(16, 16).unwrap();
+        let scale = 16. / tree.size().width().max(tree.size().height());
+        resvg::render(
+            &tree,
+            tiny_skia::Transform::from_scale(scale, scale),
+            &mut image.as_mut(),
+        );
+        // A clickable button alone does not prove either arrow was painted.
+        for side in [0..8, 8..16] {
+            assert!(
+                image
+                    .data()
+                    .chunks(16 * 4)
+                    .any(|row| { side.clone().any(|x| row[x * 4 + 3] > 128) })
+            );
         }
     }
 

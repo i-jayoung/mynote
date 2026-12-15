@@ -97,7 +97,7 @@ impl MyNoteApp {
             .id("assets-list")
             .flex_1()
             .min_h(px(0.))
-            .pr(px(12.))
+            .pr(px(super::SCROLL_GUTTER))
             .overflow_y_scrollbar()
             .id(("assets-scroll", browser.page))
             .children(

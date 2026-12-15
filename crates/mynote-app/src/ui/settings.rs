@@ -11,8 +11,7 @@ use crate::theme as t;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
-    SharedString, SpringAnimation, SpringConfig, StatefulInteractiveElement, Styled, Window, div,
-    px,
+    SharedString, SpringAnimation, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Sizable as _, h_flex, v_flex};
@@ -103,17 +102,14 @@ impl MyNoteApp {
                     .h(px(32.))
                     .flex_shrink_0()
                     .pl(px(15.))
-                    .pr(px(10.))
+                    .pr(px(super::SCROLL_GUTTER))
                     .gap(px(8.))
                     .items_center()
                     .rounded(px(7.))
-                    .when(active, |s| s.text_color(t::fg()))
-                    .when(!active, |s| {
-                        s.text_color(t::fg2())
-                            .hover(|h| h.bg(t::hover_subtle()).text_color(t::fg()))
-                    })
+                    .when(active, |s| s.text_color(t::list_selected_text()))
+                    .when(!active, |s| s.text_color(t::fg2()))
                     .text_size(px(13.))
-                    .pressable()
+                    .list_feedback(active)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.overlay != ActiveOverlay::Settings(target) {
                             this.recording_shortcut = None;
@@ -776,7 +772,7 @@ impl MyNoteApp {
                                     .h(px(32.))
                                     .pl(px(6.))
                                     .rounded(px(7.))
-                                    .bg(t::bg2())
+                                    .bg(t::list_selected())
                                     .flex()
                                     .items_center()
                                     .child(
@@ -784,7 +780,7 @@ impl MyNoteApp {
                                     )
                                     .with_spring(
                                         "settings-tab-spring",
-                                        SpringAnimation::new(SpringConfig::new(460.0, 38.0, 1.0))
+                                        SpringAnimation::new(super::helpers::selection_spring())
                                             .to(px(10.0 + tab_idx as f32 * 35.0))
                                             .with_epsilon(0.25),
                                         |el, y| el.top(y),

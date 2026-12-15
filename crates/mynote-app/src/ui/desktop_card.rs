@@ -2823,7 +2823,11 @@ impl DesktopCardView {
         let locked = self.is_locked();
         let unlocked_enc = self.encrypted && !locked;
 
-        let accent = if unlocked_enc { t::teal() } else { t::amber() };
+        let accent = if unlocked_enc {
+            t::unlocked()
+        } else {
+            t::amber()
+        };
 
         let native_hover = cfg!(target_os = "macos") && self.native.is_some();
         let tab =
@@ -2939,7 +2943,7 @@ impl DesktopCardView {
                 } else if unlocked_enc {
                     Icon::new(LucideIcon::LockOpen)
                         .size(px(12.))
-                        .text_color(t::teal())
+                        .text_color(t::unlocked())
                         .into_any_element()
                 } else {
                     div()
@@ -3198,7 +3202,7 @@ impl DesktopCardView {
                     .py(px(14.))
                     .gap(px(10.))
                     .bg(t::bg2())
-                    .child(badge(LucideIcon::LockOpen, t::teal(), t::teal_bg()))
+                    .child(badge(LucideIcon::LockOpen, t::unlocked(), t::unlocked_bg()))
                     .child(
                         v_flex()
                             .items_center()
@@ -3551,7 +3555,7 @@ impl DesktopCardView {
                                     .justify_center()
                                     .pressable()
                                     .bg(if unlocked_enc {
-                                        t::teal_bg()
+                                        t::unlocked_bg()
                                     } else if locked
                                         || self.crypto_panel == CardCryptoPanel::Encrypt
                                     {
@@ -3561,7 +3565,7 @@ impl DesktopCardView {
                                     })
                                     .hover(|h| {
                                         h.bg(if unlocked_enc {
-                                            t::teal_bg_hover()
+                                            t::unlocked_bg_hover()
                                         } else if locked {
                                             t::amber_bg_hover()
                                         } else {
@@ -3580,7 +3584,7 @@ impl DesktopCardView {
                                         .size(px(13.5))
                                         .text_color(
                                             if unlocked_enc {
-                                                t::teal()
+                                                t::unlocked()
                                             } else if locked
                                                 || self.crypto_panel == CardCryptoPanel::Encrypt
                                             {

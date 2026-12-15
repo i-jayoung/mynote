@@ -123,10 +123,167 @@ pub fn code_box(text: String) -> impl IntoElement {
         .child(text)
 }
 
+/// Shared by the mode selector, navigation, and option groups.
+pub(super) fn selection_spring() -> gpui::SpringConfig {
+    gpui::SpringConfig::new(480., 38., 1.)
+}
+
+type Rect = gpui::Bounds<gpui::Pixels>;
+
+/// Selected button reports its real rectangle at prepaint. Painting the
+/// indicator behind the labels means the spring never changes layout, focus,
+/// or hit targets. Coordinates are relative to the group so scrolling the
+/// parent or entering a modal doesn't make the pill lag behind the buttons.
+#[derive(Clone, Default, IntoElement)]
+pub(super) struct ChoiceTrack {
+    pub(super) target: std::rc::Rc<std::cell::Cell<Option<Rect>>>,
+    #[cfg(all(test, windows))]
+    pub probe: Option<ChoiceProbe>,
+}
+
+#[cfg(all(test, windows))]
+pub(super) type ChoiceProbe = std::rc::Rc<std::cell::Cell<Option<(Rect, Rect)>>>;
+
+#[derive(Clone, Copy)]
+struct Slide {
+    axes: [gpui::SpringState; 4],
+    at: std::time::Instant,
+    area: gpui::Size<gpui::Pixels>,
+}
+
+impl Slide {
+    fn frame(
+        state: &mut Option<Self>,
+        area: gpui::Size<gpui::Pixels>,
+        goal: [f32; 4],
+        now: std::time::Instant,
+        reduce: bool,
+    ) -> ([f32; 4], bool) {
+        let spring = selection_spring();
+        let mut moving = false;
+        let Some(s) = state.as_mut().filter(|s| !reduce && s.area == area) else {
+            *state = Some(Self {
+                axes: goal.map(|position| gpui::SpringState {
+                    position,
+                    velocity: 0.,
+                }),
+                at: now,
+                area,
+            });
+            return (goal, false);
+        };
+        let dt = now.saturating_duration_since(s.at).as_secs_f32().min(0.032);
+        s.at = now;
+        for (axis, target) in s.axes.iter_mut().zip(goal) {
+            *axis = spring.step(*axis, target, dt);
+            if spring.is_settled(*axis, target, 0.25) {
+                *axis = gpui::SpringState {
+                    position: target,
+                    velocity: 0.,
+                };
+            } else {
+                moving = true;
+            }
+        }
+        (s.axes.map(|a| a.position), moving)
+    }
+}
+
+impl RenderOnce for ChoiceTrack {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let slide = window.use_state(cx, |_, _| std::cell::Cell::new(None));
+        gpui::canvas(
+            |_, _, _| (),
+            move |bounds, (), window, cx| {
+                let memory = slide.read(cx);
+                let Some(button) = self.target.get() else {
+                    memory.set(None);
+                    return;
+                };
+                let offset = button.origin - bounds.origin;
+                let mut state = memory.get();
+                let ([x, y, w, h], moving) = Slide::frame(
+                    &mut state,
+                    bounds.size,
+                    [
+                        offset.x.into(),
+                        offset.y.into(),
+                        button.size.width.into(),
+                        button.size.height.into(),
+                    ],
+                    std::time::Instant::now(),
+                    cx.reduce_motion(),
+                );
+                memory.set(state);
+                let rect = gpui::Bounds::new(
+                    bounds.origin + gpui::point(px(x), px(y)),
+                    gpui::size(px(w), px(h)),
+                );
+                #[cfg(all(test, windows))]
+                if let Some(probe) = &self.probe {
+                    probe.set(Some((rect, button)));
+                }
+                window.paint_quad(
+                    gpui::fill(rect, t::amber()).corner_radii(gpui::Corners::all(px(7.))),
+                );
+                if moving {
+                    window.request_animation_frame();
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full()
+    }
+}
+
+impl ChoiceTrack {
+    /// Match the primary action palette without changing the button's geometry.
+    pub(super) fn selected(&self, button: Stateful<gpui::Div>) -> Stateful<gpui::Div> {
+        button
+            .border_color(gpui::transparent_black())
+            .text_color(t::bg0())
+            .child(self.mark())
+    }
+
+    fn mark(&self) -> impl IntoElement + use<> {
+        let slot = self.target.clone();
+        gpui::canvas(move |bounds, _, _| slot.set(Some(bounds)), |_, (), _, _| ())
+            .absolute()
+            .inset_0()
+            .size_full()
+    }
+
+    pub(super) fn button(&self, label: &'static str, selected: bool) -> Stateful<gpui::Div> {
+        div()
+            .id(label)
+            .relative()
+            .flex_shrink_0()
+            .px(px(11.))
+            .h(px(30.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(t::line2())
+            .text_size(px(12.))
+            .whitespace_nowrap()
+            .text_color(t::fg())
+            .when(selected, |b| self.selected(b))
+            .when(!selected, |b| b.hover(|s| s.bg(t::fg().opacity(0.05))))
+            .pressable()
+            .child(label)
+    }
+}
+
 /// Paint pointer feedback in a layer that never changes the parent's measurements.
 /// The local state lives only as long as this particular control is mounted.
 #[derive(IntoElement)]
-struct PointerFeedback;
+enum PointerFeedback {
+    Button,
+    List,
+}
 
 impl RenderOnce for PointerFeedback {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -148,7 +305,10 @@ impl RenderOnce for PointerFeedback {
             .id("pointer-feedback")
             .absolute()
             .inset_0()
-            .rounded(px(5.))
+            .rounded(px(match self {
+                Self::Button => 5.,
+                Self::List => 7.,
+            }))
             .on_hover(move |over, _, cx| hover(u8::from(*over), cx))
             .on_mouse_down(MouseButton::Left, move |_, _, cx| press(2, cx))
             .on_mouse_up(MouseButton::Left, move |_, _, cx| set(1, cx))
@@ -160,18 +320,37 @@ impl RenderOnce for PointerFeedback {
                 SpringAnimation::new(SpringConfig::new(1350., 72., 1.))
                     .to(px(target as f32))
                     .with_epsilon(0.012),
-                |layer, level| layer.bg(t::fg().opacity(f32::from(level).clamp(0., 2.) * 0.05)),
+                move |layer, level| {
+                    let level = f32::from(level).clamp(0., 2.);
+                    layer.bg(match self {
+                        Self::Button => t::fg().opacity(level * 0.05),
+                        Self::List => t::list_hover().opacity(level.min(1.)),
+                    })
+                },
             )
     }
 }
 
 pub(super) trait Pressable {
     fn pressable(self) -> Self;
+    fn list_feedback(self, selected: bool) -> Self;
 }
 
 impl Pressable for Stateful<gpui::Div> {
     fn pressable(self) -> Self {
-        self.cursor_pointer().child(PointerFeedback)
+        self.cursor_pointer().child(PointerFeedback::Button)
+    }
+
+    fn list_feedback(self, selected: bool) -> Self {
+        // Animate the hover surface itself. A button highlight on top would
+        // brighten the row and compete with the selection indicator.
+        if selected {
+            self.cursor_pointer()
+        } else {
+            self.cursor_pointer()
+                .hover(|h| h.text_color(t::fg()))
+                .child(PointerFeedback::List)
+        }
     }
 }
 
@@ -238,5 +417,37 @@ pub fn fmt_rel_time(ms: i64) -> String {
             .single()
             .map(|d| d.format("%m月%d日").to_string())
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn pill_tracks_changes_in_position_and_size_and_settles() {
+        let mut slide = None;
+        let mut now = Instant::now();
+        let size = gpui::size(px(280.), px(66.));
+        let a = [0., 0., 90., 30.];
+        let b = [205., 36., 75., 30.];
+        let frame =
+            |state: &mut Option<Slide>, goal, now| Slide::frame(state, size, goal, now, false);
+        assert_eq!(frame(&mut slide, a, now), (a, false));
+        now += Duration::from_secs(30);
+        let (mid, moving) = frame(&mut slide, b, now);
+        assert!(moving && mid[0] > 0. && mid[0] < b[0] && mid[1] > 0. && mid[2] < a[2]);
+        assert_eq!(frame(&mut slide, a, now).0, mid);
+        for _ in 0..60 {
+            now += Duration::from_millis(16);
+            frame(&mut slide, a, now);
+        }
+        assert_eq!(frame(&mut slide, a, now), (a, false));
+        assert_eq!(Slide::frame(&mut slide, size, b, now, true), (b, false));
+        assert_eq!(
+            Slide::frame(&mut slide, gpui::size(px(208.), px(66.)), a, now, false),
+            (a, false)
+        );
     }
 }

@@ -9,7 +9,7 @@
 3. **Windows 安装版**可点击「更新并重启」，也可开启「退出时安装」并在托盘完全退出应用；**macOS 安装版**点击后会退出应用并打开系统 `.pkg` 安装器。
 4. **便携版**下载完成后点击「打开便携包所在目录」，退出 MyNote 与独立 MCP 后将 ZIP 完整解压到新目录，保留 `MyNote.portable`（macOS 请保留整个 `MyNote.app`）。便携版不执行退出自动安装，也不自动迁移个人数据目录。
 
-v0.3.9 及更早版本首次升级需[手动安装](../README.md#下载与安装v046)。v0.3.10 及以上安装版用户后续可直接使用应用内更新，无需编译源码或登录 GitHub。
+v0.3.9 及更早版本首次升级需[手动安装](../README.md#下载与安装v050)。v0.3.10 及以上安装版用户后续可直接使用应用内更新，无需编译源码或登录 GitHub。
 
 ## 常见问题
 
@@ -25,7 +25,7 @@ v0.3.9 及更早版本首次升级需[手动安装](../README.md#下载与安装
 维护者可在仓库根目录执行只读线上校验（不需要私钥）：
 
 ```sh
-node scripts/publish-updates.mjs verify 0.4.8
+node scripts/publish-updates.mjs verify 0.5.0
 ```
 
 ## 自动检查与安装时机
@@ -54,9 +54,9 @@ node --input-type=module -e "import {readFileSync} from 'node:fs'; import {creat
 将四平台共八个包放在同一目录，版本号与 `Cargo.toml` 一致，更新说明为 UTF-8 纯文本（最多 2000 字符）：
 
 ```sh
-node scripts/publish-updates.mjs prepare 0.4.8 notes.txt dist
-node scripts/publish-updates.mjs staging 0.4.8 notes.txt dist
-node scripts/publish-updates.mjs production 0.4.8 notes.txt dist
+node scripts/publish-updates.mjs prepare 0.5.0 notes.txt dist
+node scripts/publish-updates.mjs staging 0.5.0 notes.txt dist
+node scripts/publish-updates.mjs production 0.5.0 notes.txt dist
 ```
 
 在 Windows 发布机上，若私钥使用当前账户 DPAPI 保护，可通过标准输入传入 PEM：
@@ -64,7 +64,7 @@ node scripts/publish-updates.mjs production 0.4.8 notes.txt dist
 ```powershell
 $env:MYNOTE_UPDATE_KEY_FILE = '-'
 $key = Get-Content -LiteralPath "$env:LOCALAPPDATA/MyNote-Release/desktop-ed25519.dpapi" -Raw | ConvertTo-SecureString
-[Net.NetworkCredential]::new('', $key).Password | node scripts/publish-updates.mjs prepare 0.4.8 notes.txt dist
+[Net.NetworkCredential]::new('', $key).Password | node scripts/publish-updates.mjs prepare 0.5.0 notes.txt dist
 ```
 
 发布脚本按数值比较版本，拒绝降级与同版本替换；八个包逐一回读校验 SHA-256 后写入版本清单，并按旧 ETag 条件切换 `desktop/latest.json`；线上保留当前版本及最近 3 个历史版本，自动清理更早版本。客户端仅接受签名有效、版本更高且平台匹配的安装包，并在新版启动时自动清理缓存目录 `mynote/updates` 中不高于当前版本的旧包。

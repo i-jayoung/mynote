@@ -8,10 +8,10 @@ use super::state::{CryptoDialogMode, EditorMode, FolderDropdownState, TagDialogM
 use crate::theme as t;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt, AnyElement, Bounds, ClipboardItem, ContentMask, Context, Corners,
-    Entity, Focusable as _, HighlightStyle, ImageSource, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, Overflow, ParentElement, Pixels, Render, SharedString,
-    SpringAnimation, SpringConfig, StatefulInteractiveElement, StyleRefinement, Styled,
+    Animation, AnimationExt, AnyElement, AppContext as _, Bounds, ClipboardItem, ContentMask,
+    Context, Corners, Entity, Focusable as _, HighlightStyle, ImageSource, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, Overflow, ParentElement, Pixels, Render,
+    SharedString, SpringAnimation, StatefulInteractiveElement, StyleRefinement, Styled,
     Subscription, Window, canvas, div, fill, point, px, rems, rgb, rgba, size,
 };
 use gpui_component::highlighter::HighlightTheme;
@@ -82,6 +82,31 @@ pub(super) fn copy_code_button(
         .child(if copied { "已复制" } else { label })
 }
 
+fn breadcrumb(folder: &str, title: &str, local_path: Option<&str>) -> (String, String) {
+    let title = if title.trim().is_empty() {
+        "无标题"
+    } else {
+        title
+    };
+    if let Some(path) = local_path.filter(|path| !path.is_empty()) {
+        let label = path.replace('/', "  ›  ");
+        // A filename can be shortened or sanitized independently of the note title.
+        let filename = path.rsplit('/').next().unwrap_or(path);
+        let hint = if filename.strip_suffix(".md").unwrap_or(filename) == title {
+            label.clone()
+        } else {
+            format!("{title}\n{label}")
+        };
+        return (label, hint);
+    }
+    let label = if folder.is_empty() {
+        title.to_owned()
+    } else {
+        format!("{}  ›  {title}", folder.replace('/', "  ›  "))
+    };
+    (label.clone(), label)
+}
+
 impl MyNoteApp {
     pub(super) fn render_editor(
         &self,
@@ -94,6 +119,10 @@ impl MyNoteApp {
         let is_encrypted = note.map(|n| n.encrypted).unwrap_or(false);
         let is_locked = self.is_active_note_locked();
 
+        let task_source = self.body_input.clone();
+        let task_allowed = !self.guard.locked
+            && !self.is_trash_view()
+            && self.active_note.as_ref().is_some_and(|n| !n.encrypted);
         let paste_target = cx.weak_entity();
         let note_seq = self.note_switch_seq;
         let mode_index = |m: EditorMode| -> f32 {
@@ -182,34 +211,23 @@ impl MyNoteApp {
                             .min_w(px(0.))
                             .text_size(px(12.5))
                             .text_color(t::fg2())
-                            .overflow_hidden()
-                            .whitespace_nowrap()
+                            .truncate()
                             .when(local_storage, |s| {
                                 s.hover(|h| h.text_color(t::fg()))
                                     .active(|a| a.text_color(t::amber()))
                                     .pressable()
                             })
                             .when_some(note, |s, n| {
-                                let fp = n.file_path.clone();
-                                let crumb_text = if local_storage {
-                                    n.rel_path.replace('/', "  ›  ")
-                                } else {
-                                    let display_title = if n.title.trim().is_empty() {
-                                        "无标题"
-                                    } else {
-                                        n.title.as_str()
-                                    };
-                                    if n.folder.is_empty() {
-                                        display_title.to_string()
-                                    } else {
-                                        format!(
-                                            "{}  ›  {}",
-                                            n.folder.replace('/', "  ›  "),
-                                            display_title
-                                        )
-                                    }
-                                };
-                                s.when(local_storage, |el| {
+                                let (crumb_text, hint) = breadcrumb(
+                                    &n.folder,
+                                    &n.title,
+                                    local_storage.then_some(n.rel_path.as_str()),
+                                );
+                                s.tooltip(move |_, cx| {
+                                    cx.new(|_| super::tab_view::TabBadge(0, hint.clone())).into()
+                                })
+                                .when(local_storage, |el| {
+                                    let fp = n.file_path.clone();
                                     el.on_click(cx.listener(move |this, _, _, cx| {
                                         this.copy_str(fp.clone(), "文件路径已复制", cx);
                                     }))
@@ -236,7 +254,7 @@ impl MyNoteApp {
                                     .bg(t::bg3())
                                     .with_spring(
                                         "mode-pill-spring",
-                                        SpringAnimation::new(SpringConfig::new(480.0, 38.0, 1.0))
+                                        SpringAnimation::new(super::helpers::selection_spring())
                                             .to(px(seg_to_x))
                                             .with_epsilon(0.25),
                                         |el, x| el.left(x),
@@ -328,9 +346,9 @@ impl MyNoteApp {
                                             .active(|a| a.bg(t::bg4()))
                                     })
                                     .when(is_encrypted && !is_locked, |b| {
-                                        b.bg(t::teal_bg())
-                                            .text_color(t::teal())
-                                            .hover(|h| h.bg(t::teal_bg_hover()))
+                                        b.bg(t::unlocked_bg())
+                                            .text_color(t::unlocked())
+                                            .hover(|h| h.bg(t::unlocked_bg_hover()))
                                             .active(|a| a.bg(t::bg4()))
                                     })
                                     .when(!is_encrypted, |b| {
@@ -509,7 +527,7 @@ impl MyNoteApp {
                         .gap(px(10.))
                         .items_center()
                         .justify_between()
-                        .bg(t::teal_bg())
+                        .bg(t::unlocked_bg())
                         .border_b_1()
                         .border_color(t::line())
                         .child(
@@ -519,12 +537,12 @@ impl MyNoteApp {
                                 .child(
                                     Icon::new(LucideIcon::LockOpen)
                                         .xsmall()
-                                        .text_color(t::teal()),
+                                        .text_color(t::unlocked()),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.))
-                                        .text_color(t::fg())
+                                        .text_color(t::unlocked())
                                         .child("已临时解锁 · 编辑内容将自动加密保存"),
                                 ),
                         )
@@ -1059,8 +1077,8 @@ impl MyNoteApp {
                                                                 .px(px(6.))
                                                                 .py(px(1.))
                                                                 .rounded(px(4.))
-                                                                .bg(t::violet_bg())
-                                                                .text_color(t::violet())
+                                                                .bg(t::teal_bg())
+                                                                .text_color(t::teal())
                                                                 .child("由 MCP 写入"),
                                                         )
                                                     })
@@ -1087,6 +1105,11 @@ impl MyNoteApp {
                                                     .on_mouse_down(gpui::MouseButton::Left,cx.listener(|this,_,_,_|this.tab_ui.typing.interrupt()))
                                                     .child(
                                                         Textarea::new(&self.body_input)
+                                                            .context_menu(move|menu,_,cx|{
+                                                                let input=task_source.read(cx);
+                                                                let menu=gpui_component::input::default_context_menu(menu,input.context_menu_capabilities());
+                                                                if task_allowed&&!input.selected_range().is_empty(){menu.separator().menu("添加到待办",Box::new(super::TodoFromSelection))}else{menu}
+                                                            })
                                                             .on_paste(move |item,window,cx|{
                                                                 let Some(image)=item.entries().iter().find_map(|entry|match entry{
                                                                     gpui::ClipboardEntry::Image(image)=>Some(image.clone()),
@@ -1135,7 +1158,7 @@ impl MyNoteApp {
                                                         }))
                                                     ))
                                                     .children(self.wiki_layer(false, cx))
-                                                    .children(self.caret_for(&self.body_input)),
+                                                    .children(self.task_highlight(cx)).children(self.caret_for(&self.body_input)),
                                             ),
                                     )
                                 })
@@ -1565,6 +1588,7 @@ impl MyNoteApp {
                             .overflow_y_scroll()
                             .track_scroll(&self.outline_scroll)
                             .p(px(10.))
+                            .pr(px(super::SCROLL_GUTTER))
                             .gap(px(2.))
                             .when(headings.is_empty(), |col| {
                                 col.child(
@@ -2033,5 +2057,23 @@ impl Render for SmoothCaretOverlay {
             )
             .size_full(),
         )
+    }
+}
+
+#[cfg(test)]
+mod breadcrumb_tests {
+    use super::breadcrumb;
+
+    #[test]
+    fn full_title_survives_filename_shortening_and_layout_truncation() {
+        let title = "AI 自动化摘要 12 月 📚".repeat(10);
+        let (label, hint) = breadcrumb("收件箱", &title, Some("收件箱/AI 自动化摘要.md"));
+        assert_eq!(label, "收件箱  ›  AI 自动化摘要.md");
+        assert_eq!(hint, format!("{title}\n{label}"));
+        let (label, hint) = breadcrumb("工作/资料", &title, None);
+        assert_eq!(label, format!("工作  ›  资料  ›  {title}"));
+        assert_eq!(hint, label);
+        assert_eq!(breadcrumb("", "", None).1, "无标题");
+        assert_eq!(breadcrumb("", "计划", Some("计划.md")).1, "计划.md");
     }
 }

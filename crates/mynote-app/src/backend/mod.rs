@@ -152,6 +152,7 @@ pub use tray::{
 
 #[derive(Debug, Clone)]
 pub enum CardToMainAction {
+    TodosChanged(std::path::PathBuf),
     VaultMutated {
         updated: Option<Box<Note>>,
         immediate_sync: bool,
@@ -218,9 +219,13 @@ impl AppBackend {
         {
             let _ = vault.unlock(&secret);
         }
-        if let Err(error) = updates::startup() {
-            eprintln!("无法清理更新缓存：{error}");
-        }
+        let _ = std::thread::Builder::new()
+            .name("update-cache".into())
+            .spawn(|| {
+                if let Err(error) = updates::startup() {
+                    eprintln!("无法清理更新缓存，{error}");
+                }
+            });
         let backend = Arc::new(Self::new(config, vault));
         api::spawn_api_server(backend.clone());
         watcher::spawn_vault_watcher(backend.clone());

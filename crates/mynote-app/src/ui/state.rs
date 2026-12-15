@@ -19,6 +19,7 @@ pub enum ActiveOverlay {
     Table,
     Assets,
     Batch,
+    Todo,
     QuickCapture,
     FolderDialog { mode: FolderDialogMode },
     TagDialog { mode: TagDialogMode },
@@ -169,6 +170,7 @@ pub enum SettingsTab {
 
 #[derive(Debug, Clone)]
 pub enum ContextMenuKind {
+    ListSort,
     Note {
         note_id: String,
         title: String,

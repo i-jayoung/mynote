@@ -233,6 +233,10 @@ impl MyNoteApp {
     }
 
     fn start_backup_job(&mut self, job: Job, cx: &mut Context<Self>) {
+        if self.todos.busy || self.batch_busy {
+            self.backup_error("正在保存待办或批量处理笔记，请稍后再试".into(), cx);
+            return;
+        }
         if self.backup.busy() {
             return;
         }
@@ -565,6 +569,9 @@ impl MyNoteApp {
                 )
         };
         let row = || h_flex().gap(px(7.)).items_center();
+        let providers = super::helpers::ChoiceTrack::default();
+        let hosts = super::helpers::ChoiceTrack::default();
+        let intervals = super::helpers::ChoiceTrack::default();
         let last = saved
             .last_backup_at
             .map(fmt_date)
@@ -626,30 +633,34 @@ impl MyNoteApp {
                 )
             })
             .child(
-                row().children(
-                    [
-                        Provider::Local,
-                        Provider::WebDav,
-                        Provider::S3,
-                        Provider::Git,
-                        Provider::Cloud,
-                    ]
-                    .into_iter()
-                    .map(|kind| {
-                        action_btn(kind.label(), kind.label(), kind == c.provider).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.backup.mask(window, cx);
-                                this.backup.draft.provider = kind;
-                                this.modal_focus_pending = true;
-                                cx.notify();
-                            }),
-                        )
-                    }),
-                ),
+                row()
+                    .id("backup-providers")
+                    .relative()
+                    .child(providers.clone())
+                    .children(
+                        [
+                            Provider::Local,
+                            Provider::WebDav,
+                            Provider::S3,
+                            Provider::Git,
+                            Provider::Cloud,
+                        ]
+                        .into_iter()
+                        .map(|kind| {
+                            providers.button(kind.label(), kind == c.provider).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.backup.mask(window, cx);
+                                    this.backup.draft.provider = kind;
+                                    this.modal_focus_pending = true;
+                                    cx.notify();
+                                }),
+                            )
+                        }),
+                    ),
             );
-        panel =
-            match c.provider {
-                Provider::Local => panel.child(
+        panel = match c.provider {
+            Provider::Local => {
+                panel.child(
                     row()
                         .child(
                             div()
@@ -671,63 +682,68 @@ impl MyNoteApp {
                                 }
                             }),
                         )),
-                ),
-                Provider::WebDav => panel
-                    .child(
-                        row().child(section_hint("地址预设")).children(
-                            [
-                                ("坚果云", "https://dav.jianguoyun.com/dav/"),
-                                ("群晖", "https://nas.example.com:5006/"),
-                                ("Alist", "https://alist.example.com/dav/"),
-                            ]
-                            .into_iter()
-                            .map(|(label, url)| {
-                                action_btn(label, label, false).on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.backup.inputs["dav"]
-                                            .update(cx, |s, cx| s.set_value(url, window, cx));
-                                    },
-                                ))
-                            }),
-                        ),
-                    )
-                    .child(field("dav", "服务器地址"))
-                    .child(field("user", "账号"))
-                    .child(field("password", "应用密码"))
-                    .child(field("davdir", "远端目录")),
-                Provider::S3 => panel
-                    .child(field("endpoint", "Endpoint"))
-                    .child(field("bucket", "Bucket"))
-                    .child(field("region", "Region"))
-                    .child(field("access", "Access Key"))
-                    .child(field("secret", "Secret Key"))
-                    .child(field("prefix", "目录前缀"))
-                    .child(
-                        row().child(
-                            action_btn(
-                                "s3-path",
-                                if c.s3.path_style {
-                                    "路径式寻址 ✓"
-                                } else {
-                                    "虚拟主机式寻址"
+                )
+            }
+            Provider::WebDav => panel
+                .child(
+                    row().child(section_hint("地址预设")).children(
+                        [
+                            ("坚果云", "https://dav.jianguoyun.com/dav/"),
+                            ("群晖", "https://nas.example.com:5006/"),
+                            ("Alist", "https://alist.example.com/dav/"),
+                        ]
+                        .into_iter()
+                        .map(|(label, url)| {
+                            action_btn(label, label, false).on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.backup.inputs["dav"]
+                                        .update(cx, |s, cx| s.set_value(url, window, cx));
                                 },
-                                false,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let s = &mut this.backup.draft.s3;
-                                s.path_style = !s.path_style;
-                                cx.notify();
-                            })),
-                        ),
+                            ))
+                        }),
                     ),
-                Provider::Cloud => {
-                    panel.child(section_hint("使用当前已连接的私有云库，强制加密备份。"))
-                }
-                Provider::Git => panel
-                    .child(
-                        row().children([GitHostKind::GitHub, GitHostKind::Gitee].into_iter().map(
+                )
+                .child(field("dav", "服务器地址"))
+                .child(field("user", "账号"))
+                .child(field("password", "应用密码"))
+                .child(field("davdir", "远端目录")),
+            Provider::S3 => panel
+                .child(field("endpoint", "Endpoint"))
+                .child(field("bucket", "Bucket"))
+                .child(field("region", "Region"))
+                .child(field("access", "Access Key"))
+                .child(field("secret", "Secret Key"))
+                .child(field("prefix", "目录前缀"))
+                .child(
+                    row().child(
+                        action_btn(
+                            "s3-path",
+                            if c.s3.path_style {
+                                "路径式寻址 ✓"
+                            } else {
+                                "虚拟主机式寻址"
+                            },
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let s = &mut this.backup.draft.s3;
+                            s.path_style = !s.path_style;
+                            cx.notify();
+                        })),
+                    ),
+                ),
+            Provider::Cloud => {
+                panel.child(section_hint("使用当前已连接的私有云库，强制加密备份。"))
+            }
+            Provider::Git => panel
+                .child(
+                    row()
+                        .id("backup-hosts")
+                        .relative()
+                        .child(hosts.clone())
+                        .children([GitHostKind::GitHub, GitHostKind::Gitee].into_iter().map(
                             |host| {
-                                action_btn(host.label(), host.label(), host == c.git.host).on_click(
+                                hosts.button(host.label(), host == c.git.host).on_click(
                                     cx.listener(move |this, _, window, cx| {
                                         if this.backup.draft.git.host != host {
                                             this.backup.draft.git.host = host;
@@ -739,37 +755,43 @@ impl MyNoteApp {
                                 )
                             },
                         )),
-                    )
-                    .child(field("repo", "私有仓库"))
-                    .child(field("branch", "已有分支"))
-                    .child(field("token", "Token"))
-                    .child(field("gitdir", "仓库目录"))
-                    .child(section_hint(
-                        "通过 API 提交 ZIP。删除旧快照不会抹去 Git 提交历史。",
-                    )),
-            };
+                )
+                .child(field("repo", "私有仓库"))
+                .child(field("branch", "已有分支"))
+                .child(field("token", "Token"))
+                .child(field("gitdir", "仓库目录"))
+                .child(section_hint(
+                    "通过 API 提交 ZIP。删除旧快照不会抹去 Git 提交历史。",
+                )),
+        };
         panel = panel
             .child(section_hint(
                 "测试连接不会保存设置。立即备份会同时保存设置。请使用独立的备份目录。",
             ))
             .child(div().h(px(1.)).bg(t::line()))
             .child(
-                row().child(section_h3("定时备份")).children(
-                    [
-                        BackupInterval::Manual,
-                        BackupInterval::Every1Hour,
-                        BackupInterval::Every6Hours,
-                        BackupInterval::Daily,
-                    ]
-                    .into_iter()
-                    .map(|interval| {
-                        action_btn(interval.label(), interval.label(), interval == c.interval)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.backup.draft.interval = interval;
-                                cx.notify();
-                            }))
-                    }),
-                ),
+                row()
+                    .id("backup-intervals")
+                    .relative()
+                    .child(intervals.clone())
+                    .child(section_h3("定时备份"))
+                    .children(
+                        [
+                            BackupInterval::Manual,
+                            BackupInterval::Every1Hour,
+                            BackupInterval::Every6Hours,
+                            BackupInterval::Daily,
+                        ]
+                        .into_iter()
+                        .map(|interval| {
+                            intervals
+                                .button(interval.label(), interval == c.interval)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.backup.draft.interval = interval;
+                                    cx.notify();
+                                }))
+                        }),
+                    ),
             )
             .child(
                 row()

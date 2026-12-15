@@ -90,7 +90,8 @@ impl Document {
                     continue;
                 }
             }
-            if matches!(line.get(..3), Some("- [" | "* [" | "+ ["))
+            if !note.ignore_tasks
+                && matches!(line.get(..3), Some("- [" | "* [" | "+ ["))
                 && matches!(line.get(3..5), Some(" ]" | "x]" | "X]"))
                 && line[5..].chars().next().is_none_or(char::is_whitespace)
             {

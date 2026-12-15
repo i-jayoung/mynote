@@ -13,6 +13,7 @@ pub mod models;
 pub mod review;
 pub mod secure_vault;
 pub mod snapshot;
+pub mod todos;
 pub mod vault;
 
 pub use backup::{

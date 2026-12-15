@@ -698,3 +698,73 @@ fn overlapping_same_line_edit_still_preserves_conflict_copy() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn two_secure_devices_create_edit_and_recover_todos_offline() -> Result<()> {
+    use mynote_core::todos::TodoItem;
+    let temp = tempfile::tempdir()?;
+    let (key, _) = KeyManager::create(VaultMode::Secure, "offline-test-passphrase")?;
+    let id = key.header.id.clone();
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    let a = RwLock::new(Vault::create_secure(
+        &first,
+        key.header.unlock("offline-test-passphrase")?,
+        &Tree::new(),
+    )?);
+    let b = RwLock::new(Vault::create_secure(&second, key, &Tree::new())?);
+    let cloud = Cloud::default();
+    let mut x = SyncEngine::open(&temp.path().join("one.db"), &id)?;
+    let mut y = SyncEngine::open(&temp.path().join("two.db"), &id)?;
+    let t = TodoItem::new("核对账单".into(), "2026-12-15".into());
+    let other = TodoItem::new("整理资料".into(), "2026-12-16".into());
+    a.read().unwrap().change_todos(&[(None, Some(t.clone()))])?;
+    b.read()
+        .unwrap()
+        .change_todos(&[(None, Some(other.clone()))])?;
+    x.run(&a, &first, &cloud, false)?;
+    assert_eq!(y.run(&b, &second, &cloud, false)?.conflicts, 0);
+    x.run(&a, &first, &cloud, false)?;
+    assert_eq!(a.read().unwrap().load_todos()?.items.len(), 2);
+    let mut edit = t.clone();
+    edit.text = "核对上月账单".into();
+    let mut tick = t.clone();
+    tick.done = true;
+    tick.completed_at = Some(t.created_at + 1);
+    a.read()
+        .unwrap()
+        .change_todos(&[(Some(t.clone()), Some(edit))])?;
+    b.read()
+        .unwrap()
+        .change_todos(&[(Some(t.clone()), Some(tick))])?;
+    x.run(&a, &first, &cloud, false)?;
+    assert_eq!(y.run(&b, &second, &cloud, false)?.conflicts, 0);
+    x.run(&a, &first, &cloud, false)?;
+    let merged = a.read().unwrap().load_todos()?;
+    assert_eq!(merged, b.read().unwrap().load_todos()?);
+    assert!(
+        merged
+            .items
+            .iter()
+            .any(|i| i.text == "核对上月账单" && i.done)
+    );
+    // Deleting on one replica must not erase the offline edit on the other.
+    let mut offline = other.clone();
+    offline.text = "保留离线修改".into();
+    a.read()
+        .unwrap()
+        .change_todos(&[(Some(other.clone()), None)])?;
+    b.read()
+        .unwrap()
+        .change_todos(&[(Some(other), Some(offline))])?;
+    x.run(&a, &first, &cloud, false)?;
+    assert_eq!(y.run(&b, &second, &cloud, false)?.conflicts, 1);
+    let vault = b.read().unwrap();
+    assert!(vault.list_notes(&Default::default())?.is_empty());
+    let copies = vault.todo_conflicts()?;
+    assert_eq!(copies.len(), 1);
+    let restored = vault.recover_todos(&copies[0])?;
+    assert!(restored.items.iter().any(|t| t.text == "保留离线修改"));
+    assert_eq!(restored.items.len(), 2);
+    Ok(())
+}

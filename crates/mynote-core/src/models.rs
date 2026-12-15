@@ -10,6 +10,8 @@ pub struct Note {
     pub pinned: bool,
     #[serde(default)]
     pub encrypted: bool,
+    #[serde(default)]
+    pub ignore_tasks: bool,
     pub source: String, // "user" | "api" | "mcp"
     pub tags: Vec<String>,
     pub created: i64, // unix ms
@@ -28,6 +30,8 @@ pub struct NoteSummary {
     pub pinned: bool,
     #[serde(default)]
     pub encrypted: bool,
+    #[serde(default)]
+    pub ignore_tasks: bool,
     pub source: String,
     pub tags: Vec<String>,
     pub created: i64,
@@ -54,6 +58,7 @@ impl From<&Note> for NoteSummary {
             snippet,
             pinned: n.pinned,
             encrypted: n.encrypted,
+            ignore_tasks: n.ignore_tasks,
             source: n.source.clone(),
             tags: n.tags.clone(),
             created: n.created,

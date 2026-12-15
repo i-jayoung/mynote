@@ -15,6 +15,10 @@ pub struct Frontmatter {
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub encrypted: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ignore_tasks: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -40,6 +44,11 @@ fn parts(raw: &str) -> Option<(&str, &str)> {
         .or_else(|| rest.strip_suffix("\n---").map(|yaml| (yaml, "")))
 }
 
+pub(crate) fn cached_body(raw: &str) -> Option<String> {
+    let normalized = normalize_lines(raw);
+    let (_, body) = parts(&normalized)?;
+    Some(body.strip_prefix('\n').unwrap_or(body).to_owned())
+}
 pub fn parse_markdown(raw: &str) -> (Option<Frontmatter>, String) {
     let normalized = normalize_lines(raw);
     if let Some((yaml, body)) = parts(&normalized)
@@ -87,7 +96,7 @@ pub fn merge_fields(original: &str, new: &str) -> String {
             serde_yaml::from_str::<serde_yaml::Mapping>(next),
         )
     {
-        for k in ["tags", "encrypted"] {
+        for k in ["tags", "encrypted", "ignore_tasks"] {
             old.remove(k);
         }
         old.extend(fresh);
@@ -107,6 +116,8 @@ pub fn normalized(raw: &str, path: &str, force: bool) -> Result<(String, String)
         f
     } else {
         let mut fallback = Frontmatter {
+            kind: None,
+            ignore_tasks: false,
             id: String::new(),
             title: std::path::Path::new(path)
                 .file_stem()

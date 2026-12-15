@@ -4,39 +4,49 @@
 
 MyNote 坚持**本地优先**与**隐私保护**：不登录即可直接管理任意本地 `.md` 目录，登录云端后自动切换到端到端加密的专属云空间；内置多标签工作区、双向链接、悬浮桌面便签、多平台加密备份，以及开箱即用的 **本地 HTTP API**、**MCP Server** 与 **AI Skill**。
 
-- **当前正式版本**：`v0.4.8`（[GitHub Releases](https://github.com/i-jayoung/mynote/releases/latest) · [历次更新](docs/CHANGELOG.md)）
+- **当前正式版本**：`v0.5.0`（[GitHub Releases](https://github.com/i-jayoung/mynote/releases/latest) · [历次更新](docs/CHANGELOG.md)）
 - **云端同步服务**：[mynote.demoo.org](https://mynote.demoo.org/v1/health)
 - **开源协议**：[MIT License](LICENSE)
 
 ---
 
-## 下载与安装（v0.4.8）
+## 待办与批量操作
+
+[使用步骤与性能对照](docs/TODO_TRIAL_0.5.0.md)。多设备同步时请先升级所有客户端。旧版可能把待办文件当作普通笔记，请勿用旧版编辑该文件。
+
+- 点击「待办事项 → ＋新增待办」，输入一行内容，按 Enter 保存。日期默认今天，月历直接展开。点「今天、明天、下周一」或日历改期，左下角可核对完整日期。选中未加密笔记中的文字后，右键「添加到待办」会保留原文。
+- 「全部」「独立待办」「来自笔记」「未完成」「已完成」「今天」「其他日期」每次选一个，底色滑到当前选项，还可以叠加搜索。「今天」包含已完成事项。笔记标题等于当天日期，或任务文字中含当天日期，都能匹配。
+- 单击独立待办选中并在右栏显示起始页，双击或右键选择「编辑」修改。单击笔记任务会定位并高亮原文。在待办列表右键可忽略整篇笔记，展开「来自笔记 → 已忽略的笔记」可以恢复。**删除笔记任务会在确认后删除原文对应行**，可通过短时提示撤销。
+- 右键选择「多选」或 Ctrl / Cmd 单击可进入选择模式。Shift 单击连续选择。列表获得焦点后，Ctrl / Cmd + A 全选，Esc 退出。批量改期只修改独立待办。最近访问的「移除记录」保留笔记。
+- 独立待办保存在库根目录的 `_mynote_todos.md`，随库同步和备份。保留这个文件和每行末尾的编号。安全库沿用加密存储。待办列表出现「核对同步冲突」时，恢复副本后核对重复或不同的内容。
+
+## 下载与安装（v0.5.0）
 
 ### 方式一：应用内一键更新（推荐）
 
-**已有 v0.3.10 或更高版本**，点击左下角版本号或打开 **设置 → 关于与更新 → 检查更新** 即可自动获取并校验 `v0.4.8`。安装版支持自动下载与退出时升级；便携版下载同架构压缩包后手动解压替换。无需安装编译工具或下载源码。
+**已有 v0.3.10 或更高版本**，点击左下角版本号或打开 **设置 → 关于与更新 → 检查更新** 即可自动获取并校验 `v0.5.0`。安装版支持自动下载与退出时升级；便携版下载同架构压缩包后手动解压替换。无需安装编译工具或下载源码。
 
-### 方式二：直接下载 v0.4.8 安装包或便携版
+### 方式二：直接下载 v0.5.0 安装包或便携版
 
 所有官方构建均包含桌面应用 `MyNote` 与同架构 `mynote-mcp`：
 
 | 平台与架构 | 安装向导（推荐） | 免安装便携版 |
 | --- | --- | --- |
-| **Windows x64**（Intel / AMD 64 位） | [MyNote-0.4.8-windows-x64-Setup.exe](https://mynote.demoo.org/v1/updates/0.4.8/MyNote-0.4.8-windows-x64-Setup.exe) | [MyNote-0.4.8-windows-x64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.8/MyNote-0.4.8-windows-x64-portable.zip) |
-| **Windows ARM64** | [MyNote-0.4.8-windows-arm64-Setup.exe](https://mynote.demoo.org/v1/updates/0.4.8/MyNote-0.4.8-windows-arm64-Setup.exe) | [MyNote-0.4.8-windows-arm64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.8/MyNote-0.4.8-windows-arm64-portable.zip) |
-| **macOS Apple Silicon**（M 系列） | [MyNote-0.4.8-macos-arm64.pkg](https://mynote.demoo.org/v1/updates/0.4.8/MyNote-0.4.8-macos-arm64.pkg) | [MyNote-0.4.8-macos-arm64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.8/MyNote-0.4.8-macos-arm64-portable.zip) |
-| **macOS Intel**（x86_64） | [MyNote-0.4.8-macos-x86_64.pkg](https://mynote.demoo.org/v1/updates/0.4.8/MyNote-0.4.8-macos-x86_64.pkg) | [MyNote-0.4.8-macos-x86_64-portable.zip](https://mynote.demoo.org/v1/updates/0.4.8/MyNote-0.4.8-macos-x86_64-portable.zip) |
+| **Windows x64**（Intel / AMD 64 位） | [MyNote-0.5.0-windows-x64-Setup.exe](https://mynote.demoo.org/v1/updates/0.5.0/MyNote-0.5.0-windows-x64-Setup.exe) | [MyNote-0.5.0-windows-x64-portable.zip](https://mynote.demoo.org/v1/updates/0.5.0/MyNote-0.5.0-windows-x64-portable.zip) |
+| **Windows ARM64** | [MyNote-0.5.0-windows-arm64-Setup.exe](https://mynote.demoo.org/v1/updates/0.5.0/MyNote-0.5.0-windows-arm64-Setup.exe) | [MyNote-0.5.0-windows-arm64-portable.zip](https://mynote.demoo.org/v1/updates/0.5.0/MyNote-0.5.0-windows-arm64-portable.zip) |
+| **macOS Apple Silicon**（M 系列） | [MyNote-0.5.0-macos-arm64.pkg](https://mynote.demoo.org/v1/updates/0.5.0/MyNote-0.5.0-macos-arm64.pkg) | [MyNote-0.5.0-macos-arm64-portable.zip](https://mynote.demoo.org/v1/updates/0.5.0/MyNote-0.5.0-macos-arm64-portable.zip) |
+| **macOS Intel**（x86_64） | [MyNote-0.5.0-macos-x86_64.pkg](https://mynote.demoo.org/v1/updates/0.5.0/MyNote-0.5.0-macos-x86_64.pkg) | [MyNote-0.5.0-macos-x86_64-portable.zip](https://mynote.demoo.org/v1/updates/0.5.0/MyNote-0.5.0-macos-x86_64-portable.zip) |
 
 如需含离线自动选架构引导器（`Install-Windows.cmd` / `Install-Mac.command`）与完整 `.sha256` 校验文件的合集包，请前往 [GitHub Releases](https://github.com/i-jayoung/mynote/releases/latest) 下载。
 
 > **签名提示**：更新清单与安装包摘要使用 **Ed25519** 签名校验，但当前安装包尚未配置 Windows Authenticode 代码签名和 Apple Developer ID 签名/公证，操作系统首次运行时可能提示未知发布者。详见[安装步骤](#安装说明)与[更新说明与故障排查](docs/UPDATES.md)。
 
-### v0.4.8 主要更新
+### v0.5.0 主要更新
 
-- **秒开启动，消除「正在索引…」卡顿**：启动线程与 GPU / 字体初始化并行完成冷启动扫描，`index.sqlite` 启用 WAL 模式，独立索引线程优先向界面交付笔记，避免首次打开卡在「正在读取笔记…」。
-- **跳转笔记自动滚动定位到可视范围**：点击 `[[关联链接]]`、关联笔记面板、今日笔记/日历、命令面板搜索、切换标签页、前进/后退、恢复关闭标签及快捷键切篇时，左侧笔记列表自动切到可见视图并滚动定位选中卡片。
-- **彻底修复主界面「未响应」与输入卡顿**：周期工作区保存、窗口位置写入、桌面卡片恢复、文件监听刷新与云端同步重建全部移出主 UI 线程，桌面卡片与加密笔记后台异步无卡顿输入。
-- **工具栏一键关联内部笔记与界面打磨**：工具栏「链接」右侧新增「关联」按钮；默认主界面加宽至 `1340 × 820`；登录过渡文案精简为「正在登录中...」。
+- 独立待办与笔记任务统一显示，支持按日期筛选、跳转原文、改期、批量编辑和撤销删除。
+- 列表可按类型、来源、创建时间、修改时间或拼音排序。每个列表单独记住排序方式。
+- 启动时先展示缓存或首批笔记，后台继续索引。批量编辑每页显示 8 项，减少一次性创建的控件。
+- 外部修改后重新核对任务行。库迁移遇到同名待办时保留可恢复副本。实时连接断开时自动恢复轮询。
 
 完整变更记录见 [docs/CHANGELOG.md](docs/CHANGELOG.md)，工作区升级细节见 [docs/V0.4.0.md](docs/V0.4.0.md)。
 

@@ -78,6 +78,17 @@ fn native_workspace_smoke() -> anyhow::Result<()> {
         })?.id);
     }
     let stress = std::env::var_os("MYNOTE_WORKSPACE_STRESS").is_some();
+    if !stress {
+        vault.create_note(CreateNoteInput {
+            title: Some("长笔记定位".into()),
+            body: Some(format!(
+                "{}- [ ] 深处的任务 🐾\n{}",
+                "中文段落\n".repeat(510),
+                "结束段落\n".repeat(60)
+            )),
+            ..Default::default()
+        })?;
+    }
     let vault = if stress {
         let existing = vault.list_notes(&Default::default())?.len();
         for index in existing..10_000 {
@@ -183,40 +194,77 @@ fn run_window(
                             .unwrap();
                         });
                         if stress {
-                            for _ in 0..120 {
-                                if cx.update(|cx| {
+                            let size = std::env::var("MYNOTE_PROBE_SIZE")
+                                .ok()
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or(10000);
+                            let full_probe = std::env::var_os("MYNOTE_PROBE_SIZE").is_some();
+                            let (mut frame, mut first, mut active, mut last, mut gap) =
+                                (0u128, 0u128, 0u128, 0u128, 0u128);
+                            let mut finished = false;
+                            for _ in 0..6000 {
+                                finished = cx.update(|cx| {
                                     cx.update_window(handle.into(), |_, window, cx| {
                                         if window.viewport_size().width < px(1000.) {
                                             return false;
                                         }
-                                        window.draw(cx).clear(cx);
+                                        let now = started.elapsed().as_micros();
+                                        if last != 0 {
+                                            gap = gap.max(now - last);
+                                        }
+                                        last = now;
                                         let app = view.read(cx);
-                                        assert_eq!(app.notes.len(), 10_000);
-                                        assert_eq!(app.active_note.as_ref().unwrap().id, ids[0]);
-                                        println!(
-                                            "first_frame_us={}",
-                                            started.elapsed().as_micros()
-                                        );
-                                        true
+                                        let notes = app.notes.len();
+                                        let opened = app
+                                            .active_note
+                                            .as_ref()
+                                            .is_some_and(|n| n.id == ids[0]);
+                                        let ready = notes == size
+                                            && opened
+                                            && (!full_probe || app.catalog_job.is_none());
+                                        if frame == 0
+                                            || first == 0 && notes > 0
+                                            || active == 0 && opened
+                                            || ready
+                                        {
+                                            window.draw(cx).clear(cx);
+                                        }
+                                        let t = started.elapsed().as_micros();
+                                        if frame == 0 {
+                                            frame = t;
+                                        }
+                                        if first == 0 && notes > 0 {
+                                            first = t;
+                                        }
+                                        if active == 0 && opened {
+                                            active = t;
+                                        }
+                                        if ready {
+                                            println!("probe_us={frame},{first},{active},{t},{gap}");
+                                            println!("first_frame_us={t}");
+                                        }
+                                        ready
                                     })
                                     .unwrap()
-                                }) {
-                                    if first_frame_only {
-                                        reached.store(2010, Ordering::Release);
-                                        cx.update(|cx| cx.quit());
-                                        return;
-                                    }
+                                });
+                                if finished {
                                     break;
                                 }
                                 cx.background_executor()
                                     .timer(Duration::from_millis(5))
                                     .await;
                             }
+                            assert!(finished, "timed out waiting for workspace");
+                            if first_frame_only {
+                                reached.store(2010, Ordering::Release);
+                                close_test_windows(cx);
+                                return;
+                            }
                         }
-                        assert!(!first_frame_only, "timed out waiting for window geometry");
                         for _ in 0..1200 {
                             if cx.update(|cx| {
                                 view.read(cx).catalog_job.is_none()
+                                    && view.read(cx).todos.loaded
                                     && cx
                                         .update_window(handle.into(), |_, window, _| {
                                             window.viewport_size().width >= px(1000.)
@@ -228,6 +276,194 @@ fn run_window(
                             cx.background_executor()
                                 .timer(Duration::from_millis(25))
                                 .await;
+                        }
+                        if !stress {
+                            for step in 0..24 {
+                                if step == 1 {
+                                    use super::list_sort::ListSort;
+                                    for (index, expected) in
+                                        [(5, ListSort::Title), (0, ListSort::Default)]
+                                    {
+                                        let button = cx.update(|c| {
+                                            view.read(c).note_list_follow.sort_anchor.bounds()
+                                        });
+                                        assert!(button.size.width > px(20.));
+                                        let option = gpui::point(
+                                            button.origin.x - px(55.),
+                                            button.origin.y
+                                                + button.size.height
+                                                + px(25. + index as f32 * 32.),
+                                        );
+                                        for pos in [button.center(), option] {
+                                            cx.update(|c| {
+                                                c.update_window(handle.into(), |_, w, c| {
+                                                    click_at(pos, w, c);
+                                                    w.draw(c).clear(c);
+                                                })
+                                                .unwrap()
+                                            });
+                                            cx.background_executor()
+                                                .timer(Duration::from_millis(210))
+                                                .await;
+                                            cx.update(|c| {
+                                                c.update_window(handle.into(), |_, w, c| {
+                                                    w.draw(c).clear(c)
+                                                })
+                                                .unwrap()
+                                            });
+                                        }
+                                        assert_eq!(
+                                            cx.update(|c| view.read(c).list_sort()),
+                                            expected
+                                        );
+                                    }
+                                    eprintln!("list sort popup, A-Z and default order passed");
+                                    let probe =
+                                        cx.update(|c| view.read(c).todos.filter_probe.clone());
+                                    let (_, start) =
+                                        probe.get().expect("filter background painted");
+                                    let center = start.center();
+                                    let horizontal =
+                                        gpui::point(center.x + start.size.width + px(6.), center.y);
+                                    let lower =
+                                        gpui::point(horizontal.x + px(26.), center.y + px(36.));
+                                    let mut in_flight = false;
+                                    for position in [horizontal, lower, center] {
+                                        cx.update(|c| {
+                                            c.update_window(handle.into(), |_, w, c| {
+                                                click_at(position, w, c);
+                                            })
+                                            .unwrap()
+                                        });
+                                        for _ in 0..if position == center { 30 } else { 2 } {
+                                            cx.background_executor()
+                                                .timer(Duration::from_millis(16))
+                                                .await;
+                                            cx.update(|c| {
+                                                c.update_window(handle.into(), |_, w, c| {
+                                                    w.draw(c).clear(c)
+                                                })
+                                                .unwrap()
+                                            });
+                                            let (actual, target) = probe.get().unwrap();
+                                            assert!(
+                                                target.contains(&position),
+                                                "wrong selected button: {target:?} vs {position:?}"
+                                            );
+                                            in_flight |= actual != target;
+                                        }
+                                    }
+                                    let (actual, target) = probe.get().unwrap();
+                                    assert_eq!(target, start);
+                                    assert_eq!(actual, target);
+                                    assert!(in_flight || cx.update(|c| c.reduce_motion()));
+                                    eprintln!("filter slide across rows and interruption passed");
+                                }
+                                if step == 2 {
+                                    let (calendar, shortcuts) = cx.update(|c| {
+                                        let t = &view.read(c).todos;
+                                        (t.calendar_probe.clone(), t.quick_probe.clone())
+                                    });
+                                    let mut origins = None;
+                                    for button in [0., 1., 2., 0.] {
+                                        for _ in 0..5 {
+                                            cx.background_executor()
+                                                .timer(Duration::from_millis(32))
+                                                .await;
+                                            cx.update(|c| {
+                                                c.update_window(handle.into(), |_, w, c| {
+                                                    w.draw(c).clear(c)
+                                                })
+                                                .unwrap()
+                                            });
+                                        }
+                                        let (_, day) =
+                                            calendar.get().expect("calendar open by default");
+                                        let (_, selected) =
+                                            shortcuts.get().expect("date shortcut selected");
+                                        assert!(day.top() > selected.bottom());
+                                        let start = *origins.get_or_insert(selected);
+                                        assert_eq!(selected.size, start.size);
+                                        assert_eq!(selected.top(), start.top());
+                                        let point = gpui::point(
+                                            start.center().x + (start.size.width + px(7.)) * button,
+                                            start.center().y,
+                                        );
+                                        cx.update(|c| {
+                                            c.update_window(handle.into(), |_, w, c| {
+                                                click_at(point, w, c)
+                                            })
+                                            .unwrap()
+                                        });
+                                        assert!(shortcuts.get().unwrap().1.contains(&point));
+                                    }
+                                    eprintln!(
+                                        "initial calendar and fixed shortcut geometry passed"
+                                    );
+                                }
+                                if step == 11 {
+                                    // Single-item list isolates layout from the expected sort.
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(220))
+                                        .await;
+                                    let before =
+                                        cx.update(|c| view.read(c).todos.first_text.bounds());
+                                    assert!(before.size.width > px(30.));
+                                    for expected in [false, true] {
+                                        cx.update(|c| {
+                                            c.update_window(handle.into(), |_, w, c| {
+                                                click_at(
+                                                    gpui::point(
+                                                        before.left() - px(17.),
+                                                        before.center().y,
+                                                    ),
+                                                    w,
+                                                    c,
+                                                );
+                                            })
+                                            .unwrap();
+                                        });
+                                        for _ in 0..5 {
+                                            cx.background_executor()
+                                                .timer(Duration::from_millis(28))
+                                                .await;
+                                            cx.update(|c| {
+                                                c.update_window(handle.into(), |_, w, c| {
+                                                    w.draw(c).clear(c);
+                                                    let app = view.read(c);
+                                                    assert_eq!(app.probe_checked(), expected);
+                                                    assert_eq!(
+                                                        app.todos.first_text.bounds(),
+                                                        before,
+                                                        "checkbox moved task text"
+                                                    );
+                                                })
+                                                .unwrap();
+                                            });
+                                        }
+                                    }
+                                    eprintln!("checkbox layout stable over 10 samples");
+                                }
+                                for _ in 0..400 {
+                                    if cx.update(|cx| !view.read(cx).todos.busy) {
+                                        break;
+                                    }
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(5))
+                                        .await;
+                                }
+                                cx.update(|cx| {
+                                    cx.update_window(handle.into(), |_, w, c| {
+                                        view.update(c, |app, c| app.probe_todos(step, w, c));
+                                        w.draw(c).clear(c);
+                                    })
+                                    .unwrap()
+                                });
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(16))
+                                    .await;
+                            }
+                            eprintln!("native todo workflow passed");
                         }
                         let mut times = Vec::new();
                         let mut switches = Vec::new();
@@ -357,7 +593,19 @@ fn run_window(
                                     let visits = app.workspace.recent.len();
                                     app.workspace = Default::default();
                                     app.active_note = None;
-                                    app.restore_workspace(window, cx);
+                                    let session = workspace::Workspace::load(
+                                        &app.backend.vault.read().unwrap(),
+                                    );
+                                    app.apply_stage(
+                                        search::Stage::Session(Box::new(session)),
+                                        window,
+                                        cx,
+                                    );
+                                    app.passive_select(
+                                        app.workspace.id().map(str::to_owned),
+                                        window,
+                                        cx,
+                                    );
                                     assert_eq!(app.workspace.tabs.len(), 50);
                                     assert!(app.workspace.tabs[0].pinned);
                                     assert_eq!(app.workspace.recent.len(), visits);
@@ -764,7 +1012,7 @@ fn run_window(
                     }
                     Err(error) => eprintln!("window failed {error}"),
                 }
-                cx.update(|cx| cx.quit());
+                close_test_windows(cx);
             })
             .detach();
         });
@@ -773,6 +1021,17 @@ fn run_window(
         if stress { 2010 } else { 50 }
     );
     Ok(())
+}
+
+// Win32 schedules HWND destruction on the foreground executor. Drop the
+// windows while the message pump is still running, before TLS teardown.
+fn close_test_windows(cx: &mut gpui::AsyncApp) {
+    cx.update(|cx| {
+        for handle in cx.windows() {
+            let _ = cx.update_window(handle, |_, window, _| window.remove_window());
+        }
+    });
+    cx.update(|cx| cx.quit());
 }
 
 fn step_typing(app: &mut MyNoteApp, window: &mut Window, cx: &mut Context<MyNoteApp>) {

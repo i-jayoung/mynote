@@ -40,6 +40,7 @@ impl MyNoteApp {
 
         let content: AnyElement = match target_overlay {
             ActiveOverlay::None => return None,
+            ActiveOverlay::Todo => self.todo_modal(cx).into_any_element(),
             ActiveOverlay::Batch => self.batch_modal(cx).into_any_element(),
             ActiveOverlay::Assets => self.asset_modal(window, cx).into_any_element(),
             ActiveOverlay::Table => self.table_modal(window, cx).into_any_element(),
@@ -69,7 +70,13 @@ impl MyNoteApp {
 
         let anim_id: SharedString = format!("overlay-anim-{}", self.overlay_seq).into();
         let bg_anim_id: SharedString = format!("overlay-bg-{}", self.overlay_seq).into();
-        let card_dur = if closing { 170 } else { 240 };
+        let card_dur = if matches!(target_overlay, ActiveOverlay::Todo) {
+            160
+        } else if closing {
+            170
+        } else {
+            240
+        };
         let bg_dur = if closing { 160 } else { 180 };
         // Command Palette stays anchored near the upper third (Spotlight style) so dynamic search
         // results grow downward without jumping; all other dialogs center cleanly in the viewport.
@@ -280,7 +287,7 @@ impl MyNoteApp {
                         v_flex()
                             .w_full()
                             .pl(px(6.))
-                            .pr(px(14.))
+                            .pr(px(super::SCROLL_GUTTER))
                             .py(px(6.))
                             .gap(px(2.))
                             .when(note_rows.is_empty(), |col| {
@@ -431,7 +438,7 @@ impl MyNoteApp {
                         v_flex()
                             .w_full()
                             .pl(px(6.))
-                            .pr(px(14.))
+                            .pr(px(super::SCROLL_GUTTER))
                             .py(px(6.))
                             .gap(px(2.))
                             .when(!note_rows.is_empty(), |s| {

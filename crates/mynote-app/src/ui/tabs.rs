@@ -26,13 +26,14 @@ pub(super) struct TabUi {
     pub collapsed_relations: HashSet<&'static str>,
     pub suggestions: Option<String>,
     pub repair: Option<String>,
-    pub task_filter: usize,
+
     pub resizing: Option<usize>,
     pub bounds: Option<[f32; 4]>,
     last_sync: Option<Instant>,
     fingerprint: Option<u64>,
     saving_fingerprint: Option<u64>,
-    blocked: bool,
+    pub(super) blocked: bool,
+    pub(super) awaiting_workspace: bool,
 }
 
 pub(crate) fn initial_bounds(cx: &App) -> Option<gpui::Bounds<Pixels>> {
@@ -191,6 +192,7 @@ impl MyNoteApp {
 
     pub(super) fn checkpoint_workspace(&mut self, force: bool, cx: &mut Context<Self>) {
         if self.guard.locked
+            || self.tab_ui.awaiting_workspace
             || (!force && self.catalog_job.is_some())
             || self.tab_ui.blocked
             || (!force
@@ -270,38 +272,6 @@ impl MyNoteApp {
             });
         })
         .detach();
-    }
-
-    pub(super) fn restore_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.guard.locked {
-            return;
-        }
-        let result = Workspace::load(&self.backend.vault.read().unwrap());
-        let mut initial = self.notes.first().map(|note| note.id.clone());
-        match result {
-            Ok(Some(mut workspace)) => {
-                if self.catalog_job.is_none() {
-                    workspace.retain(&self.notes.iter().map(|note| note.id.as_str()).collect());
-                }
-                initial = workspace
-                    .id()
-                    .filter(|id| {
-                        self.catalog_job.is_none() || self.notes.iter().any(|note| note.id == *id)
-                    })
-                    .map(String::from);
-                self.folder_tree.collapsed.clone_from(&workspace.collapsed);
-                self.workspace = workspace;
-            }
-            Ok(None) => (),
-            Err(_) => {
-                self.tab_ui.blocked = true;
-                self.show_toast("无法读取工作区，已保留原文件", false, cx);
-            }
-        }
-        self.sync_typing_scrollbar(cx);
-        if initial.is_some() || self.workspace.id().is_none() {
-            self.passive_select(initial, window, cx);
-        }
     }
 
     pub(super) fn passive_select(

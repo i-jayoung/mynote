@@ -7,7 +7,7 @@ use super::{
 use crate::{backend::updates::Preferences, theme as t};
 use gpui::{
     AnimationExt, Context, InteractiveElement, IntoElement, ParentElement, SpringAnimation,
-    SpringConfig, StatefulInteractiveElement, Styled, div, img, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement, Styled, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{h_flex, v_flex};
 
@@ -95,7 +95,7 @@ impl MyNoteApp {
                         // The row ID scopes each spring. Reversing a toggle keeps its velocity.
                         .with_spring(
                             "switch-motion",
-                            SpringAnimation::new(SpringConfig::new(520., 43., 1.))
+                            SpringAnimation::new(super::helpers::selection_spring())
                                 .to(px(if enabled { 14. } else { 0. }))
                                 .with_epsilon(0.04),
                             |track, offset| {

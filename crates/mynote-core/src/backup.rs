@@ -209,12 +209,14 @@ fn scan<W: Write + std::io::Seek>(
             w.start_file(&name, opts)?;
         }
         let mut file = fs::File::open(root.join(&name))?;
+        let mut special = crate::todos::reserved(&name);
         let mut hash = Sha256::new();
         loop {
             let n = file.read(&mut buf)?;
             if n == 0 {
                 break;
             }
+            special |= std::str::from_utf8(&buf[..n]).is_ok_and(crate::todos::marked);
             hash.update(&buf[..n]);
             if let Some(w) = writer.as_mut() {
                 w.write_all(&buf[..n])?;
@@ -223,7 +225,8 @@ fn scan<W: Write + std::io::Seek>(
         }
         digest.update(hash.finalize());
         file_count += 1;
-        if !name.starts_with(".trash/")
+        if !special
+            && !name.starts_with(".trash/")
             && !name.starts_with("assets/")
             && name.to_ascii_lowercase().ends_with(".md")
         {
@@ -425,7 +428,16 @@ fn extract_verified(bytes: &[u8], stage: &Path) -> Result<BackupManifest> {
     anyhow::ensure!(
         remaining == 0
             && actual.file_count == m.file_count
-            && actual.note_count == m.note_count
+            && (actual.note_count == m.note_count
+                || (actual.note_count < m.note_count
+                    && m.note_count
+                        == vault_entries(stage, m.include_trash)?
+                            .iter()
+                            .filter(|(p, dir)| !*dir
+                                && !p.starts_with(".trash/")
+                                && !p.starts_with("assets/")
+                                && p.to_ascii_lowercase().ends_with(".md"))
+                            .count()))
             && actual.vault_fingerprint == m.vault_fingerprint,
         "备份完整性校验失败，未改动笔记库"
     );
@@ -441,13 +453,16 @@ pub fn verified_notes(bytes: &[u8], mut visit: impl FnMut(&str, &str) -> Result<
             continue;
         }
         let raw = fs::read_to_string(stage.path().join(&path))?;
-        visit(&path, &raw)?;
+        if !crate::todos::marked(&raw) {
+            visit(&path, &raw)?;
+        }
     }
     Ok(())
 }
 
 pub fn is_note_path(path: &str) -> bool {
-    !path.starts_with("assets/")
+    !crate::todos::reserved(path)
+        && !path.starts_with("assets/")
         && !path.starts_with(".trash/")
         && path.to_ascii_lowercase().ends_with(".md")
 }
