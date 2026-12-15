@@ -1,12 +1,13 @@
 //! Settings modal including backup and restore.
 
 use super::MyNoteApp;
+use super::folder_names::FolderNames;
 use super::helpers::Pressable as _;
 use super::helpers::{
     FormInput, action_btn, code_box, ease_out_cubic, fmt_hm, section_h3, section_hint,
 };
 use super::state::{ActiveOverlay, SettingsTab, ShortcutField};
-use crate::backend::open_in_explorer;
+use crate::backend::{McpClientInfo, open_in_explorer};
 use crate::theme as t;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -46,6 +47,31 @@ pub(super) fn visible_tab(requested: SettingsTab, local: bool) -> SettingsTab {
     } else {
         requested
     }
+}
+
+// Use display names only for UI text. MCP grants must keep their actual vault paths.
+fn client_scope_heading(names: FolderNames, scope: Option<&str>) -> String {
+    let label = scope.map_or_else(|| "当前笔记库的全部目录".into(), |path| names.label(path));
+    format!("新客户端授权范围 · {label}")
+}
+
+fn client_caption(names: FolderNames, client: &McpClientInfo) -> String {
+    let stamp = chrono::DateTime::from_timestamp_millis(client.created)
+        .map(|time| {
+            time.with_timezone(&chrono::Local)
+                .format("%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default();
+    let scope = client
+        .scope
+        .as_deref()
+        .map_or_else(|| "全库".into(), |path| names.label(path));
+    format!(
+        "{} · {} · {scope} · {stamp}",
+        client.transport,
+        client.id.chars().take(8).collect::<String>()
+    )
 }
 
 impl MyNoteApp {
@@ -584,18 +610,17 @@ impl MyNoteApp {
             SettingsTab::Mcp => {
                 let stdio_json = self.mcp_info.stdio_config_json.clone();
                 let http_json = self.mcp_info.http_config_json.clone();
-                let scope = self
-                    .client_scope()
-                    .unwrap_or_else(|| "当前笔记库的全部目录".into());
-                let mut clients=v_flex().gap(px(6.)).child(section_h3(&format!("新客户端授权范围 · {scope}")))
+                let heading = client_scope_heading(self.folder_names, self.client_scope().as_deref());
+                let mut clients = v_flex().gap(px(6.)).child(section_h3(&heading))
                     .child(section_hint("从左侧文件夹进入设置可限制访问范围。每次授权都会生成独立凭据，普通库离线访问也会检查授权。"));
-                for (index, (id, caption)) in self.mcp_info.clients.iter().enumerate() {
-                    let id = id.clone();
+                for (index, client) in self.mcp_info.clients.iter().enumerate() {
+                    let id = client.id.clone();
+                    let caption = client_caption(self.folder_names, client);
                     clients = clients.child(
                         h_flex()
                             .items_center()
                             .justify_between()
-                            .child(section_hint(caption))
+                            .child(section_hint(&caption))
                             .child(action_btn(("revoke-mcp", index), "撤销", false).on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     let result = this.backend.vault.read().unwrap().revoke_mcp(&id);
@@ -871,6 +896,32 @@ impl MyNoteApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_scope_labels_follow_the_sidebar_without_changing_grants() {
+        let names = FolderNames::new("收件箱");
+        assert_eq!(
+            client_scope_heading(names, Some("收件箱")),
+            "新客户端授权范围 · 默认文件夹"
+        );
+        assert_eq!(
+            client_scope_heading(names, None),
+            "新客户端授权范围 · 当前笔记库的全部目录"
+        );
+        let mut client = McpClientInfo {
+            id: "12345678abcdef".into(),
+            transport: "Stdio".into(),
+            scope: Some("收件箱/工作".into()),
+            created: 0,
+        };
+        assert!(
+            client_caption(names, &client).starts_with("Stdio · 12345678 · 默认文件夹/工作 · ")
+        );
+        assert_eq!(client.scope.as_deref(), Some("收件箱/工作"));
+        assert!(client_caption(FolderNames::default(), &client).contains(" · 收件箱/工作 · "));
+        client.scope = None;
+        assert!(client_caption(names, &client).contains(" · 全库 · "));
+    }
 
     #[test]
     fn storage_disappears_from_navigation_and_default_selection_in_cloud_mode() {

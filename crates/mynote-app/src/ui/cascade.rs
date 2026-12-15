@@ -12,10 +12,17 @@ enum Branch {
     Folder(String),
     Tags,
 }
+struct PendingHover {
+    depth: usize,
+    branch: Option<Branch>,
+    rect: Bounds<Pixels>,
+    _task: Task<()>,
+}
+
 #[derive(Default)]
 pub(super) struct Cascade {
     path: Vec<(Branch, Bounds<Pixels>)>,
-    hover: Option<Task<()>>,
+    hover: Option<PendingHover>,
     keyboard: Option<(usize, usize)>,
     scrolls: std::cell::RefCell<HashMap<String, ScrollHandle>>,
     folders: HashMap<String, Vec<(String, String)>>,
@@ -149,6 +156,12 @@ impl MyNoteApp {
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
+        // Motion within the same row must neither restart nor starve the timer.
+        if self.cascade.hover.as_ref().is_some_and(|pending| {
+            pending.depth == depth && pending.branch == next && pending.rect == rect
+        }) {
+            return;
+        }
         self.cascade.hover = None;
         if self.cascade.path.get(depth).map(|(b, _)| b) == next.as_ref() {
             return;
@@ -156,19 +169,21 @@ impl MyNoteApp {
         let seq = self.context_menu_seq;
         self.cascade.keyboard = None;
         let delay = if self.cascade.path.len() > depth {
-            240
+            160
         } else {
-            145
+            85
         };
-        self.cascade.hover = Some(c.spawn_in(w, async move |weak, c| {
+        let branch = next.clone();
+        let task = c.spawn_in(w, async move |weak, c| {
             c.background_executor()
                 .timer(Duration::from_millis(delay))
                 .await;
             let _ = weak.update_in(c, move |a, w, c| {
-                if a.context_menu.as_ref().map(|m| m.seq) != Some(seq)
-                    || depth > a.cascade.path.len()
-                    || !rect.contains(&w.mouse_position())
-                {
+                if a.context_menu.as_ref().map(|m| m.seq) != Some(seq) {
+                    return;
+                }
+                a.cascade.hover = None;
+                if depth > a.cascade.path.len() || !rect.contains(&w.mouse_position()) {
                     return;
                 }
                 a.cascade.path.truncate(depth);
@@ -180,7 +195,13 @@ impl MyNoteApp {
                 }
                 c.notify()
             });
-        }))
+        });
+        self.cascade.hover = Some(PendingHover {
+            depth,
+            branch,
+            rect,
+            _task: task,
+        });
     }
     fn branch_row(
         &self,
@@ -191,6 +212,8 @@ impl MyNoteApp {
         c: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let copy = rect.clone();
+        let motion_rect = rect.clone();
+        let motion_branch = next.clone();
         let hot = next.is_some() && self.cascade.path.get(depth).map(|(b, _)| b) == next.as_ref();
         row.relative()
             .when(hot, |r| r.bg(t::bg4()))
@@ -199,6 +222,11 @@ impl MyNoteApp {
                     .absolute()
                     .inset_0(),
             )
+            // Enter covers layout changes under a stationary pointer. Motion also
+            // recovers a cancelled hover without making the user exit the row.
+            .on_mouse_move(c.listener(move |a, _, w, c| {
+                a.arm_branch(depth, motion_branch.clone(), motion_rect.get(), w, c)
+            }))
             .on_hover(c.listener(move |a, over: &bool, w, c| {
                 if *over {
                     a.arm_branch(depth, next.clone(), rect.get(), w, c)
@@ -259,6 +287,7 @@ impl MyNoteApp {
     ) -> Option<(AnyElement, f32)> {
         let entries = self.cascade.folders.get(parent)?;
         let height = entries.len().min(limit) as f32 * 32.;
+        let scrollable = entries.len() > limit;
         let scroll = self.cascade.scroll(parent);
         let current = match self.context_menu.as_ref().map(|m| &m.kind) {
             Some(ContextMenuKind::Note { folder, .. }) => Some(folder.as_str()),
@@ -330,12 +359,14 @@ impl MyNoteApp {
                 )
             })
             .collect::<Vec<_>>();
+        let parent = parent.to_owned();
+        let scrolled = scroll.clone();
         let list = v_flex()
             .id(SharedString::from(format!("branches-{parent}")))
             .size_full()
             .track_scroll(&scroll)
             .overflow_y_scroll()
-            .when(entries.len() > limit, |r| r.pr(px(SCROLL_GUTTER)))
+            .when(scrollable, |r| r.pr(px(SCROLL_GUTTER)))
             .children(rows);
         Some((
             div()
@@ -343,19 +374,38 @@ impl MyNoteApp {
                 .h(px(height))
                 .flex_shrink_0()
                 .w_full()
-                .on_scroll(c.listener(move |a, _, _, c| {
+                .on_scroll(c.listener(move |a, ev: &gpui::ScrollEvent, w, c| {
+                    if !scrollable {
+                        c.stop_propagation();
+                        return;
+                    }
                     a.cascade.hover = None;
                     a.cascade.keyboard = None;
                     if a.cascade.path.len() > depth {
                         a.cascade.path.truncate(depth);
                         c.notify()
                     }
+                    // A small scroll can leave the pointer inside the same row,
+                    // which does not produce another hover-enter event.
+                    let y = ev.position.y - scrolled.bounds().top() - scrolled.offset().y;
+                    let idx = (f32::from(y) / 32.) as usize;
+                    if let Some(mut rect) = scrolled.bounds_for_item(idx)
+                        && let Some((path, _)) = a
+                            .cascade
+                            .folders
+                            .get(&parent)
+                            .and_then(|rows| rows.get(idx))
+                        && a.cascade.folders.contains_key(path)
+                    {
+                        rect.origin += scrolled.offset();
+                        if rect.contains(&ev.position) {
+                            a.arm_branch(depth, Some(Branch::Folder(path.clone())), rect, w, c);
+                        }
+                    }
                     c.stop_propagation()
                 }))
                 .child(list)
-                .when(entries.len() > limit, |el| {
-                    el.child(Scrollbar::vertical(&scroll))
-                })
+                .when(scrollable, |el| el.child(Scrollbar::vertical(&scroll)))
                 .into_any_element(),
             height,
         ))
@@ -538,6 +588,7 @@ impl MyNoteApp {
     pub(super) fn flyouts(&self, w: &Window, c: &mut Context<Self>) -> Vec<AnyElement> {
         let viewport = w.viewport_size();
         let mut out = Vec::new();
+        let mut open_left = false;
         for (d, (branch, r)) in self.cascade.path.iter().enumerate() {
             let limit = (((f32::from(viewport.height) - 110.) / 32.) as usize).clamp(1, 9);
             let (child, h, width) = match branch {
@@ -554,11 +605,10 @@ impl MyNoteApp {
             };
             let width = px(width);
             let right = r.right() + px(4.);
-            let x = if right + width <= viewport.width - px(8.) {
-                right
-            } else {
-                r.left() - width - px(4.)
-            };
+            let left = r.left() - width - px(4.);
+            // Continue in the current direction until we reach the next edge.
+            open_left = (open_left && left >= px(6.)) || right + width > viewport.width - px(8.);
+            let x = if open_left { left } else { right };
             let y = (r.top() - px(6.))
                 .min(viewport.height - px(h + 20.))
                 .max(px(40.));

@@ -625,7 +625,6 @@ impl MyNoteApp {
             .when(
                 has_note && !in_trash && !is_locked && self.mode != EditorMode::Preview,
                 |s| {
-                let fmt_anim_id: SharedString = format!("fmt-bar-{}", self.mode_switch_seq).into();
                 s.child(
                     h_flex()
                         .min_h(px(34.))
@@ -674,11 +673,6 @@ impl MyNoteApp {
                                     this.open_link_note_picker(window, cx);
                                 }))
                                 .child("关联"),
-                        )
-                        .with_animation(
-                            fmt_anim_id,
-                            Animation::new(Duration::from_millis(200)).with_easing(ease_out_cubic),
-                            |el, d| el.opacity(d).mt(px((1.0 - d) * -6.0)),
                         ),
                 )
             })
@@ -920,11 +914,8 @@ impl MyNoteApp {
                             })
                             .collect();
 
-                        let ed_anim_id: SharedString = format!(
-                            "ed-swap-{}-{}",
-                            self.note_switch_seq, self.mode_switch_seq
-                        )
-                        .into();
+                        // Animate note changes only. Mode switches keep the same content visible.
+                        let ed_anim_id: SharedString = format!("ed-swap-{}", self.note_switch_seq).into();
                         let dropdown_open = self.folder_dropdown.is_some();
 
                         s.child(
@@ -1214,7 +1205,7 @@ impl MyNoteApp {
                                             super::markdown_ext::mynote_markdown_extensions(),
                                         )
                                         .selectable(true)
-                                        .stream_fade(!is_full_preview)
+                                        .stream_fade(false)
                                         .image_source(move |uri| {
                                             let raw = uri.as_ref();
                                             if raw.starts_with("http://")

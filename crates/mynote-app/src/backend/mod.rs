@@ -164,8 +164,16 @@ const SKILL_TEMPLATE: &str = include_str!("../../../../skills/mynote/SKILL.md");
 
 /// Metadata rendered in the Settings -> AI & MCP panel.
 #[derive(Debug, Clone)]
+pub struct McpClientInfo {
+    pub id: String,
+    pub transport: String,
+    pub scope: Option<String>,
+    pub created: i64,
+}
+
+#[derive(Debug, Clone)]
 pub struct McpInfo {
-    pub clients: Vec<(String, String)>,
+    pub clients: Vec<McpClientInfo>,
     pub stdio_config_json: String,
     pub http_config_json: String,
     pub skill_target_path: String,
@@ -573,22 +581,11 @@ impl AppBackend {
                 .clients()
                 .unwrap_or_default()
                 .into_iter()
-                .map(|client| {
-                    let stamp = chrono::DateTime::from_timestamp_millis(client.created)
-                        .map(|time| {
-                            time.with_timezone(&chrono::Local)
-                                .format("%m-%d %H:%M")
-                                .to_string()
-                        })
-                        .unwrap_or_default();
-                    let caption = format!(
-                        "{} · {} · {} · {}",
-                        client.transport,
-                        client.id.chars().take(8).collect::<String>(),
-                        client.scope.as_deref().unwrap_or("全库"),
-                        stamp
-                    );
-                    (client.id, caption)
+                .map(|client| McpClientInfo {
+                    id: client.id,
+                    transport: client.transport,
+                    scope: client.scope,
+                    created: client.created,
                 })
                 .collect(),
             stdio_config_json: serde_json::to_string_pretty(&stdio_config).unwrap_or_default(),

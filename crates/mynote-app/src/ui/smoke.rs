@@ -1056,6 +1056,14 @@ fn run_window(
                                     verify_fixture(&view,w,c);
                                 }).unwrap());
                             }
+                            cx.update(|c| {
+                                c.update_window(handle.into(), |_, w, c| {
+                                    view.update(c, |a, c| a.open_from_list(ids[0].clone(), false, w, c));
+                                    w.draw(c).clear(c);
+                                }).unwrap();
+                            });
+                            check_mode_frames(&view, handle.into(), cx).await;
+                            check_folder_hover(&view, handle.into(), cx).await;
                         }
                         reached.store(samples + 10, Ordering::Release);
                         times.sort();
@@ -1209,6 +1217,212 @@ fn check_wiki_links(view: &Entity<MyNoteApp>, window: &mut Window, cx: &mut App)
         assert_eq!(view.read(cx).workspace.id(), Some(source.as_str()));
     }
     assert_eq!(view.read(cx).tab_ui.repair.as_deref(), Some("不存在的目标"));
+}
+
+async fn check_mode_frames(
+    view: &Entity<MyNoteApp>,
+    handle: gpui::AnyWindowHandle,
+    cx: &mut gpui::AsyncApp,
+) {
+    for mode in [
+        EditorMode::Edit,
+        EditorMode::Split,
+        EditorMode::Preview,
+        EditorMode::Edit,
+    ] {
+        let frame = |cx: &mut gpui::AsyncApp, switch: bool| {
+            cx.update(|c| {
+                handle
+                    .update(c, |_, w, c| {
+                        if switch {
+                            view.update(c, |a, c| a.set_editor_mode(mode, w, c));
+                        }
+                        w.draw(c).clear(c);
+                        let app = view.read(c);
+                        let input = app.body_input.read(c);
+                        let editor = (mode != EditorMode::Preview).then(|| input.input_bounds());
+                        let preview =
+                            (mode != EditorMode::Edit).then(|| app.preview_scroll.bounds());
+                        let has_content = mode == EditorMode::Edit
+                            || !app
+                                .preview_state
+                                .read(c)
+                                .rendered_text()
+                                .as_str()
+                                .is_empty();
+                        (editor, preview, has_content)
+                    })
+                    .unwrap()
+            })
+        };
+        let first = frame(cx, true);
+        cx.background_executor()
+            .timer(Duration::from_millis(260))
+            .await;
+        let settled = frame(cx, false);
+        assert_eq!(first, settled, "layout shifted in {mode:?}");
+        assert!(first.2, "no first-frame content in {mode:?}");
+    }
+
+    // A cold, uncached preview must not drop the prefix while parsing the tail.
+    cx.update(|c| {
+        handle
+            .update(c, |_, w, c| {
+                view.update(c, |a, c| {
+                    let body = "## 测试\n\n长文章的段落\n\n".repeat(300) + "全文结束";
+                    a.body_input.update(c, |s, c| s.set_value(body, w, c));
+                    a.dirty_body = true;
+                    a.set_editor_mode(EditorMode::Split, w, c);
+                });
+                w.draw(c).clear(c);
+            })
+            .unwrap()
+    });
+    for frame in 0..80 {
+        let complete = cx.update(|c| {
+            handle
+                .update(c, |_, w, c| {
+                    if frame == 1 {
+                        view.update(c, |a, c| a.set_editor_mode(EditorMode::Preview, w, c));
+                    }
+                    w.draw(c).clear(c);
+                    let text = view.read(c).preview_state.read(c).rendered_text();
+                    assert!(
+                        text.as_str().contains("长文章的段落"),
+                        "blank frame {frame}"
+                    );
+                    text.as_str().contains("全文结束")
+                })
+                .unwrap()
+        });
+        if complete && frame > 0 {
+            return;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+    panic!("preview never finished parsing");
+}
+
+async fn check_folder_hover(
+    view: &Entity<MyNoteApp>,
+    handle: gpui::AnyWindowHandle,
+    cx: &mut gpui::AsyncApp,
+) {
+    let paths: Vec<_> = (0..=12).map(|d| vec!["A"; d].join("/")).collect();
+    let hover = |position, w: &mut Window, c: &mut App| {
+        w.dispatch_event(
+            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position,
+                ..Default::default()
+            }),
+            c,
+        );
+        w.draw(c).clear(c);
+    };
+    let wait = |cx: &gpui::AsyncApp| cx.background_executor().timer(Duration::from_millis(240));
+    for kind in [
+        ContextMenuKind::Note {
+            note_id: "demo".into(),
+            title: "demo".into(),
+            folder: String::new(),
+            encrypted: false,
+            pinned: false,
+            file_path: String::new(),
+        },
+        ContextMenuKind::Batch,
+        ContextMenuKind::Move,
+    ] {
+        let multi = !matches!(kind, ContextMenuKind::Note { .. });
+        let tags = !matches!(kind, ContextMenuKind::Move);
+        cx.update(|c| {
+            handle
+                .update(c, |_, w, c| {
+                    view.update(c, |a, c| {
+                        if multi && !a.batch.enabled {
+                            for index in 0..2 {
+                                a.select_batch(a.notes[index].id.clone(), false, c);
+                            }
+                        }
+                        let old = std::mem::take(&mut a.folders);
+                        for (depth, path) in paths.iter().skip(1).enumerate() {
+                            a.folders.push(FolderInfo {
+                                path: path.clone(),
+                                name: "A".into(),
+                                depth,
+                                parent: path.rsplit_once('/').map(|(p, _)| p.to_owned()),
+                                note_count: 0,
+                            });
+                        }
+                        if multi {
+                            for i in 0..24 {
+                                let name = format!("B{i}");
+                                a.folders.push(FolderInfo {
+                                    path: name.clone(),
+                                    name,
+                                    depth: 0,
+                                    parent: None,
+                                    note_count: 0,
+                                });
+                            }
+                        }
+                        let x = if multi { 1200. } else { 310. };
+                        a.open_context_menu(kind, gpui::point(px(x), px(250.)), c);
+                        a.folders = old;
+                    });
+                    w.draw(c).clear(c);
+                })
+                .unwrap()
+        });
+        wait(cx).await;
+        if tags {
+            cx.update(|c| {
+                handle
+                    .update(c, |_, w, c| {
+                        w.draw(c).clear(c);
+                        let root = view.read(c).cascade.scroll("").bounds();
+                        hover(gpui::point(root.center().x, root.top() - px(48.)), w, c);
+                    })
+                    .unwrap()
+            });
+            wait(cx).await;
+        }
+        for (depth, parent) in paths.iter().take(if tags { 4 } else { 12 }).enumerate() {
+            cx.update(|c| {
+                handle
+                    .update(c, |_, w, c| {
+                        w.draw(c).clear(c);
+                        let app = view.read(c);
+                        assert_eq!(app.tags_open(), tags && depth == 0);
+                        assert_eq!(app.batch.ids.len(), if multi { 2 } else { 0 });
+                        let bounds = app.cascade.scroll(parent).bounds();
+                        assert!(
+                            bounds.size.width > px(50.),
+                            "missing submenu for {parent:?}"
+                        );
+                        assert!(
+                            bounds.left() >= px(0.) && bounds.right() <= w.viewport_size().width
+                        );
+                        let point = bounds.origin + gpui::point(px(36.), px(16.));
+                        hover(point, w, c);
+                        if depth == 0 {
+                            w.dispatch_event(
+                                gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                                    position: point,
+                                    delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-5.))),
+                                    ..Default::default()
+                                }),
+                                c,
+                            );
+                            w.draw(c).clear(c);
+                        }
+                    })
+                    .unwrap()
+            });
+            wait(cx).await;
+        }
+    }
 }
 
 fn check_menus_and_preview(view: &Entity<MyNoteApp>, window: &mut Window, cx: &mut App) {

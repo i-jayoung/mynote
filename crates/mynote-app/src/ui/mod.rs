@@ -276,7 +276,6 @@ pub struct MyNoteApp {
     draft: Arc<std::sync::Mutex<editing::Draft>>,
     draft_task: Option<Task<()>>,
     preview_sync_task: Option<Task<()>>,
-    preview_load_task: Option<Task<()>>,
     toast_task: Option<Task<()>>,
     overlay_close_task: Option<Task<()>>,
     folder_dropdown_close_task: Option<Task<()>>,
@@ -1055,7 +1054,6 @@ impl MyNoteApp {
             draft: Default::default(),
             draft_task: None,
             preview_sync_task: None,
-            preview_load_task: None,
             toast_task: None,
             overlay_close_task: None,
             folder_dropdown_close_task: None,
@@ -1837,7 +1835,6 @@ impl MyNoteApp {
     /// with an LRU cache of parsed `TextViewState` entities + progressive first-screen loading
     /// for huge uncached notes so switching notes never freezes the UI thread.
     pub(super) fn sync_preview_and_stats(&mut self, force_preview: bool, cx: &mut Context<Self>) {
-        self.preview_load_task = None;
         let locked = self.is_active_note_locked();
         let (note_id, body) = match self.active_note.as_ref() {
             Some(n) if !locked => (n.id.as_str(), n.body.as_str()),
@@ -1898,40 +1895,17 @@ impl MyNoteApp {
             return;
         }
 
-        // 2. For large uncached notes (> 5.5 KB), render a clean first-screen prefix immediately
-        //    (< 3ms) so the click + selection spring respond at 60fps, then mount the full parsed
-        //    document on the next frame and cache it (cancelled immediately if user switches again).
-        const LARGE_PREVIEW_PREFIX_BYTES: usize = 4_200;
-        if let Some(prefix) = slice_markdown_preview_prefix(body, LARGE_PREVIEW_PREFIX_BYTES) {
-            let prefix_owned = rich_html::prepare(prefix);
-            let full_owned = rich_html::prepare(body);
-            let seq = self.note_switch_seq;
-            self.preview_state =
-                cx.new(|cx| TextViewState::markdown(&prefix_owned, cx).hit_testable(true));
-            self.preview_synced_hash = 0;
-            self.preview_load_task = Some(cx.spawn(async move |weak, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(18))
-                    .await;
-                let _ = weak.update(cx, |this, cx| {
-                    if this.note_switch_seq != seq || this.mode == EditorMode::Edit {
-                        return;
-                    }
-                    let full_state =
-                        cx.new(|cx| TextViewState::markdown(&full_owned, cx).hit_testable(true));
-                    this.preview_state = full_state.clone();
-                    this.insert_preview_cache(h, full_state);
-                    this.preview_synced_hash = h;
-                    this.preview_load_task = None;
-                    cx.notify();
-                });
-            }));
-            return;
-        }
-
-        // 3. Normal-sized uncached note: parse once into a fresh cached TextViewState.
-        let body_owned = rich_html::prepare(body);
-        let next_state = cx.new(|cx| TextViewState::markdown(&body_owned, cx).hit_testable(true));
+        // Keep one view across the initial draw and the background parse. A fresh
+        // large TextViewState starts empty, even when a prefix was already visible.
+        let markdown = rich_html::prepare(body);
+        let next_state = cx.new(|cx| {
+            let first = slice_markdown_preview_prefix(&markdown, 4096).unwrap_or(&markdown);
+            let mut state = TextViewState::markdown(first, cx).hit_testable(true);
+            if first.len() != markdown.len() {
+                state.set_text(&markdown, cx);
+            }
+            state
+        });
         self.preview_state = next_state.clone();
         self.insert_preview_cache(h, next_state);
         self.preview_synced_hash = h;
@@ -2663,7 +2637,6 @@ impl MyNoteApp {
         self.dirty_body = false;
         self.save_gen = self.save_gen.wrapping_add(1);
         self.preview_sync_task = None;
-        self.preview_load_task = None;
         self.active_outline_idx = None;
         if let Some(c) = self.caret_for(&self.title_input) {
             c.update(cx, |c, _| c.reset());
@@ -4996,38 +4969,40 @@ fn compute_content_hash(note_id: &str, body: &str) -> u64 {
     hasher.finish()
 }
 
-/// For large Markdown documents, finds a safe block boundary at or after `min_bytes`
-/// (outside fenced code blocks and `$$` display math blocks) so the first viewport can
-/// paint immediately while the full document finishes parsing on the next frame.
-fn slice_markdown_preview_prefix(body: &str, min_bytes: usize) -> Option<&str> {
-    if body.len() <= min_bytes + 1_280 {
+/// gpui-base 0.13 synchronously lays out up to 4 KiB. Prefer a complete block
+/// in that budget, and never split a fenced example or a display equation.
+fn slice_markdown_preview_prefix(body: &str, budget: usize) -> Option<&str> {
+    if body.len() <= budget {
         return None;
     }
-    let max_cut = (body.len() * 3) / 4;
-    let mut offset = 0usize;
+    let mut offset = 0;
+    let mut block_end = 0;
+    let mut line_end = 0;
     let mut fence = state::MarkdownFence::default();
-
     for line in body.split_inclusive('\n') {
         let trimmed = line.trim_start();
-        let line_end = offset + line.len();
-        if !fence.contains_line(line) && line_end >= min_bytes {
-            if line_end >= max_cut {
-                return None;
+        if !fence.contains_line(line) {
+            if trimmed.starts_with('#') {
+                block_end = offset;
             }
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                let cut = if trimmed.starts_with('#') && offset > 0 {
-                    offset
-                } else {
-                    line_end
-                };
-                if cut > 0 && cut < max_cut {
-                    return Some(&body[..cut]);
+            if offset == 0 && line.len() > budget {
+                // One long paragraph has no earlier line boundary.
+                return Some(&body[..body.floor_char_boundary(budget)]);
+            }
+            if offset + line.len() <= budget {
+                line_end = offset + line.len();
+                if trimmed.is_empty() {
+                    block_end = line_end;
                 }
             }
         }
-        offset = line_end;
+        offset += line.len();
+        if offset >= budget {
+            break;
+        }
     }
-    None
+    let cut = if block_end > 0 { block_end } else { line_end };
+    (cut > 0).then(|| &body[..cut])
 }
 
 #[cfg(test)]
@@ -5054,20 +5029,39 @@ mod perf_tests {
             ));
         }
 
-        let prefix = slice_markdown_preview_prefix(&doc, 4_200).expect("should slice large doc");
-        assert!(prefix.len() >= 4_200);
+        let prefix = slice_markdown_preview_prefix(&doc, 4096).expect("should slice large doc");
+        assert!(prefix.len() <= 4096 && prefix.len() > 3800);
         assert!(prefix.len() < doc.len());
         // Must never cut inside an unclosed fenced code block
         assert_eq!(prefix.matches("```").count() % 2, 0);
     }
 
     #[test]
+    fn preview_never_emits_a_partial_fence() {
+        for delimiter in ["```", "~~~", "$$"] {
+            let doc = format!(
+                "标题\n\n{delimiter}\n\n{}\n{delimiter}\n",
+                "代码\n".repeat(1000)
+            );
+            assert_eq!(slice_markdown_preview_prefix(&doc, 4096), Some("标题\n\n"));
+        }
+    }
+
+    #[test]
     fn preview_does_not_close_a_long_fence_on_a_short_marker() {
         let doc = format!("````md\n```\n\n# example\n````\n\n{}", "正文".repeat(512));
         assert_eq!(
-            slice_markdown_preview_prefix(&doc, 8),
+            slice_markdown_preview_prefix(&doc, 48),
             Some("````md\n```\n\n# example\n````\n\n")
         );
+    }
+
+    #[test]
+    fn preview_prefix_keeps_multibyte_paragraphs_valid() {
+        let doc = "长段落".repeat(1000);
+        let prefix = slice_markdown_preview_prefix(&doc, 4096).unwrap();
+        assert_eq!(prefix.len(), 4095);
+        assert!(doc.starts_with(prefix));
     }
 
     #[test]
