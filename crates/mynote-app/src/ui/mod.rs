@@ -931,6 +931,7 @@ impl MyNoteApp {
         });
 
         let config = backend.config.read().unwrap().clone();
+        cx.set_global(editor::TypingMotion(config.typing_motion));
         let mcp_info = backend.get_mcp_info();
         let api_log = backend.api_log.read().unwrap().clone();
 
@@ -4924,7 +4925,11 @@ impl Render for MyNoteApp {
                                     .rounded(px(9.))
                                     .bg(t::bg4())
                                     .border_1()
-                                    .border_color(if toast.is_api { t::teal() } else { t::line2() })
+                                    .border_color(if toast.is_api {
+                                        t::violet()
+                                    } else {
+                                        t::line2()
+                                    })
                                     .text_size(px(12.5))
                                     .text_color(t::fg())
                                     .child(toast.message)

@@ -1066,8 +1066,8 @@ impl MyNoteApp {
                                                                 .px(px(6.))
                                                                 .py(px(1.))
                                                                 .rounded(px(4.))
-                                                                .bg(t::teal_bg())
-                                                                .text_color(t::teal())
+                                                                .bg(t::violet_bg())
+                                                                .text_color(t::violet())
                                                                 .child("由 API 写入"),
                                                         )
                                                     })
@@ -1077,8 +1077,8 @@ impl MyNoteApp {
                                                                 .px(px(6.))
                                                                 .py(px(1.))
                                                                 .rounded(px(4.))
-                                                                .bg(t::teal_bg())
-                                                                .text_color(t::teal())
+                                                                .bg(t::violet_bg())
+                                                                .text_color(t::violet())
                                                                 .child("由 MCP 写入"),
                                                         )
                                                     })
@@ -1192,7 +1192,20 @@ impl MyNoteApp {
 
                                     let is_full_preview = self.mode == EditorMode::Preview;
                                     let secure_images=self.config.secure.then(||self.backend.clone());
+                                    let owner=cx.weak_entity();
                                     let md_view = TextView::new(&self.preview_state)
+                                        .on_link_click(move |url,ev,_,cx|{
+                                            if matches!(ev,gpui::ClickEvent::Mouse(e) if !matches!(e.up.button,MouseButton::Left|MouseButton::Middle))
+                                                ||matches!(ev,gpui::ClickEvent::Touch(e) if e.long_press){return}
+                                            if let Some(fragment)=url.strip_prefix('#'){
+                                                let _=owner.update(cx,|a,c|{
+                                                    if fragment.is_empty(){a.preview_scroll.set_offset(Default::default());c.notify();return}
+                                                    if let Some(ix)=anchor_index(&a.cached_outline,fragment){
+                                                        a.jump_to_outline_heading(ix,c);
+                                                    }
+                                                });
+                                            }else{cx.open_url(url)}
+                                        })
                                         .style(md_style)
                                         .inline_code_style(inline_code_refinement)
                                         .blockquote_style(blockquote_refinement)
@@ -1676,7 +1689,37 @@ impl MyNoteApp {
     }
 }
 
-fn build_markdown_style(highlight_theme: std::sync::Arc<HighlightTheme>) -> TextViewStyle {
+fn anchor_index(outline: &[super::state::OutlineHeading], fragment: &str) -> Option<usize> {
+    fn slug(v: &str) -> String {
+        v.split_whitespace()
+            .map(|s| {
+                s.chars()
+                    .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+                    .collect::<String>()
+                    .to_lowercase()
+            })
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("-")
+    }
+    let target = slug(fragment);
+    let mut seen = std::collections::HashMap::new();
+    outline.iter().position(|h| {
+        let key = slug(&h.text);
+        let count = seen.entry(key.clone()).or_insert(0usize);
+        let candidate = if *count == 0 {
+            key
+        } else {
+            format!("{key}-{count}")
+        };
+        *count += 1;
+        !target.is_empty() && candidate == target
+    })
+}
+
+pub(super) fn build_markdown_style(
+    highlight_theme: std::sync::Arc<HighlightTheme>,
+) -> TextViewStyle {
     let mut code_block = StyleRefinement::default()
         .bg(t::bg0())
         .border_1()
@@ -1755,6 +1798,9 @@ struct CaretSample {
     clip: Bounds<Pixels>,
 }
 
+pub(super) struct TypingMotion(pub bool);
+impl gpui::Global for TypingMotion {}
+
 enum CaretTarget {
     Textarea(Entity<TextareaState>),
     Input(Entity<InputState>),
@@ -1804,13 +1850,17 @@ impl CaretTarget {
 // Exact integration of a critically damped spring. Retargeting carries velocity
 // into the next keystroke; changing direction never overshoots the new target.
 fn glide(x: f32, v: f32, target: f32, dt: f32) -> (f32, f32) {
-    let d = (x - target).clamp(-94., 94.);
-    let v = if v * d > 0. { 0. } else { v };
-    let k = 36. + (d.abs() * 0.15).min(14.);
+    let d = x - target;
+    let k = 46. + (d.abs() * 0.08).min(12.);
+    let v = if d * v > 0. {
+        0.
+    } else {
+        v.clamp(-k * d.abs(), k * d.abs())
+    };
     let c = v + k * d;
     let decay = (-k * dt).exp();
     let gap = (d + c * dt) * decay;
-    if gap * d <= 0. || gap.abs() < 0.18 {
+    if gap * d <= 0. || gap.abs() < 0.075 {
         (target, 0.)
     } else {
         (target + gap, (v - k * c * dt) * decay)
@@ -1818,14 +1868,23 @@ fn glide(x: f32, v: f32, target: f32, dt: f32) -> (f32, f32) {
 }
 
 struct InkFadeRect {
-    line: Option<gpui::ShapedLine>,
     left: f32,
-    width: f32,
     top: f32,
+    width: f32,
     height: f32,
     started: Instant,
+    duration: f32,
 }
 
+// Marked text is transient. Its visual caret follows every preedit, while
+// committed byte offsets stay anchored until conversion or cancellation.
+#[derive(Default, Clone, Copy)]
+struct InkAnchor {
+    x: f32,
+    y: f32,
+    len: usize,
+    cursor: usize,
+}
 #[derive(Default)]
 struct SmoothCaretAnimState {
     initialized: bool,
@@ -1834,23 +1893,124 @@ struct SmoothCaretAnimState {
     cur_h: f32,
     prev_target_x: f32,
     prev_target_y: f32,
-    prev_text_len: usize,
-    prev_cursor: usize,
     velocity: f32,
+    velocity_y: f32,
     prev_scroll_x: f32,
     prev_scroll_y: f32,
-    prev_clip_x: f32,
-    prev_clip_y: f32,
+    anchor: InkAnchor,
+    composing: bool,
     last_frame: Option<Instant>,
     ink_fades: Vec<InkFadeRect>,
 }
 
-/// Zero-overhead GPU smooth-caret & character ink-fade overlay for every `Textarea` and `Input`.
-///
-/// Observes the underlying input entity directly (never triggers `MyNoteApp::render`),
-/// glides a crisp 2px rounded warm-amber caret smoothly between positions (like VS Code
-/// smooth caret / Typora), masks the snapped native caret while mid-glide to avoid any
-/// double-caret flicker, and softly fades newly typed characters in over 198ms.
+impl SmoothCaretAnimState {
+    fn advance(&mut self, s: CaretSample, now: Instant) -> bool {
+        if !s.focused || (!s.composing && s.has_selection) {
+            *self = Self::default();
+            return false;
+        }
+        let tx = f32::from(s.caret.left());
+        let ty = f32::from(s.caret.top());
+        let h = f32::from(s.caret.size.height);
+        let sx = f32::from(s.scroll_x + s.clip.left());
+        let sy = f32::from(s.scroll_y + s.clip.top());
+        let at = InkAnchor {
+            x: tx,
+            y: ty,
+            len: s.text_len,
+            cursor: s.cursor,
+        };
+        if !self.initialized {
+            *self = Self {
+                initialized: true,
+                cur_x: tx,
+                cur_y: ty,
+                cur_h: h,
+                prev_target_x: tx,
+                prev_target_y: ty,
+                prev_scroll_x: sx,
+                prev_scroll_y: sy,
+                anchor: at,
+                composing: s.composing,
+                ..Default::default()
+            };
+            return false;
+        }
+        // Treat scrolling as a change of coordinate system, never as a keystroke.
+        let dx = sx - self.prev_scroll_x;
+        let dy = sy - self.prev_scroll_y;
+        self.prev_scroll_x = sx;
+        self.prev_scroll_y = sy;
+        self.cur_x += dx;
+        self.cur_y += dy;
+        self.prev_target_x += dx;
+        self.prev_target_y += dy;
+        self.anchor.x += dx;
+        self.anchor.y += dy;
+        for r in &mut self.ink_fades {
+            r.left += dx;
+            r.top += dy
+        }
+        let a = self.anchor;
+        let commit = self.composing && !s.composing;
+        let moved = (tx - self.prev_target_x).abs() > 0.1 || (ty - self.prev_target_y).abs() > 0.1;
+        let elapsed = self
+            .last_frame
+            .map_or(0.006, |prev| now.duration_since(prev).as_secs_f32());
+        let dt = elapsed.min(if moved { 0.016 } else { 0.04 });
+        let added = s.text_len.saturating_sub(a.len);
+        let inserted = added > 0 && added <= 120 && s.cursor.checked_sub(a.cursor) == Some(added);
+        self.ink_fades
+            .retain(|r| now.duration_since(r.started).as_secs_f32() < r.duration);
+        if !s.composing {
+            if inserted && (a.y - ty).abs() < 1.0 && (1.0..480.).contains(&(tx - a.x)) {
+                // One continuous opacity gradient over the original shaped glyphs.
+                // No second font, baseline, re-shaping, plaintext copy or delayed edits.
+                self.ink_fades.push(InkFadeRect {
+                    left: a.x,
+                    top: ty,
+                    width: tx - a.x,
+                    height: h,
+                    started: now,
+                    duration: if commit || added >= 3 { 0.168 } else { 0.125 },
+                });
+                if self.ink_fades.len() > 16 {
+                    self.ink_fades.remove(0);
+                }
+            } else if s.cursor != a.cursor || a.len != s.text_len || moved {
+                self.ink_fades.clear()
+            }
+            self.anchor = at;
+        }
+        let jump_x = (tx - self.cur_x).abs();
+        let jump_y = (ty - self.cur_y).abs();
+        if jump_y > h * 2.6 || (!s.composing && !commit && !inserted && jump_x > 240.) {
+            self.cur_x = tx;
+            self.cur_y = ty;
+            self.velocity = 0.;
+            self.velocity_y = 0.;
+        } else {
+            // A soft wrap must not draw a caret through unrelated text.
+            if (ty - self.prev_target_y).abs() > h * 0.6 && jump_x > h * 3. {
+                self.cur_x = tx - (tx - f32::from(s.clip.left())).clamp(0., 8.);
+                self.cur_y = ty - (ty - self.cur_y).signum() * 3.;
+                self.velocity = 0.;
+                self.velocity_y = 0.;
+            }
+            (self.cur_x, self.velocity) = glide(self.cur_x, self.velocity, tx, dt);
+            (self.cur_y, self.velocity_y) = glide(self.cur_y, self.velocity_y, ty, dt);
+        }
+        self.prev_target_x = tx;
+        self.prev_target_y = ty;
+        self.composing = s.composing;
+        self.cur_h = h;
+        let gliding = self.cur_x != tx || self.cur_y != ty;
+        self.last_frame = (gliding || !self.ink_fades.is_empty()).then_some(now);
+        gliding
+    }
+}
+
+/// Draw feedback without changing the platform IME's actual caret or candidate anchor.
 pub(super) struct SmoothCaretOverlay {
     target: Rc<CaretTarget>,
     bg: gpui::Hsla,
@@ -1883,6 +2043,11 @@ impl SmoothCaretOverlay {
         }
     }
 
+    #[cfg(all(test, windows))]
+    pub(super) fn frame(&self) -> (bool, f32, f32, usize) {
+        let s = self.anim.borrow();
+        (s.composing, s.cur_x, s.prev_target_x, s.ink_fades.len())
+    }
     pub fn reset(&mut self) {
         *self.anim.borrow_mut() = SmoothCaretAnimState::default();
     }
@@ -1901,270 +2066,61 @@ impl Render for SmoothCaretOverlay {
                         return;
                     };
                     let mut st = anim.borrow_mut();
-                    if !sample.focused || cx.reduce_motion() {
+                    if cx.try_global::<TypingMotion>().is_some_and(|m| !m.0) {
                         *st = Default::default();
                         return;
                     }
-                    // Retain the geometry from before preedit. The first committed frame
-                    // can then animate the whole word, without painting over IME marks.
-                    if sample.composing {
-                        st.ink_fades.clear();
-                        st.velocity = 0.;
-                        st.last_frame = None;
-                        st.cur_x = st.prev_target_x;
-                        st.cur_y = st.prev_target_y;
-                        return;
-                    }
-                    if sample.has_selection {
-                        st.velocity = 0.;
-                        st.initialized = false;
-                        st.ink_fades.clear();
-                        st.last_frame = None;
-                        return;
-                    }
-
                     let now = Instant::now();
-                    let dt = st
-                        .last_frame
-                        .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.001, 0.05))
-                        .unwrap_or(0.008);
-                    st.last_frame = Some(now);
-
-                    let tx: f32 = sample.caret.origin.x.into();
-                    let ty: f32 = sample.caret.origin.y.into();
-                    let tw: f32 = sample.caret.size.width.into();
-                    let th: f32 = sample.caret.size.height.into();
-                    let sx: f32 = sample.scroll_x.into();
-                    let sy: f32 = sample.scroll_y.into();
-                    let cx_origin: f32 = sample.clip.origin.x.into();
-                    let cy_origin: f32 = sample.clip.origin.y.into();
-
-                    if !st.initialized {
-                        st.initialized = true;
-                        st.cur_x = tx;
-                        st.cur_y = ty;
-                        st.cur_h = th;
-                        st.prev_target_x = tx;
-                        st.prev_target_y = ty;
-                        st.prev_text_len = sample.text_len;
-                        st.prev_cursor = sample.cursor;
-                        st.prev_scroll_x = sx;
-                        st.prev_scroll_y = sy;
-                        st.prev_clip_x = cx_origin;
-                        st.prev_clip_y = cy_origin;
-                        st.last_frame = None;
+                    let gliding = st.advance(sample, now);
+                    if !gliding && st.ink_fades.is_empty() {
                         return;
                     }
-
-                    // Keep caret & active ink-fade veils locked cleanly to scrolling, modal motion, and focus-mode sliding
-                    let dsx = (sx - st.prev_scroll_x) + (cx_origin - st.prev_clip_x);
-                    let dsy = (sy - st.prev_scroll_y) + (cy_origin - st.prev_clip_y);
-                    if dsx.abs() > 0.01 || dsy.abs() > 0.01 {
-                        st.cur_x += dsx;
-                        st.prev_target_x += dsx;
-                        st.cur_y += dsy;
-                        st.prev_target_y += dsy;
-                        for f in &mut st.ink_fades {
-                            f.left += dsx;
-                            f.top += dsy;
-                        }
-                        st.prev_scroll_x = sx;
-                        st.prev_scroll_y = sy;
-                        st.prev_clip_x = cx_origin;
-                        st.prev_clip_y = cy_origin;
-                    }
-
-                    // Detect newly typed character / IME commit on the same line -> soft fade-in reveal;
-                    // on deletion, immediately clear pending ink-fade veils so rapid Backspace feels crisp.
-                    let dx_target = tx - st.prev_target_x;
-                    let dy_target = ty - st.prev_target_y;
-                    if sample.text_len < st.prev_text_len
-                        || (sample.text_len == st.prev_text_len && sample.cursor != st.prev_cursor)
-                    {
-                        st.ink_fades.clear();
-                    } else if sample.text_len > st.prev_text_len
-                        && sample.cursor.checked_sub(st.prev_cursor)
-                            == Some(sample.text_len - st.prev_text_len)
-                        && sample.text_len - st.prev_text_len <= 96
-                        && dx_target > 1.5
-                        && dx_target < 220.0
-                        && dy_target.abs() < 2.5
-                    {
-                        let fade_left = (st.prev_target_x - 0.5).max(0.0);
-                        // Only shape a bounded new run from an unmasked textarea. Fall
-                        // back to a veil for kerning/ligature or font mismatches.
-                        let line = if let CaretTarget::Textarea(entity) = target.as_ref() {
-                            let input = entity.read(cx);
-                            let text = input.text();
-                            if sample.cursor <= text.len()
-                                && text.is_char_boundary(st.prev_cursor)
-                                && text.is_char_boundary(sample.cursor)
-                            {
-                                let raw = text.slice(st.prev_cursor..sample.cursor).to_string();
-                                if raw.chars().any(char::is_control) || raw.trim().is_empty() {
-                                    None
-                                } else {
-                                    let style = window.text_style();
-                                    let mut run = style.to_run(raw.len());
-                                    run.color = t::fg();
-                                    let raw: SharedString = raw.into();
-                                    let mut line = window.text_system().shape_line(
-                                        raw.clone(),
-                                        px(14.),
-                                        std::slice::from_ref(&run),
-                                        None,
-                                    );
-                                    let ratio = dx_target / f32::from(line.width);
-                                    if (0.78..1.4).contains(&ratio) && (ratio - 1.).abs() > 0.015 {
-                                        line = window.text_system().shape_line(
-                                            raw,
-                                            px(14. * ratio),
-                                            &[run],
-                                            None,
-                                        )
-                                    }
-                                    ((f32::from(line.width) - dx_target).abs() < 0.9)
-                                        .then_some(line)
-                                }
-                            } else {
-                                None
+                    window.with_content_mask(
+                        Some(ContentMask {
+                            bounds: sample.clip,
+                        }),
+                        |window| {
+                            for r in &st.ink_fades {
+                                let p = (now.duration_since(r.started).as_secs_f32() / r.duration)
+                                    .clamp(0., 1.);
+                                let fade = (1. - p).powi(2);
+                                let rect = Bounds::new(
+                                    point(px(r.left), px(r.top)),
+                                    size(px(r.width), px(r.height)),
+                                );
+                                window.paint_quad(fill(
+                                    rect,
+                                    gpui::linear_gradient(
+                                        165.,
+                                        gpui::linear_color_stop(bg.opacity(0.54 * fade), 0.),
+                                        gpui::linear_color_stop(bg.opacity(0.23 * fade), 1.),
+                                    ),
+                                ));
                             }
-                        } else {
-                            None
-                        };
-                        st.ink_fades.push(InkFadeRect {
-                            line,
-                            left: fade_left,
-                            width: dx_target + 1.5,
-                            top: ty,
-                            height: th,
-                            started: now,
-                        });
-                        if st.ink_fades.len() > 24 {
-                            st.ink_fades.remove(0);
-                        }
-                    }
-
-                    if dy_target.abs() > 2.5 {
-                        st.ink_fades.clear();
-                        st.velocity = 0.;
-                        st.cur_x = tx;
-                        st.cur_y = if dy_target.abs() < th * 1.8 {
-                            ty - 3. * dy_target.signum()
-                        } else {
-                            ty
-                        };
-                        st.cur_h = th;
-                    }
-                    if (tx - st.cur_x).abs() > 220. || (ty - st.cur_y).abs() > th {
-                        st.cur_x = tx;
-                        st.cur_y = ty;
-                        st.cur_h = th;
-                        st.velocity = 0.;
-                    } else {
-                        (st.cur_x, st.velocity) = glide(st.cur_x, st.velocity, tx, dt);
-                        let factor = 1. - (-45. * dt).exp();
-                        st.cur_y += (ty - st.cur_y) * factor;
-                        st.cur_h += (th - st.cur_h) * factor;
-                    }
-
-                    st.prev_target_x = tx;
-                    st.prev_target_y = ty;
-                    st.prev_text_len = sample.text_len;
-                    st.prev_cursor = sample.cursor;
-
-                    // Prune finished ink-fade reveals (> 198ms)
-                    const FADE_MS: f32 = 198.0;
-                    st.ink_fades
-                        .retain(|f| now.duration_since(f.started).as_secs_f32() * 1000.0 < FADE_MS);
-
-                    let dist = (tx - st.cur_x).hypot(ty - st.cur_y);
-                    let gliding = dist > 0.2;
-                    let fading = !st.ink_fades.is_empty();
-
-                    if !gliding && !fading {
-                        st.cur_x = tx;
-                        st.cur_y = ty;
-                        st.cur_h = th;
-                        // Reset last_frame when resting so the first frame of the next keystroke
-                        // uses an 8ms step even after a long pause.
-                        st.last_frame = None;
-                        st.velocity = 0.;
-                        return;
-                    }
-
-                    let clip = ContentMask {
-                        bounds: sample.clip,
-                    };
-                    window.with_content_mask(Some(clip), |window| {
-                        // 1. Subtle character ink-fade reveal veil (dissolves background over newly inserted glyphs)
-                        for f in &st.ink_fades {
-                            let p = (now.duration_since(f.started).as_secs_f32() * 1000.0
-                                / FADE_MS)
-                                .clamp(0.0, 1.0);
-                            let ease = 1.0 - (1.0 - p).powi(2);
-                            let veil_alpha = (1.0 - ease) * 0.57;
-                            let rect = Bounds::new(
-                                point(px(f.left), px(f.top)),
-                                size(px(f.width), px(f.height)),
-                            );
-                            if let Some(line) = &f.line {
-                                window.with_content_mask(Some(ContentMask { bounds: rect }), |w| {
-                                    w.paint_layer(|w| {
-                                        w.paint_quad(fill(rect, bg));
-                                        let _ = line.paint(
-                                            point(px(f.left + 0.5), px(f.top + 2.4 * (1. - ease))),
-                                            px(f.height),
-                                            gpui::TextAlign::Left,
-                                            None,
-                                            w,
-                                            cx,
-                                        );
-                                    });
-                                });
+                            if gliding {
+                                // Match GPUI's exact native device-pixel bounds, including fractional DPI.
+                                let scale = window.scale_factor();
+                                let caret = sample.caret;
+                                let x = (caret.left() * scale).round() / scale;
+                                let width = (caret.size.width * scale).round().max(px(1.)) / scale;
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(x, caret.top()),
+                                        size(width, caret.size.height),
+                                    ),
+                                    bg,
+                                ));
+                                let trail = (st.velocity * 0.0017).clamp(-1.35, 1.35);
+                                let bounds = Bounds::new(
+                                    point(px(st.cur_x - trail.max(0.)), px(st.cur_y)),
+                                    size(width + px(trail.abs()), px(st.cur_h)),
+                                );
+                                window.paint_quad(
+                                    fill(bounds, t::amber()).corner_radii(Corners::all(px(0.65))),
+                                );
                             }
-                            window.paint_quad(fill(rect, bg.opacity(veil_alpha)));
-                            // Whisper-soft warm amber sheen while emerging
-                            let sheen_alpha = (1.0 - ease) * 0.08;
-                            window.paint_quad(
-                                fill(rect, t::amber().opacity(sheen_alpha))
-                                    .corner_radii(Corners::all(px(3.))),
-                            );
-                        }
-
-                        // 2. While mid-glide, tightly mask only the snapped native caret at target
-                        // so only ONE crisp smooth caret shows on both 1x Windows and 2x macOS Retina.
-                        if gliding {
-                            let mask_bounds = Bounds::new(
-                                point(px(tx - 0.25), px(ty - 0.5)),
-                                size(px(tw.max(1.5) + 0.5), px(th + 1.0)),
-                            );
-                            window.paint_quad(fill(mask_bounds, bg));
-
-                            // Soft ambient glow around the gliding caret
-                            let glow_bounds = Bounds::new(
-                                point(px(st.cur_x - 2.0), px(st.cur_y)),
-                                size(px(6.0), px(st.cur_h)),
-                            );
-                            window.paint_quad(
-                                fill(glow_bounds, t::amber().opacity(0.18))
-                                    .corner_radii(Corners::all(px(3.))),
-                            );
-
-                            // Crisp 2px rounded warm-amber gliding caret
-                            let caret_bounds = Bounds::new(
-                                point(
-                                    px(st.cur_x - (st.velocity.max(0.) * 0.004).min(2.)),
-                                    px(st.cur_y),
-                                ),
-                                size(px(2.0 + (st.velocity.abs() * 0.004).min(2.)), px(st.cur_h)),
-                            );
-                            window.paint_quad(
-                                fill(caret_bounds, t::amber()).corner_radii(Corners::all(px(1.))),
-                            );
-                        }
-                    });
-
+                        },
+                    );
                     // Request next frame ONLY while actively gliding or fading (0% idle CPU)
                     window.request_animation_frame();
                 },
@@ -2177,6 +2133,12 @@ impl Render for SmoothCaretOverlay {
 #[cfg(test)]
 mod breadcrumb_tests {
     use super::breadcrumb;
+    #[test]
+    fn heading_fragments_follow_chinese_and_duplicate_headings() {
+        let outline = crate::ui::state::parse_markdown_outline("# 十五、总结\n# 同一章\n# 同一章");
+        assert_eq!(super::anchor_index(&outline, "十五总结"), Some(0));
+        assert_eq!(super::anchor_index(&outline, "同一章-1"), Some(2));
+    }
     #[test]
     fn smooth_caret_converges_at_multiple_refresh_rates() {
         for hz in [30., 60., 90., 120., 144.] {
@@ -2194,6 +2156,55 @@ mod breadcrumb_tests {
         }
     }
 
+    #[test]
+    fn composition_tracks_preedit_and_commit_without_a_jump() {
+        use super::*;
+        for hz in [30., 60., 90., 120., 144.] {
+            let mut st = SmoothCaretAnimState::default();
+            let mut now = Instant::now();
+            let mut step = |st: &mut SmoothCaretAnimState, x: f32, len, composing| {
+                now += Duration::from_secs_f32(1. / hz);
+                st.advance(
+                    CaretSample {
+                        focused: true,
+                        composing,
+                        has_selection: composing,
+                        text_len: len,
+                        cursor: len,
+                        scroll_x: px(0.),
+                        scroll_y: px(0.),
+                        clip: Bounds::default(),
+                        caret: Bounds::new(point(px(x), px(8.)), size(px(2.), px(18.))),
+                    },
+                    now,
+                )
+            };
+            step(&mut st, 20., 0, false);
+            for x in [28., 39., 53., 76., 96.] {
+                let last = st.cur_x;
+                assert!(step(&mut st, x, 10, true));
+                assert!(st.cur_x > last && st.cur_x < x);
+                assert!(st.ink_fades.is_empty());
+            }
+            for _ in 0..hz as usize {
+                step(&mut st, 96., 10, true);
+            }
+            assert!(step(&mut st, 52., 6, false));
+            assert!((52.1..96.).contains(&st.cur_x));
+            assert_eq!(st.ink_fades.len(), 1);
+            assert_eq!(st.ink_fades[0].width, 32.);
+            for _ in 0..hz as usize {
+                step(&mut st, 52., 6, false);
+            }
+            assert_eq!(st.cur_x, 52.);
+            assert!(st.last_frame.is_none());
+            step(&mut st, 70., 8, true);
+            step(&mut st, 52., 6, false);
+            assert!(st.ink_fades.is_empty());
+            assert!(step(&mut st, 62., 7, false));
+            assert!(st.cur_x < 62.);
+        }
+    }
     #[test]
     fn full_title_survives_filename_shortening_and_layout_truncation() {
         let title = "AI 自动化摘要 12 月 📚".repeat(10);

@@ -507,6 +507,14 @@ impl AppBackend {
         Ok(next)
     }
 
+    pub fn set_typing_motion(&self, enabled: bool) -> anyhow::Result<()> {
+        let mut cfg = self.config.write().unwrap();
+        let mut next = cfg.clone();
+        next.typing_motion = enabled;
+        next.save()?;
+        *cfg = next;
+        Ok(())
+    }
     pub fn set_folder_order(&self, order: Vec<String>) -> anyhow::Result<AppConfig> {
         let mut cfg = self.config.write().unwrap();
         cfg.folder_order = order;

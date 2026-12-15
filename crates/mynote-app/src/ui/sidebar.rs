@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 fn navigation_accent(view: &str) -> gpui::Hsla {
     match view {
-        "api" => t::teal(),
+        "api" => t::violet(),
         "trash" => t::red(),
         _ => t::amber(),
     }

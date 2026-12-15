@@ -2,7 +2,7 @@
 use super::*;
 use gpui::{AnyElement, StatefulInteractiveElement, relative, rgb};
 use gpui_component::{
-    Icon, Sizable as _,
+    ActiveTheme as _, Icon, Sizable as _,
     text::{MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextView, markdown_ast as md},
 };
 use gpui_kit_assets::IconName as I;
@@ -187,6 +187,7 @@ enum Part {
     Bar(f32),
 }
 enum Block {
+    Definition(String, Vec<String>),
     Lines(Vec<Vec<Part>>),
     Fold {
         title: String,
@@ -194,6 +195,77 @@ enum Block {
         expanded: AtomicBool,
         id: usize,
     },
+}
+// Extend only plain paragraphs. Preserve native handling of links, code,
+// escapes, footnotes, math, emphasis and raw HTML.
+fn shorthand(src: &str) -> Option<Block> {
+    if src.contains(['\\', '\u{60}', '<', '>', '$', '*', '[', ']']) || src.contains("~~") {
+        return None;
+    }
+    let mut lines = src.lines();
+    let term = lines.next()?.trim();
+    if !term.is_empty() && lines.clone().next().is_some() {
+        let defs = lines
+            .map(|l| l.trim().strip_prefix(": ").map(str::to_owned))
+            .collect::<Option<Vec<_>>>()?;
+        return Some(Block::Definition(term.to_owned(), defs));
+    }
+    let mut end = 0;
+    let mut runs = Vec::new();
+    let tokens = re!(
+        r"==([^=\n]+)==|\^([0-9+\-=()]+)\^|~([0-9+\-=()]+)~|:(smile|heart|rocket|fire|star|tada|joy|sparkles|thumbsup|warning|bulb|white_check_mark):"
+    );
+    for parts in tokens.captures_iter(src) {
+        let span = parts.get(0)?;
+        if span.start() > end {
+            runs.push(Part::Run(
+                src[end..span.start()].to_owned(),
+                Style::default(),
+            ))
+        }
+        let mut f = Style::default();
+        let text = if let Some(m) = parts.get(1) {
+            f.fg = Some(0xffdd96);
+            f.bg = Some(0x50402b);
+            m.as_str().to_owned()
+        } else if let Some(m) = parts.get(2).or_else(|| parts.get(3)) {
+            let symbols = if parts.get(2).is_some() {
+                "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾"
+            } else {
+                "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎"
+            };
+            m.as_str()
+                .chars()
+                .map(|v| symbols.chars().nth("0123456789+-=()".find(v)?))
+                .collect::<Option<String>>()?
+        } else {
+            match &parts[4] {
+                "smile" => "😄",
+                "heart" => "❤️",
+                "rocket" => "🚀",
+                "fire" => "🔥",
+                "star" => "⭐",
+                "tada" => "🎉",
+                "joy" => "😂",
+                "sparkles" => "✨",
+                "thumbsup" => "👍",
+                "warning" => "⚠️",
+                "bulb" => "💡",
+                "white_check_mark" => "✅",
+                _ => return None,
+            }
+            .to_owned()
+        };
+        runs.push(Part::Run(text, f));
+        end = span.end()
+    }
+    if end == 0 {
+        return None;
+    }
+    if end < src.len() {
+        runs.push(Part::Run(src[end..].to_string(), Style::default()))
+    }
+    Some(Block::Lines(vec![runs]))
 }
 fn details_pattern() -> &'static Regex {
     re!(r"(?is)^<details\b([^>]*)>\s*<summary\b[^>]*>(.*?)</summary>(.*)</details>$")
@@ -226,7 +298,9 @@ fn parse(raw: &str, id: usize) -> Option<Block> {
                 let max=attr(&c[2],"max").unwrap_or("1").parse::<f32>().ok()?;
                 let n=attr(&c[2],"value")?.parse::<f32>().ok()?;
                 if !max.is_finite()||max<=0.||!n.is_finite(){return None}
-                parts.push(Part::Bar((n/max).clamp(0.,1.)))
+                let fraction=(n/max).clamp(0.,1.);
+                if line[end..].trim()==format!("{:.0}%",100.*fraction){end=line.len()}
+                parts.push(Part::Bar(fraction))
             }else{
                 let f=style(&tag,&c[2]);
                 if f.fg.is_none()&&f.bg.is_none()&&f.size.is_none(){return None}
@@ -257,7 +331,9 @@ impl MarkdownPlugin for RichHtml {
         true
     }
     fn parse(&self, node: &md::Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
+        let short = matches!(node,md::Node::Paragraph(p) if p.children.iter().all(|n|matches!(n,md::Node::Text(_)|md::Node::Delete(_))));
         match node {
+            _ if short => {}
             md::Node::Html(_) => {}
             md::Node::Paragraph(p)
                 if p.children.iter().any(|n| matches!(n, md::Node::Html(_)))
@@ -269,12 +345,21 @@ impl MarkdownPlugin for RichHtml {
                     }) => {}
             _ => return None,
         }
-        let src = cx
-            .node_source(node)?
-            .replace('\x1e', "\n")
-            .replace('\x1f', "\r");
-        let parsed = parse(&src, cx.offset() + node.position()?.start.offset)?;
+        let raw = cx.node_source(node)?;
+        let (parsed, src) = if short {
+            if !raw.contains(['~', '^', '=', ':']) {
+                return None;
+            }
+            (shorthand(raw)?, raw.to_owned())
+        } else {
+            let src = raw.replace('\x1e', "\n").replace('\x1f', "\r");
+            (
+                parse(&src, cx.offset() + node.position()?.start.offset)?,
+                src,
+            )
+        };
         let plain = match &parsed {
+            Block::Definition(term, defs) => format!("{term}\n{}", defs.join("\n")),
             Block::Fold { title, content, .. } => format!("{title}\n{content}"),
             Block::Lines(lines) => lines
                 .iter()
@@ -295,7 +380,7 @@ impl MarkdownPlugin for RichHtml {
                 .text(plain),
         )
     }
-    fn render(&self, node: &MarkdownNode, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(&self, node: &MarkdownNode, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let Some(block) = node.data::<Block>() else {
             return div().into_any_element();
         };
@@ -309,6 +394,25 @@ impl MarkdownPlugin for RichHtml {
             Ordering::Relaxed,
         );
         match block {
+            Block::Definition(term, defs) => v_flex()
+                .w_full()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t::amber_hover())
+                        .child(term.clone()),
+                )
+                .children(defs.iter().map(|d| {
+                    div()
+                        .ml(px(4.))
+                        .pl(px(12.))
+                        .border_l_2()
+                        .border_color(t::line2())
+                        .text_color(t::fg())
+                        .child(d.clone())
+                }))
+                .into_any_element(),
             Block::Fold {
                 title,
                 content,
@@ -363,6 +467,12 @@ impl MarkdownPlugin for RichHtml {
                         panel.child(
                             div().p(px(12.)).child(
                                 TextView::markdown(("fold-body", *id), content.clone())
+                                    .style(super::editor::build_markdown_style(
+                                        cx.theme().highlight_theme.clone(),
+                                    ))
+                                    .markdown_extensions(
+                                        super::markdown_ext::mynote_markdown_extensions(),
+                                    )
                                     .selectable(true),
                             ),
                         )
@@ -425,6 +535,32 @@ impl MarkdownPlugin for RichHtml {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn safe_extensions() {
+        let Some(Block::Lines(l)) = shorthand("X^2^ H~2~O ==重点== :smile:") else {
+            panic!()
+        };
+        let joined = l
+            .iter()
+            .flatten()
+            .filter_map(|x| match x {
+                Part::Run(s, _) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(joined, "X² H₂O 重点 😄");
+        assert!(matches!(
+            shorthand("术语\n: 定义"),
+            Some(Block::Definition(..))
+        ));
+        assert!(shorthand("~~删除~~").is_none());
+        assert!(shorthand(r"\==转义==").is_none());
+        let Some(Block::Lines(l)) = parse(r#"<progress value="70" max="100"></progress> 70%"#, 0)
+        else {
+            panic!()
+        };
+        assert_eq!(l[0].len(), 1)
+    }
     #[test]
     fn inline_styles() {
         assert_eq!(

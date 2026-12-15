@@ -79,8 +79,16 @@ impl MyNoteApp {
                         div()
                             .p(px(12.))
                             .rounded(px(14.))
-                            .bg(t::amber_bg())
-                            .text_color(t::amber())
+                            .bg(if matches!(icon, LucideIcon::ClipboardCheck) {
+                                t::violet_bg()
+                            } else {
+                                t::amber_bg()
+                            })
+                            .text_color(if matches!(icon, LucideIcon::ClipboardCheck) {
+                                t::violet()
+                            } else {
+                                t::amber()
+                            })
                             .child(Icon::new(icon).size(px(24.))),
                     )
                     .child(

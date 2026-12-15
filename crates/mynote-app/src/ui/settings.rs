@@ -142,9 +142,11 @@ impl MyNoteApp {
                     .min_w(px(0.))
                     .gap(px(12.))
                     .child(section_h3("笔记存放位置"))
-                    .child(section_hint(
-                        if self.config.secure {"当前是旧版加密笔记库。可以打开其他已有笔记库。"}else{"本地笔记只保存在这台设备上。更改文件夹会迁移笔记、附件和回收站。"},
-                    ))
+                    .child(section_hint(if self.config.secure {
+                        "当前是旧版加密笔记库。可以打开其他已有笔记库。"
+                    } else {
+                        "本地笔记只保存在这台设备上。更改文件夹会迁移笔记、附件和回收站。"
+                    }))
                     .child(
                         h_flex()
                             .w_full()
@@ -168,26 +170,63 @@ impl MyNoteApp {
                                     .text_ellipsis()
                                     .child(vault_str),
                             )
+                            .child(action_btn("btn-pick-vault", "选择文件夹", true).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.pick_vault_folder(window, cx);
+                                }),
+                            ))
                             .child(
-                                action_btn("btn-pick-vault", "选择文件夹", true)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.pick_vault_folder(window, cx);
-                                    })),
-                            )
-                            .child(action_btn("btn-open-vault", "打开目录", false).on_click(
-                                move |_, _, _| open_in_explorer(&vault_open),
-                            )),
+                                action_btn("btn-open-vault", "打开目录", false)
+                                    .on_click(move |_, _, _| open_in_explorer(&vault_open)),
+                            ),
                     )
-                    .child(h_flex().child(action_btn("switch-existing","打开已有笔记库",false).on_click(cx.listener(|this,_,w,cx| this.dispatch_security(crate::backend::sync::Command::Switch,w,cx)))))
+                    .child(h_flex().child(
+                        action_btn("switch-existing", "打开已有笔记库", false).on_click(
+                            cx.listener(|this, _, w, cx| {
+                                this.dispatch_security(crate::backend::sync::Command::Switch, w, cx)
+                            }),
+                        ),
+                    ))
                     .child(section_h3("目录结构"))
                     .child(code_box(tree.join("\n")))
                     .into_any_element()
             }
             SettingsTab::Shortcuts => {
+                let enabled = self.config.typing_motion;
                 v_flex()
                     .w_full()
                     .min_w(px(0.))
                     .gap(px(10.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(12.))
+                            .pb(px(12.))
+                            .border_b_1()
+                            .border_color(t::line())
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .gap(px(3.))
+                                    .child(section_h3("输入动效"))
+                                    .child(section_hint("光标跟随拼音和英文输入，确认文字时柔和渐显。独立于系统动画设置。")),
+                            )
+                            .child(
+                                action_btn("typing-motion", if enabled { "已开启" } else { "已关闭" }, enabled)
+                                    .on_click(cx.listener(move |a, _, _, c| {
+                                        if a.backend.set_typing_motion(!enabled).is_ok() {
+                                            a.config.typing_motion = !enabled;
+                                            c.set_global(super::editor::TypingMotion(!enabled));
+                                            c.refresh_windows();
+                                            c.notify();
+                                        } else {
+                                            a.show_toast("输入动效设置保存失败", false, c)
+                                        }
+                                    })),
+                            ),
+                    )
                     .child(
                         h_flex()
                             .w_full()
@@ -290,7 +329,12 @@ impl MyNoteApp {
             SettingsTab::Api => {
                 let bind_addr = format!("http://127.0.0.1:{}", self.config.api_port);
                 let bind_addr_cp = bind_addr.clone();
-                let bind_error = self.backend.api_bind_error.read().ok().and_then(|g| g.clone());
+                let bind_error = self
+                    .backend
+                    .api_bind_error
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone());
                 let tok_cp = self.config.api_token.clone();
                 let tok_view = if self.show_token {
                     self.config.api_token.clone()
@@ -337,25 +381,35 @@ impl MyNoteApp {
                                 action_btn(
                                     "btn-api-toggle",
                                     if self.config.api_enabled {
-                                        if bind_error.is_some() {"启动失败（点击关闭）"}else{"运行中（点击关闭）"}
+                                        if bind_error.is_some() {
+                                            "启动失败（点击关闭）"
+                                        } else {
+                                            "运行中（点击关闭）"
+                                        }
                                     } else {
                                         "已关闭（点击启用）"
                                     },
                                     self.config.api_enabled,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let next = !this.config.api_enabled;
-                                    if let Err(e) = this.backend.set_api_enabled(next) {
-                                        this.show_toast(e.to_string(), true, cx);
-                                    } else {
-                                        this.refresh_vault_data(cx);
-                                        this.show_toast(
-                                            if next { "API 服务已启用" } else { "API 服务已关闭" },
-                                            false,
-                                            cx,
-                                        );
-                                    }
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        let next = !this.config.api_enabled;
+                                        if let Err(e) = this.backend.set_api_enabled(next) {
+                                            this.show_toast(e.to_string(), true, cx);
+                                        } else {
+                                            this.refresh_vault_data(cx);
+                                            this.show_toast(
+                                                if next {
+                                                    "API 服务已启用"
+                                                } else {
+                                                    "API 服务已关闭"
+                                                },
+                                                false,
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                )),
                             ),
                     )
                     .when_some(bind_error, |s, err_msg| {
@@ -418,15 +472,10 @@ impl MyNoteApp {
                                     .text_color(t::fg3())
                                     .child("端口"),
                             )
-                            .child(
-                                div()
-                                    .w(px(110.))
-                                    .flex_shrink_0()
-                                    .child(self.smooth_input(
-                                        &self.api_port_input,
-                                        FormInput::new(&self.api_port_input).small(),
-                                    )),
-                            )
+                            .child(div().w(px(110.)).flex_shrink_0().child(self.smooth_input(
+                                &self.api_port_input,
+                                FormInput::new(&self.api_port_input).small(),
+                            )))
                             .child(action_btn("btn-apply-port", "应用端口", true).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.apply_api_port(cx);
@@ -438,7 +487,11 @@ impl MyNoteApp {
                                     .min_w(px(0.))
                                     .text_size(px(11.5))
                                     .text_color(t::fg3())
-                                    .child(if self.config.api_enabled {"修改后立即生效"}else{"启用后使用此端口"}),
+                                    .child(if self.config.api_enabled {
+                                        "修改后立即生效"
+                                    } else {
+                                        "启用后使用此端口"
+                                    }),
                             ),
                     )
                     .child(
@@ -472,43 +525,47 @@ impl MyNoteApp {
                                     if self.show_token { "隐藏" } else { "显示" },
                                     false,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_token = !this.show_token;
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.show_token = !this.show_token;
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .child(action_btn("cp-tok", "复制", false).on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.copy_str(tok_cp.clone(), "访问令牌已复制", cx);
                                 },
                             )))
-                            .child(action_btn("btn-tok-reset", "重置", false).on_click(cx.listener(
-                                |this, _, _, cx| {
+                            .child(action_btn("btn-tok-reset", "重置", false).on_click(
+                                cx.listener(|this, _, _, cx| {
                                     if this.backend.regenerate_token().is_ok() {
                                         this.refresh_vault_data(cx);
                                         this.show_toast("已重新生成访问令牌", false, cx);
                                     }
-                                },
-                            ))),
+                                }),
+                            )),
                     )
                     .child(section_h3("调用示例"))
                     .child(code_box(curl))
                     .child(
                         h_flex()
                             .gap(px(8.))
-                            .child(action_btn("btn-sim-api", "模拟一次 AI 写入", true).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    match this.backend.simulate_api_write() {
-                                        Ok(_) => this.refresh_vault_data(cx),
-                                        Err(e) => this.show_toast(e.to_string(), true, cx),
-                                    }
-                                }),
-                            ))
-                            .child(action_btn("cp-curl", "复制 curl", false).on_click(cx.listener(
-                                move |this, _, _, cx| {
+                            .child(
+                                action_btn("btn-sim-api", "模拟一次 AI 写入", true).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        match this.backend.simulate_api_write() {
+                                            Ok(_) => this.refresh_vault_data(cx),
+                                            Err(e) => this.show_toast(e.to_string(), true, cx),
+                                        }
+                                    }),
+                                ),
+                            )
+                            .child(action_btn("cp-curl", "复制 curl", false).on_click(
+                                cx.listener(move |this, _, _, cx| {
                                     this.copy_str(curl_cp.clone(), "curl 命令已复制", cx);
-                                },
-                            ))),
+                                }),
+                            )),
                     )
                     .child(section_h3("最近请求"))
                     .when(self.api_log.is_empty(), |s| {
@@ -523,7 +580,12 @@ impl MyNoteApp {
                             .border_b_1()
                             .border_color(t::line())
                             .text_size(px(11.5))
-                            .child(div().flex_shrink_0().text_color(t::fg3()).child(fmt_hm(l.time)))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(t::fg3())
+                                    .child(fmt_hm(l.time)),
+                            )
                             .child(
                                 div()
                                     .w(px(48.))
@@ -544,29 +606,39 @@ impl MyNoteApp {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_color(t::teal())
+                                    .text_color(t::violet())
                                     .child(l.status.to_string()),
                             )
                     }))
                     .into_any_element()
             }
             SettingsTab::Mcp => {
-                let stdio_json=self.mcp_info.stdio_config_json.clone();
-                let http_json=self.mcp_info.http_config_json.clone();
-                let scope=self.client_scope().unwrap_or_else(||"当前笔记库的全部目录".into());
+                let stdio_json = self.mcp_info.stdio_config_json.clone();
+                let http_json = self.mcp_info.http_config_json.clone();
+                let scope = self
+                    .client_scope()
+                    .unwrap_or_else(|| "当前笔记库的全部目录".into());
                 let mut clients=v_flex().gap(px(6.)).child(section_h3(&format!("新客户端授权范围 · {scope}")))
                     .child(section_hint("从左侧文件夹进入设置可限制访问范围。每次授权都会生成独立凭据，普通库离线访问也会检查授权。"));
-                for (index,(id,caption)) in self.mcp_info.clients.iter().enumerate(){
-                    let id=id.clone();
-                    clients=clients.child(h_flex().items_center().justify_between()
-                        .child(section_hint(caption))
-                        .child(action_btn(("revoke-mcp",index),"撤销",false).on_click(cx.listener(move |this,_,_,cx|{
-                            let result=this.backend.vault.read().unwrap().revoke_mcp(&id);
-                            if result.is_ok(){
-                                this.mcp_info=this.backend.get_mcp_info();
-                                this.show_toast("已撤销该客户端授权",false,cx);
-                            }else{this.show_toast("撤销失败，请重试",false,cx);}
-                        }))));
+                for (index, (id, caption)) in self.mcp_info.clients.iter().enumerate() {
+                    let id = id.clone();
+                    clients = clients.child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(section_hint(caption))
+                            .child(action_btn(("revoke-mcp", index), "撤销", false).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    let result = this.backend.vault.read().unwrap().revoke_mcp(&id);
+                                    if result.is_ok() {
+                                        this.mcp_info = this.backend.get_mcp_info();
+                                        this.show_toast("已撤销该客户端授权", false, cx);
+                                    } else {
+                                        this.show_toast("撤销失败，请重试", false, cx);
+                                    }
+                                }),
+                            )),
+                    );
                 }
                 v_flex().w_full().min_w(px(0.)).gap(px(12.)).child(clients)
                     .child(
@@ -576,9 +648,9 @@ impl MyNoteApp {
                             .p(px(14.))
                             .gap(px(8.))
                             .rounded(px(10.))
-                            .bg(t::teal_bg())
+                            .bg(t::violet_bg())
                             .border_1()
-                            .border_color(t::teal())
+                            .border_color(t::violet())
                             .child(
                                 h_flex()
                                     .w_full()

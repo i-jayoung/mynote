@@ -2,7 +2,7 @@
 use crate::theme as t;
 use gpui::{
     App, Image, ImageFormat, IntoElement, ObjectFit, ParentElement, Styled, StyledImage, Window,
-    div, img, px, rgb,
+    div, img, px,
 };
 use gpui_component::text::{
     MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast as mdast,
@@ -41,6 +41,17 @@ fn diagram(source: &str, offset: usize) -> Option<Diagram> {
         return None;
     }
     let mut options = RenderOptions::modern();
+    options.theme = mermaid_rs_renderer::Theme::dark();
+    options.theme.background = "#15161b".into();
+    options.theme.primary_color = "#292c36".into();
+    options.theme.primary_text_color = "#e7e4dd".into();
+    options.theme.primary_border_color = "#e3b25f".into();
+    options.theme.line_color = "#a8abb6".into();
+    options.theme.text_color = "#e7e4dd".into();
+    options.theme.edge_label_background = "#1f2128".into();
+    options.theme.sequence_actor_fill = "#292c36".into();
+    options.theme.sequence_actor_border = "#6fc3b2".into();
+    options.theme.sequence_actor_line = "#a8abb6".into();
     options.theme.font_family = "Microsoft YaHei, PingFang SC, Arial, sans-serif".into();
     options.theme.pie_colors = [
         "#79b8cf", "#f3bb64", "#89c5a1", "#c5a2e8", "#f48f8f", "#89a2df", "#d5ca72", "#e7a9c4",
@@ -141,7 +152,7 @@ impl MarkdownPlugin for Mermaid {
                     .w_full()
                     .justify_center()
                     .p(px(10.))
-                    .bg(rgb(0xffffff))
+                    .bg(t::bg0())
                     .child(
                         img(data.image.clone())
                             .w_full()
@@ -151,6 +162,11 @@ impl MarkdownPlugin for Mermaid {
                     ),
             )
     }
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn test_diagram(src: &str) -> bool {
+    diagram(src, 0).is_some()
 }
 
 #[cfg(test)]
@@ -164,6 +180,7 @@ mod tests {
             "sequenceDiagram\n Alice->>Bob: Hello\n Bob-->>Alice: OK",
             "pie title Features\n \"Notes\" : 60\n \"Sync\" : 40",
             "classDiagram\n Animal <|-- Cat",
+            "gantt\n    title 开发计划\n    dateFormat YYYY-MM-DD\n    section 设计\n    原型 :a1, 2026-01-01, 5d\n    界面 :a2, after a1, 5d",
             "stateDiagram-v2\n [*] --> Running\n Running --> [*]",
             "erDiagram\n CUSTOMER ||--o{ ORDER : places",
         ] {

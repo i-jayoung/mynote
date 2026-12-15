@@ -980,6 +980,14 @@ fn run_window(
                                         window.draw(cx).clear(cx);
                                         let input = body.read(cx);
                                         assert!(input.scroll_y_f64() < 0.);
+                                        if matches!(step,1..=3){
+                                            let caret=view.read(cx).caret_for(&body).unwrap();
+                                            let (marked,x,target,ink)=caret.read(cx).frame();
+                                            println!("IME frame {step} composing={marked} x={x} target={target} ink={ink}");
+                                            assert_eq!(marked,step!=3);
+                                            if step==3{assert_eq!(ink,1);}
+                                            if step==1{assert!(x<target);}
+                                        }
                                         if matches!(step, 1 | 2) {
                                             assert!(input.is_composing());
                                             assert_eq!(
@@ -1026,6 +1034,17 @@ fn run_window(
                                     })
                                     .unwrap();
                                 });
+                            }
+                            if std::env::var_os("MYNOTE_SMOKE_MARKDOWN").is_some(){
+                                for _ in 0..200{
+                                    cx.background_executor().timer(Duration::from_millis(50)).await;
+                                    let ready=cx.update(|c|!view.read(c).preview_state.read(c).rendered_text().as_str().is_empty());
+                                    if ready{break}
+                                }
+                                cx.update(|c|c.update_window(handle.into(),|_,w,c|{
+                                    w.draw(c).clear(c);
+                                    verify_fixture(&view,w,c);
+                                }).unwrap());
                             }
                         }
                         reached.store(samples + 10, Ordering::Release);
@@ -1255,16 +1274,16 @@ fn check_menus_and_preview(view: &Entity<MyNoteApp>, window: &mut Window, cx: &m
     assert_eq!(tags.max_offset().y, px(0.));
     view.update(cx,|a,c|{
 let id=a.batch.ids.first().unwrap().clone();
-                                                a.select_batch(id,false,c);
-                                                assert!(!a.batch.enabled&&a.context_menu.is_none());
-                                                a.set_editor_mode(EditorMode::Preview,window,c);
-                                                a.outline_open_preview=false;
-                                                a.toggle_outline(c);
-                                                a.toggle_outline(c);
-                                                assert!(!a.outline_enabled());
-                                                let html=rich_html::prepare("<font color='red'>红色文字</font>\n\n<span style='background-color:yellow'>底色</span>\n\n<details open>\n<summary>标题</summary>\n\n- 一个\n- 两个\n\n</details>\n\n<progress value='70' max='100'>70%</progress>");
-                                                a.preview_state=c.new(|c|TextViewState::markdown(&html,c).hit_testable(true));
-                                            });
+a.select_batch(id,false,c);
+assert!(!a.batch.enabled&&a.context_menu.is_none());
+a.set_editor_mode(EditorMode::Preview,window,c);
+a.outline_open_preview=false;
+a.toggle_outline(c);
+a.toggle_outline(c);
+assert!(!a.outline_enabled());
+let html=rich_html::prepare("<font color='red'>红色文字</font>\n\n<span style='background-color:yellow'>底色</span>\n\n<details open>\n<summary>标题</summary>\n\n- 一个\n- 两个\n\n</details>\n\n<progress value='70' max='100'>70%</progress>");
+a.preview_state=c.new(|c|TextViewState::markdown(&html,c).hit_testable(true));
+});
     window.draw(cx).clear(cx);
     window.draw(cx).clear(cx);
     assert!(
@@ -1279,4 +1298,63 @@ let id=a.batch.ids.first().unwrap().clone();
         window.draw(cx).clear(cx);
         assert_eq!(rich_html::FOLD.get().unwrap().1, expected, "fold toggle");
     }
+
+    // Optional local fixture. Keep private documents out of source control.
+    if let Some(path) = std::env::var_os("MYNOTE_SMOKE_MARKDOWN") {
+        let data = std::fs::read_to_string(path).unwrap();
+        let source = rich_html::prepare(&data);
+        assert_eq!(source.len(), data.len());
+        view.update(cx, |a, c| {
+            a.preview_state = c.new(|c| TextViewState::markdown(&source, c).hit_testable(true));
+            c.notify()
+        });
+        for _ in 0..3 {
+            window.draw(cx).clear(cx);
+        }
+    }
+}
+
+fn verify_fixture(view: &Entity<MyNoteApp>, window: &mut Window, cx: &mut App) {
+    let state = view.read(cx).preview_state.read(cx);
+    let rendered = state.rendered_text();
+    let text = rendered.as_str();
+    println!("rendered bytes {}", text.len());
+    let path = std::env::var_os("MYNOTE_SMOKE_MARKDOWN").unwrap();
+    let data = std::fs::read_to_string(path).unwrap();
+    for (input, output) in [
+        ("X^2^", "X²"),
+        ("H~2~O", "H₂O"),
+        (":smile:", "😄"),
+        (":heart:", "❤️"),
+        (":star:", "⭐"),
+        (":rocket:", "🚀"),
+        (":fire:", "🔥"),
+    ] {
+        if data.contains(input) {
+            assert!(text.contains(output), "missing {output}")
+        }
+    }
+    if data.contains("<progress") && data.contains("</progress> 70%") {
+        assert_eq!(text.matches("70%").count(), data.matches("70%").count());
+    }
+    let mut count = 0;
+    for block in data.split("```mermaid").skip(1) {
+        let (chart, _) = block.split_once("```").unwrap();
+        assert!(
+            super::mermaid::test_diagram(chart.trim()),
+            "diagram {}",
+            count + 1
+        );
+        count += 1;
+    }
+    println!("rendered {count} diagrams");
+    let max = view.read(cx).preview_scroll.max_offset().y;
+    for page in 0..=((f32::from(max) / 440.).ceil() as i32).min(160) {
+        view.read(cx)
+            .preview_scroll
+            .set_offset(gpui::point(px(0.), -px(440. * page as f32).min(max)));
+        window.refresh();
+        window.draw(cx).clear(cx);
+    }
+    assert!(!text.is_empty());
 }

@@ -182,7 +182,7 @@ impl MyNoteApp {
                     .child(format!("提案   {}", describe(proposed)))
                     .child(
                         div()
-                            .bg(t::teal_bg())
+                            .bg(t::violet_bg())
                             .p(px(10.))
                             .rounded(px(6.))
                             .child(new.to_owned()),

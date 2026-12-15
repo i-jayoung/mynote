@@ -46,7 +46,7 @@ pub fn amber_bg() -> Hsla {
 pub fn amber_bg_hover() -> Hsla {
     rgba(0xe3b25f3a).into()
 }
-/// Temporary access to an encrypted note, distinct from teal API/MCP provenance.
+/// Temporary access to an encrypted note, distinct from violet API/MCP provenance.
 pub fn unlocked() -> Hsla {
     rgb(0x91cd78).into()
 }

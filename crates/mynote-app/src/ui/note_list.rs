@@ -22,7 +22,7 @@ fn note_accent(trash: bool, source: &str, folder: &str, title: &str) -> gpui::Hs
         return t::red();
     }
     if matches!(source, "api" | "mcp") {
-        return t::teal();
+        return t::violet();
     }
     if super::list_sort::daily(folder, title) {
         return gpui::rgb(0x77b8f5).into();
@@ -619,8 +619,8 @@ impl MyNoteApp {
                                                     div()
                                                         .px(px(5.))
                                                         .rounded(px(4.))
-                                                        .bg(t::teal_bg())
-                                                        .text_color(t::teal())
+                                                        .bg(t::violet_bg())
+                                                        .text_color(t::violet())
                                                         .text_size(px(10.))
                                                         .child("API"),
                                                 )
@@ -630,8 +630,8 @@ impl MyNoteApp {
                                                     div()
                                                         .px(px(5.))
                                                         .rounded(px(4.))
-                                                        .bg(t::teal_bg())
-                                                        .text_color(t::teal())
+                                                        .bg(t::violet_bg())
+                                                        .text_color(t::violet())
                                                         .text_size(px(10.))
                                                         .child("MCP"),
                                                 )
@@ -841,7 +841,7 @@ impl MyNoteApp {
                                             .id("review-proposals")
                                             .pressable()
                                             .text_size(px(12.))
-                                            .text_color(t::amber())
+                                            .text_color(t::violet())
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.open_reviews(0, cx)
                                             }))
@@ -1140,7 +1140,7 @@ mod tests {
         let folder = "每日笔记/2026/12";
         let date = "2026-12-15";
         for source in ["api", "mcp"] {
-            assert_eq!(note_accent(false, source, folder, date), t::teal());
+            assert_eq!(note_accent(false, source, folder, date), t::violet());
             assert_eq!(note_accent(true, source, folder, date), t::red());
         }
         assert_eq!(note_accent(true, "user", folder, date), t::red());
