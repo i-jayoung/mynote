@@ -4,7 +4,7 @@
 
 MyNote 坚持**本地优先**与**隐私保护**：不登录即可直接管理任意本地 `.md` 目录，登录云端后自动切换到端到端加密的专属云空间；内置多标签工作区、双向链接、悬浮桌面便签、多平台加密备份，以及开箱即用的 **本地 HTTP API**、**MCP Server** 与 **AI Skill**。
 
-- **当前正式版本**：`v0.5.0`（[GitHub Releases](https://github.com/i-jayoung/mynote/releases/latest) · [历次更新](docs/CHANGELOG.md)）
+- **当前正式版本**：`v0.5.1`（[GitHub Releases](https://github.com/i-jayoung/mynote/releases/latest) · [历次更新](docs/CHANGELOG.md)）
 - **云端同步服务**：[mynote.demoo.org](https://mynote.demoo.org/v1/health)
 - **开源协议**：[MIT License](LICENSE)
 
@@ -20,26 +20,34 @@ MyNote 坚持**本地优先**与**隐私保护**：不登录即可直接管理�
 - 右键选择「多选」或 Ctrl / Cmd 单击可进入选择模式。Shift 单击连续选择。列表获得焦点后，Ctrl / Cmd + A 全选，Esc 退出。批量改期只修改独立待办。最近访问的「移除记录」保留笔记。
 - 独立待办保存在库根目录的 `_mynote_todos.md`，随库同步和备份。保留这个文件和每行末尾的编号。安全库沿用加密存储。待办列表出现「核对同步冲突」时，恢复副本后核对重复或不同的内容。
 
-## 下载与安装（v0.5.0）
+## 下载与安装（v0.5.1）
 
 ### 方式一：应用内一键更新（推荐）
 
-**已有 v0.3.10 或更高版本**，点击左下角版本号或打开 **设置 → 关于与更新 → 检查更新** 即可自动获取并校验 `v0.5.0`。安装版支持自动下载与退出时升级；便携版下载同架构压缩包后手动解压替换。无需安装编译工具或下载源码。
+**已有 v0.3.10 或更高版本**，点击左下角版本号或打开 **设置 → 关于与更新 → 检查更新** 即可自动获取并校验 `v0.5.1`。安装版支持自动下载与退出时升级；便携版下载同架构压缩包后手动解压替换。无需安装编译工具或下载源码。
 
-### 方式二：直接下载 v0.5.0 安装包或便携版
+### 方式二：直接下载 v0.5.1 安装包或便携版
 
 所有官方构建均包含桌面应用 `MyNote` 与同架构 `mynote-mcp`：
 
 | 平台与架构 | 安装向导（推荐） | 免安装便携版 |
 | --- | --- | --- |
-| **Windows x64**（Intel / AMD 64 位） | [MyNote-0.5.0-windows-x64-Setup.exe](https://mynote.demoo.org/v1/updates/0.5.0/MyNote-0.5.0-windows-x64-Setup.exe) | [MyNote-0.5.0-windows-x64-portable.zip](https://mynote.demoo.org/v1/updates/0.5.0/MyNote-0.5.0-windows-x64-portable.zip) |
-| **Windows ARM64** | [MyNote-0.5.0-windows-arm64-Setup.exe](https://mynote.demoo.org/v1/updates/0.5.0/MyNote-0.5.0-windows-arm64-Setup.exe) | [MyNote-0.5.0-windows-arm64-portable.zip](https://mynote.demoo.org/v1/updates/0.5.0/MyNote-0.5.0-windows-arm64-portable.zip) |
-| **macOS Apple Silicon**（M 系列） | [MyNote-0.5.0-macos-arm64.pkg](https://mynote.demoo.org/v1/updates/0.5.0/MyNote-0.5.0-macos-arm64.pkg) | [MyNote-0.5.0-macos-arm64-portable.zip](https://mynote.demoo.org/v1/updates/0.5.0/MyNote-0.5.0-macos-arm64-portable.zip) |
-| **macOS Intel**（x86_64） | [MyNote-0.5.0-macos-x86_64.pkg](https://mynote.demoo.org/v1/updates/0.5.0/MyNote-0.5.0-macos-x86_64.pkg) | [MyNote-0.5.0-macos-x86_64-portable.zip](https://mynote.demoo.org/v1/updates/0.5.0/MyNote-0.5.0-macos-x86_64-portable.zip) |
+| **Windows x64**（Intel / AMD 64 位） | [MyNote-0.5.1-windows-x64-Setup.exe](https://mynote.demoo.org/v1/updates/0.5.1/MyNote-0.5.1-windows-x64-Setup.exe) | [MyNote-0.5.1-windows-x64-portable.zip](https://mynote.demoo.org/v1/updates/0.5.1/MyNote-0.5.1-windows-x64-portable.zip) |
+| **Windows ARM64** | [MyNote-0.5.1-windows-arm64-Setup.exe](https://mynote.demoo.org/v1/updates/0.5.1/MyNote-0.5.1-windows-arm64-Setup.exe) | [MyNote-0.5.1-windows-arm64-portable.zip](https://mynote.demoo.org/v1/updates/0.5.1/MyNote-0.5.1-windows-arm64-portable.zip) |
+| **macOS Apple Silicon**（M 系列） | [MyNote-0.5.1-macos-arm64.pkg](https://mynote.demoo.org/v1/updates/0.5.1/MyNote-0.5.1-macos-arm64.pkg) | [MyNote-0.5.1-macos-arm64-portable.zip](https://mynote.demoo.org/v1/updates/0.5.1/MyNote-0.5.1-macos-arm64-portable.zip) |
+| **macOS Intel**（x86_64） | [MyNote-0.5.1-macos-x86_64.pkg](https://mynote.demoo.org/v1/updates/0.5.1/MyNote-0.5.1-macos-x86_64.pkg) | [MyNote-0.5.1-macos-x86_64-portable.zip](https://mynote.demoo.org/v1/updates/0.5.1/MyNote-0.5.1-macos-x86_64-portable.zip) |
 
 如需含离线自动选架构引导器（`Install-Windows.cmd` / `Install-Mac.command`）与完整 `.sha256` 校验文件的合集包，请前往 [GitHub Releases](https://github.com/i-jayoung/mynote/releases/latest) 下载。
 
 > **签名提示**：更新清单与安装包摘要使用 **Ed25519** 签名校验，但当前安装包尚未配置 Windows Authenticode 代码签名和 Apple Developer ID 签名/公证，操作系统首次运行时可能提示未知发布者。详见[安装步骤](#安装说明)与[更新说明与故障排查](docs/UPDATES.md)。
+
+### v0.5.1 主要更新
+
+- 输入时光标平滑跟随，连续按键保留移动速度。中文组词期间保留输入法原生显示，确认后整词轻微上浮、淡入。支持系统减少动态效果设置。
+- 笔记和待办多选时隐藏左侧竖线，取消最后一项勾选自动退出。批量操作菜单在指针旁展开。右键菜单随内容调整宽度，标签页菜单保留纯文字。
+- 移动笔记时只列出一级文件夹，悬停逐级展开子目录。各层长列表单独滚动，添加标签时可搜索。大纲抽屉增加开合动画，标签页悬停 3 秒后显示完整标题。
+- Markdown 预览支持常用 HTML 字色、字号、底色、可折叠内容和进度条。
+- 缩小没有内容时的提案审阅、版本历史和附件弹窗，优化附件列表与预览布局。
 
 ### v0.5.0 主要更新
 

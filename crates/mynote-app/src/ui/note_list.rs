@@ -305,33 +305,35 @@ impl MyNoteApp {
                 .bg(active_bar_color)
         };
 
-        let frame = frame.filter(|_| !recent);
-        let sliding_indicator: Option<AnyElement> = active_idx.filter(|_| !recent).map(|curr| {
-            let to_y = curr as f32 * STRIDE;
-            let indicator = div()
-                .absolute()
-                .left(px(8.))
-                .right(px(16.))
-                .h(px(CARD_HEIGHT))
-                .pl(px(5.))
-                .rounded(px(8.))
-                .bg(t::list_selected())
-                .flex()
-                .items_center()
-                .child(active_bar());
-            if let Some(frame) = frame {
-                return indicator.top(px(frame.card_top)).into_any_element();
-            }
-            indicator
-                .with_spring(
-                    "note-active-spring",
-                    SpringAnimation::new(super::helpers::selection_spring())
-                        .to(px(to_y))
-                        .with_epsilon(0.25),
-                    |el, y| el.top(y),
-                )
-                .into_any_element()
-        });
+        let frame = frame.filter(|_| !recent && !self.batch.enabled);
+        let sliding_indicator: Option<AnyElement> = active_idx
+            .filter(|_| !recent && !self.batch.enabled)
+            .map(|curr| {
+                let to_y = curr as f32 * STRIDE;
+                let indicator = div()
+                    .absolute()
+                    .left(px(8.))
+                    .right(px(16.))
+                    .h(px(CARD_HEIGHT))
+                    .pl(px(5.))
+                    .rounded(px(8.))
+                    .bg(t::list_selected())
+                    .flex()
+                    .items_center()
+                    .child(active_bar());
+                if let Some(frame) = frame {
+                    return indicator.top(px(frame.card_top)).into_any_element();
+                }
+                indicator
+                    .with_spring(
+                        "note-active-spring",
+                        SpringAnimation::new(super::helpers::selection_spring())
+                            .to(px(to_y))
+                            .with_epsilon(0.25),
+                        |el, y| el.top(y),
+                    )
+                    .into_any_element()
+            });
 
         let (background, foreground) = if frame.is_some() {
             (None, sliding_indicator)
@@ -362,7 +364,11 @@ impl MyNoteApp {
             .filter_map(|(idx, n)| {
                 let id = n.id.clone();
                 let is_active = active_id.as_deref() == Some(n.id.as_str());
-                let selected = is_active || self.batch.ids.contains(&n.id);
+                let selected = if self.batch.enabled {
+                    self.batch.ids.contains(&n.id)
+                } else {
+                    is_active
+                };
                 let is_just_created = self.last_created_id.as_deref() == Some(n.id.as_str());
 
                 let ctx_id = n.id.clone();
@@ -391,7 +397,7 @@ impl MyNoteApp {
                     .rounded(px(8.))
                     .overflow_hidden()
                     .list_feedback(selected)
-                    .when(recent && is_active, |row| {
+                    .when(recent && is_active && !self.batch.enabled, |row| {
                         row.relative().bg(t::list_selected()).child(
                             active_bar()
                                 .absolute()
@@ -412,7 +418,7 @@ impl MyNoteApp {
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                             if this.batch.enabled {
-                                this.note_batch_menu(&ctx_id, cx);
+                                this.note_batch_menu(&ctx_id, ev.position, cx);
                                 return;
                             }
                             this.open_context_menu(
@@ -439,6 +445,10 @@ impl MyNoteApp {
                             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                 if ev.modifiers.control {
                                     cx.stop_propagation();
+                                    if this.batch.enabled {
+                                        this.note_batch_menu(&ctx_id2, ev.position, cx);
+                                        return;
+                                    }
                                     this.open_context_menu(
                                         ContextMenuKind::Note {
                                             note_id: ctx_id2.clone(),

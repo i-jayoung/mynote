@@ -1748,6 +1748,7 @@ struct CaretSample {
     composing: bool,
     has_selection: bool,
     text_len: usize,
+    cursor: usize,
     scroll_x: Pixels,
     scroll_y: Pixels,
     caret: Bounds<Pixels>,
@@ -1772,6 +1773,7 @@ impl CaretTarget {
                     composing: st.is_composing(),
                     has_selection: !st.selected_range().is_empty(),
                     text_len: st.text().len(),
+                    cursor: st.cursor(),
                     scroll_x: scroll.x,
                     scroll_y: scroll.y,
                     caret: geom.cursor_bounds(),
@@ -1788,6 +1790,7 @@ impl CaretTarget {
                     composing: st.is_composing(),
                     has_selection: !st.selected_range().is_empty(),
                     text_len: st.text().len(),
+                    cursor: st.cursor(),
                     scroll_x: scroll.x,
                     scroll_y: scroll.y,
                     caret: geom.cursor_bounds(),
@@ -1798,7 +1801,24 @@ impl CaretTarget {
     }
 }
 
+// Exact integration of a critically damped spring. Retargeting carries velocity
+// into the next keystroke; changing direction never overshoots the new target.
+fn glide(x: f32, v: f32, target: f32, dt: f32) -> (f32, f32) {
+    let d = (x - target).clamp(-94., 94.);
+    let v = if v * d > 0. { 0. } else { v };
+    let k = 36. + (d.abs() * 0.15).min(14.);
+    let c = v + k * d;
+    let decay = (-k * dt).exp();
+    let gap = (d + c * dt) * decay;
+    if gap * d <= 0. || gap.abs() < 0.18 {
+        (target, 0.)
+    } else {
+        (target + gap, (v - k * c * dt) * decay)
+    }
+}
+
 struct InkFadeRect {
+    line: Option<gpui::ShapedLine>,
     left: f32,
     width: f32,
     top: f32,
@@ -1815,6 +1835,8 @@ struct SmoothCaretAnimState {
     prev_target_x: f32,
     prev_target_y: f32,
     prev_text_len: usize,
+    prev_cursor: usize,
+    velocity: f32,
     prev_scroll_x: f32,
     prev_scroll_y: f32,
     prev_clip_x: f32,
@@ -1826,9 +1848,9 @@ struct SmoothCaretAnimState {
 /// Zero-overhead GPU smooth-caret & character ink-fade overlay for every `Textarea` and `Input`.
 ///
 /// Observes the underlying input entity directly (never triggers `MyNoteApp::render`),
-/// glides a crisp 2px rounded warm-amber caret exponentially between positions (like VS Code
+/// glides a crisp 2px rounded warm-amber caret smoothly between positions (like VS Code
 /// smooth caret / Typora), masks the snapped native caret while mid-glide to avoid any
-/// double-caret flicker, and softly fades newly typed characters in over 115ms.
+/// double-caret flicker, and softly fades newly typed characters in over 198ms.
 pub(super) struct SmoothCaretOverlay {
     target: Rc<CaretTarget>,
     bg: gpui::Hsla,
@@ -1879,7 +1901,22 @@ impl Render for SmoothCaretOverlay {
                         return;
                     };
                     let mut st = anim.borrow_mut();
-                    if !sample.focused || sample.has_selection || sample.composing {
+                    if !sample.focused || cx.reduce_motion() {
+                        *st = Default::default();
+                        return;
+                    }
+                    // Retain the geometry from before preedit. The first committed frame
+                    // can then animate the whole word, without painting over IME marks.
+                    if sample.composing {
+                        st.ink_fades.clear();
+                        st.velocity = 0.;
+                        st.last_frame = None;
+                        st.cur_x = st.prev_target_x;
+                        st.cur_y = st.prev_target_y;
+                        return;
+                    }
+                    if sample.has_selection {
+                        st.velocity = 0.;
                         st.initialized = false;
                         st.ink_fades.clear();
                         st.last_frame = None;
@@ -1890,7 +1927,7 @@ impl Render for SmoothCaretOverlay {
                     let dt = st
                         .last_frame
                         .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.001, 0.05))
-                        .unwrap_or(0.016);
+                        .unwrap_or(0.008);
                     st.last_frame = Some(now);
 
                     let tx: f32 = sample.caret.origin.x.into();
@@ -1910,6 +1947,7 @@ impl Render for SmoothCaretOverlay {
                         st.prev_target_x = tx;
                         st.prev_target_y = ty;
                         st.prev_text_len = sample.text_len;
+                        st.prev_cursor = sample.cursor;
                         st.prev_scroll_x = sx;
                         st.prev_scroll_y = sy;
                         st.prev_clip_x = cx_origin;
@@ -1940,15 +1978,62 @@ impl Render for SmoothCaretOverlay {
                     // on deletion, immediately clear pending ink-fade veils so rapid Backspace feels crisp.
                     let dx_target = tx - st.prev_target_x;
                     let dy_target = ty - st.prev_target_y;
-                    if sample.text_len < st.prev_text_len {
+                    if sample.text_len < st.prev_text_len
+                        || (sample.text_len == st.prev_text_len && sample.cursor != st.prev_cursor)
+                    {
                         st.ink_fades.clear();
                     } else if sample.text_len > st.prev_text_len
+                        && sample.cursor.checked_sub(st.prev_cursor)
+                            == Some(sample.text_len - st.prev_text_len)
+                        && sample.text_len - st.prev_text_len <= 96
                         && dx_target > 1.5
                         && dx_target < 220.0
                         && dy_target.abs() < 2.5
                     {
                         let fade_left = (st.prev_target_x - 0.5).max(0.0);
+                        // Only shape a bounded new run from an unmasked textarea. Fall
+                        // back to a veil for kerning/ligature or font mismatches.
+                        let line = if let CaretTarget::Textarea(entity) = target.as_ref() {
+                            let input = entity.read(cx);
+                            let text = input.text();
+                            if sample.cursor <= text.len()
+                                && text.is_char_boundary(st.prev_cursor)
+                                && text.is_char_boundary(sample.cursor)
+                            {
+                                let raw = text.slice(st.prev_cursor..sample.cursor).to_string();
+                                if raw.chars().any(char::is_control) || raw.trim().is_empty() {
+                                    None
+                                } else {
+                                    let style = window.text_style();
+                                    let mut run = style.to_run(raw.len());
+                                    run.color = t::fg();
+                                    let raw: SharedString = raw.into();
+                                    let mut line = window.text_system().shape_line(
+                                        raw.clone(),
+                                        px(14.),
+                                        std::slice::from_ref(&run),
+                                        None,
+                                    );
+                                    let ratio = dx_target / f32::from(line.width);
+                                    if (0.78..1.4).contains(&ratio) && (ratio - 1.).abs() > 0.015 {
+                                        line = window.text_system().shape_line(
+                                            raw,
+                                            px(14. * ratio),
+                                            &[run],
+                                            None,
+                                        )
+                                    }
+                                    ((f32::from(line.width) - dx_target).abs() < 0.9)
+                                        .then_some(line)
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                         st.ink_fades.push(InkFadeRect {
+                            line,
                             left: fade_left,
                             width: dx_target + 1.5,
                             top: ty,
@@ -1960,16 +2045,25 @@ impl Render for SmoothCaretOverlay {
                         }
                     }
 
-                    // Snap on large jumps (note switch / big scroll), glide smoothly on normal edits & navigation
-                    let jump = (tx - st.cur_x).hypot(ty - st.cur_y);
-                    if jump > 280.0 {
+                    if dy_target.abs() > 2.5 {
+                        st.ink_fades.clear();
+                        st.velocity = 0.;
+                        st.cur_x = tx;
+                        st.cur_y = if dy_target.abs() < th * 1.8 {
+                            ty - 3. * dy_target.signum()
+                        } else {
+                            ty
+                        };
+                        st.cur_h = th;
+                    }
+                    if (tx - st.cur_x).abs() > 220. || (ty - st.cur_y).abs() > th {
                         st.cur_x = tx;
                         st.cur_y = ty;
                         st.cur_h = th;
+                        st.velocity = 0.;
                     } else {
-                        // Fast critically damped exponential glide (~42ms crisp settle, low GPU frame count)
-                        let factor = 1.0 - (-38.0 * dt).exp();
-                        st.cur_x += (tx - st.cur_x) * factor;
+                        (st.cur_x, st.velocity) = glide(st.cur_x, st.velocity, tx, dt);
+                        let factor = 1. - (-45. * dt).exp();
                         st.cur_y += (ty - st.cur_y) * factor;
                         st.cur_h += (th - st.cur_h) * factor;
                     }
@@ -1977,14 +2071,15 @@ impl Render for SmoothCaretOverlay {
                     st.prev_target_x = tx;
                     st.prev_target_y = ty;
                     st.prev_text_len = sample.text_len;
+                    st.prev_cursor = sample.cursor;
 
-                    // Prune finished ink-fade reveals (> 115ms)
-                    const FADE_MS: f32 = 115.0;
+                    // Prune finished ink-fade reveals (> 198ms)
+                    const FADE_MS: f32 = 198.0;
                     st.ink_fades
                         .retain(|f| now.duration_since(f.started).as_secs_f32() * 1000.0 < FADE_MS);
 
                     let dist = (tx - st.cur_x).hypot(ty - st.cur_y);
-                    let gliding = dist > 0.5;
+                    let gliding = dist > 0.2;
                     let fading = !st.ink_fades.is_empty();
 
                     if !gliding && !fading {
@@ -1992,8 +2087,9 @@ impl Render for SmoothCaretOverlay {
                         st.cur_y = ty;
                         st.cur_h = th;
                         // Reset last_frame when resting so the first frame of the next keystroke
-                        // uses a crisp 16ms step instead of a clamped 50ms 78% jump!
+                        // uses an 8ms step even after a long pause.
                         st.last_frame = None;
+                        st.velocity = 0.;
                         return;
                     }
 
@@ -2006,12 +2102,27 @@ impl Render for SmoothCaretOverlay {
                             let p = (now.duration_since(f.started).as_secs_f32() * 1000.0
                                 / FADE_MS)
                                 .clamp(0.0, 1.0);
-                            let ease = 1.0 - (1.0 - p).powi(3);
-                            let veil_alpha = (1.0 - ease) * 0.72;
+                            let ease = 1.0 - (1.0 - p).powi(2);
+                            let veil_alpha = (1.0 - ease) * 0.57;
                             let rect = Bounds::new(
                                 point(px(f.left), px(f.top)),
                                 size(px(f.width), px(f.height)),
                             );
+                            if let Some(line) = &f.line {
+                                window.with_content_mask(Some(ContentMask { bounds: rect }), |w| {
+                                    w.paint_layer(|w| {
+                                        w.paint_quad(fill(rect, bg));
+                                        let _ = line.paint(
+                                            point(px(f.left + 0.5), px(f.top + 2.4 * (1. - ease))),
+                                            px(f.height),
+                                            gpui::TextAlign::Left,
+                                            None,
+                                            w,
+                                            cx,
+                                        );
+                                    });
+                                });
+                            }
                             window.paint_quad(fill(rect, bg.opacity(veil_alpha)));
                             // Whisper-soft warm amber sheen while emerging
                             let sheen_alpha = (1.0 - ease) * 0.08;
@@ -2042,8 +2153,11 @@ impl Render for SmoothCaretOverlay {
 
                             // Crisp 2px rounded warm-amber gliding caret
                             let caret_bounds = Bounds::new(
-                                point(px(st.cur_x), px(st.cur_y)),
-                                size(px(2.0), px(st.cur_h)),
+                                point(
+                                    px(st.cur_x - (st.velocity.max(0.) * 0.004).min(2.)),
+                                    px(st.cur_y),
+                                ),
+                                size(px(2.0 + (st.velocity.abs() * 0.004).min(2.)), px(st.cur_h)),
                             );
                             window.paint_quad(
                                 fill(caret_bounds, t::amber()).corner_radii(Corners::all(px(1.))),
@@ -2063,6 +2177,22 @@ impl Render for SmoothCaretOverlay {
 #[cfg(test)]
 mod breadcrumb_tests {
     use super::breadcrumb;
+    #[test]
+    fn smooth_caret_converges_at_multiple_refresh_rates() {
+        for hz in [30., 60., 90., 120., 144.] {
+            let (mut x, mut v) = (0., 0.);
+            for target in [16., 48., 33., 500., 0.] {
+                for _ in 0..hz as usize / 2 {
+                    let (next, nv) = super::glide(x, v, target, 1. / hz);
+                    assert!((next - target).abs() <= (x - target).abs());
+                    assert!((next - target) * (x - target) >= 0.);
+                    x = next;
+                    v = nv;
+                }
+                assert_eq!((x, v), (target, 0.))
+            }
+        }
+    }
 
     #[test]
     fn full_title_survives_filename_shortening_and_layout_truncation() {

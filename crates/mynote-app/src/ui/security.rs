@@ -451,6 +451,12 @@ impl MyNoteApp {
         self.refresh_job = None;
         self.todos = Default::default();
         self.batch = Default::default();
+        self.cascade = Default::default();
+        self.context_menu = None;
+        self.closing_context_menu = None;
+        self.context_menu_close_task = None;
+        self.batch_input
+            .update(cx, |i, c| i.set_value("", window, c));
         self.search = Default::default();
         self.backend.vault.read().unwrap().lock();
         self.backend.vault_signal("vault_locked");

@@ -15,11 +15,11 @@ pub(super) struct Dock {
     pub stack: bool,
 }
 
-fn dock_layout(available: f32, split: bool, height: f32, outline: bool, progress: f32) -> Dock {
+fn dock_layout(available: f32, split: bool, height: f32, outline: f32, progress: f32) -> Dock {
     let available = available.max(0.);
     let limit = (available * 0.45).min((available - 220.).max(available * 0.38));
     let content_width = (available * 0.32).clamp(213., 310.).min(limit).floor();
-    let base = if outline { 224_f32.min(limit) } else { 0. };
+    let base = 224_f32.min(limit) * outline;
     let width = (base + (content_width - base) * progress).round();
     Dock {
         width,
@@ -130,6 +130,14 @@ impl MyNoteApp {
                 .is_some_and(|note| !note.encrypted)
     }
 
+    pub(super) fn outline_progress(&self, now: Instant) -> f32 {
+        let target = if self.outline_enabled() { 1. } else { 0. };
+        let Some((start, from)) = self.tab_ui.outline_motion else {
+            return target;
+        };
+        let p = (now.saturating_duration_since(start).as_secs_f32() / 0.18).min(1.);
+        from + (target - from) * ease_out_cubic(p)
+    }
     fn relation_progress(&self, now: Instant) -> f32 {
         let target = if self.tab_ui.knowledge { 1. } else { 0. };
         let Some((start, from)) = self.tab_ui.knowledge_motion else {
@@ -165,11 +173,20 @@ impl MyNoteApp {
         } else {
             0.
         };
+        if cx.reduce_motion() || self.mode == EditorMode::Edit {
+            self.tab_ui.outline_motion = None
+        }
+        let outline = self.outline_progress(cx.background_executor().now());
+        if outline == if self.outline_enabled() { 1. } else { 0. } {
+            self.tab_ui.outline_motion = None
+        } else {
+            window.request_animation_frame()
+        }
         dock_layout(
             f32::from(size.width) - sidebar,
             self.mode == EditorMode::Split,
             size.height.into(),
-            self.outline_enabled(),
+            outline,
             progress,
         )
     }
@@ -839,12 +856,12 @@ mod tests {
         for available in [320., 460., 640., 700., 960., 1500.] {
             let mut previous = 0.;
             for step in 0..=20 {
-                let dock = dock_layout(available, false, 800., false, step as f32 / 20.);
+                let dock = dock_layout(available, false, 800., 0., step as f32 / 20.);
                 assert!(dock.width >= previous && dock.width <= available * 0.46);
                 previous = dock.width;
             }
             assert!(previous > 0.);
-            let both = dock_layout(available, true, 800., true, 1.);
+            let both = dock_layout(available, true, 800., 1., 1.);
             assert_eq!(both.width, previous);
             assert_eq!(both.stack, available - previous < 460.);
         }

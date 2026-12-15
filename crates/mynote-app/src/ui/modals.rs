@@ -27,6 +27,80 @@ pub(super) fn library_modal_size(window: &Window) -> gpui::Size<gpui::Pixels> {
 }
 
 impl MyNoteApp {
+    pub(super) fn empty_library_panel(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        icon: LucideIcon,
+        heading: &'static str,
+        title: &'static str,
+        help: &'static str,
+    ) -> impl IntoElement + use<> {
+        let size = library_modal_size(window);
+        v_flex()
+            .w(size.width.min(px(460.)))
+            .max_h(size.height)
+            .rounded(px(13.))
+            .border_1()
+            .border_color(t::line2())
+            .bg(t::bg2())
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .px(px(18.))
+                    .py(px(12.))
+                    .border_b_1()
+                    .border_color(t::line())
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(14.))
+                    .text_color(t::fg())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(heading)
+                    .child(
+                        div()
+                            .id("empty-close")
+                            .pressable()
+                            .p(px(6.))
+                            .rounded(px(6.))
+                            .text_color(t::fg2())
+                            .hover(|s| s.bg(t::bg4()))
+                            .child(Icon::new(LucideIcon::X).small())
+                            .on_click(cx.listener(|a, _, _, cx| a.close_overlay(cx))),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .px(px(20.))
+                    .py(px(28.))
+                    .items_center()
+                    .gap(px(9.))
+                    .child(
+                        div()
+                            .p(px(12.))
+                            .rounded(px(14.))
+                            .bg(t::amber_bg())
+                            .text_color(t::amber())
+                            .child(Icon::new(icon).size(px(24.))),
+                    )
+                    .child(
+                        div()
+                            .mt(px(4.))
+                            .text_size(px(16.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t::fg())
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_center()
+                            .text_size(px(13.))
+                            .text_color(t::fg2())
+                            .child(help),
+                    ),
+            )
+    }
+
     pub(super) fn render_overlay(
         &self,
         window: &Window,
@@ -41,7 +115,6 @@ impl MyNoteApp {
         let content: AnyElement = match target_overlay {
             ActiveOverlay::None => return None,
             ActiveOverlay::Todo => self.todo_modal(cx).into_any_element(),
-            ActiveOverlay::Batch => self.batch_modal(cx).into_any_element(),
             ActiveOverlay::Assets => self.asset_modal(window, cx).into_any_element(),
             ActiveOverlay::Table => self.table_modal(window, cx).into_any_element(),
             ActiveOverlay::Reviews => self.review_modal(window, cx).into_any_element(),

@@ -4,6 +4,7 @@ use super::*;
 use gpui::{
     Image, ImageFormat, MouseButton, Pixels, Point, StatefulInteractiveElement, StyledImage,
 };
+use gpui_component::Sizable as _;
 use gpui_component::scroll::ScrollableElement as _;
 
 #[derive(Default)]
@@ -77,11 +78,19 @@ impl MyNoteApp {
         cx.notify();
     }
 
-    pub(super) fn asset_modal(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    pub(super) fn asset_modal(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if self.assets.paths.is_empty() {
+            return self
+                .empty_library_panel(
+                    window,
+                    cx,
+                    gpui_kit_assets::IconName::Paperclip,
+                    "库内附件",
+                    "还没有附件",
+                    "在笔记中插入图片或文件后，可以在这里查看。",
+                )
+                .into_any_element();
+        }
         let browser = &self.assets;
         let size = super::modals::library_modal_size(window);
         let padding = px(16.);
@@ -90,7 +99,7 @@ impl MyNoteApp {
         let width = (size.width - padding * 2.).max(px(0.));
         let height = (size.height - padding * 2. - header - gap).max(px(0.));
         let side = (width * 0.32).min(px(242.));
-        let image_width = width - side;
+        let image_width = (width - side - px(12.)).max(px(0.));
         const PAGE: usize = 50;
         let pages = browser.paths.len().div_ceil(PAGE).max(1);
         let list = v_flex()
@@ -109,7 +118,10 @@ impl MyNoteApp {
                     .take(PAGE)
                     .map(|(index, path)| {
                         let name = path.trim_start_matches("assets/").to_owned();
-                        div()
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .rounded(px(6.))
                             .id(("asset", index))
                             .px(px(8.))
                             .py(px(7.))
@@ -122,12 +134,31 @@ impl MyNoteApp {
                                 it.bg(t::amber_bg()).text_color(t::amber())
                             })
                             .hover(|it| it.bg(t::bg3()))
-                            .child(name)
+                            .child(
+                                gpui_component::Icon::new(if image_format(path).is_some() {
+                                    gpui_kit_assets::IconName::Image
+                                } else {
+                                    gpui_kit_assets::IconName::FileText
+                                })
+                                .small(),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_ellipsis()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(name),
+                            )
                             .on_click(cx.listener(move |app, _, _, cx| app.select_asset(index, cx)))
                     }),
             );
         let mut preview = div()
             .id("asset-image")
+            .rounded(px(9.))
+            .border_1()
+            .border_color(t::line())
             .relative()
             .w(image_width)
             .h(height)
@@ -177,11 +208,7 @@ impl MyNoteApp {
                         .object_fit(gpui::ObjectFit::Contain),
                 );
         } else {
-            preview = preview.child(if browser.paths.is_empty() {
-                "还没有附件".into()
-            } else {
-                browser.message.clone()
-            });
+            preview = preview.child(browser.message.clone());
         }
         v_flex()
             .w(size.width)
@@ -207,6 +234,8 @@ impl MyNoteApp {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_color(t::fg())
+                            .text_size(px(15.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(format!("库内附件 · {}", browser.paths.len())),
                     )
                     .when(browser.image.is_some() && width >= px(570.), |row| {
@@ -234,34 +263,34 @@ impl MyNoteApp {
             )
             .child(
                 h_flex()
-                    .child(
-                        v_flex()
-                            .w(side)
-                            .h(height)
-                            .child(list)
-                            .when(pages > 1, |col| {
-                                col.child(
-                                    h_flex()
-                                        .gap(px(6.))
-                                        .items_center()
-                                        .child(action_btn("asset-prev", "‹", false).on_click(
-                                            cx.listener(|app, _, _, cx| {
-                                                app.assets.page = app.assets.page.saturating_sub(1);
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(format!("{}/{}", browser.page + 1, pages))
-                                        .child(action_btn("asset-next", "›", false).on_click(
-                                            cx.listener(move |app, _, _, cx| {
-                                                app.assets.page =
-                                                    (app.assets.page + 1).min(pages - 1);
-                                                cx.notify();
-                                            }),
-                                        )),
-                                )
-                            }),
-                    )
+                    .gap(px(12.))
+                    .child(v_flex().gap(px(8.)).w(side).h(height).child(list).when(
+                        pages > 1,
+                        |col| {
+                            col.child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(action_btn("asset-prev", "‹", false).on_click(
+                                        cx.listener(|app, _, _, cx| {
+                                            app.assets.page = app.assets.page.saturating_sub(1);
+                                            app.select_asset(app.assets.page * PAGE, cx);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(format!("{}/{}", browser.page + 1, pages))
+                                    .child(action_btn("asset-next", "›", false).on_click(
+                                        cx.listener(move |app, _, _, cx| {
+                                            app.assets.page = (app.assets.page + 1).min(pages - 1);
+                                            app.select_asset(app.assets.page * PAGE, cx);
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                        },
+                    ))
                     .child(preview),
             )
+            .into_any_element()
     }
 }

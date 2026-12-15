@@ -763,6 +763,30 @@ fn run_window(
                             });
                             let initial = cx.update(|cx| {
                                 cx.update_window(handle.into(), |_, window, cx| {
+                                    for overlay in [
+                                        ActiveOverlay::Reviews,
+                                        ActiveOverlay::History,
+                                        ActiveOverlay::Assets,
+                                    ] {
+                                        view.update(cx, |a, c| {
+                                            if overlay == ActiveOverlay::History {
+                                                a.history = Some(history::History::new(
+                                                    a.active_note.clone().unwrap(),
+                                                    vec![],
+                                                ));
+                                            }
+                                            a.open_overlay(overlay, c)
+                                        });
+                                        window.draw(cx).clear(cx);
+                                        let sz = view.read(cx).tab_ui.modal_bounds.bounds().size;
+                                        assert!(
+                                            sz.width <= px(461.)
+                                                && sz.height < px(340.)
+                                                && sz.height > px(90.),
+                                            "unexpected empty panel {sz:?}"
+                                        );
+                                        view.update(cx, |a, c| a.close_overlay(c));
+                                    }
                                     view.update(cx, |app, cx| app.open_assets(cx));
                                     window.draw(cx).clear(cx);
                                     let assets_size =
@@ -977,6 +1001,7 @@ fn run_window(
                                             assert!(input.decorations().is_empty());
                                             assert!(input.value().contains("中间拼音继续输入"));
                                             check_wiki_links(&view, window, cx);
+                                            check_menus_and_preview(&view, window, cx);
                                             return;
                                         }
                                         body.update(cx, |input, cx| match step {
@@ -1151,4 +1176,107 @@ fn check_wiki_links(view: &Entity<MyNoteApp>, window: &mut Window, cx: &mut App)
         assert_eq!(view.read(cx).workspace.id(), Some(source.as_str()));
     }
     assert_eq!(view.read(cx).tab_ui.repair.as_deref(), Some("不存在的目标"));
+}
+
+fn check_menus_and_preview(view: &Entity<MyNoteApp>, window: &mut Window, cx: &mut App) {
+    view.update(cx, |a, c| {
+        let id = a.active_note.as_ref().unwrap().id.clone();
+        let old = std::mem::take(&mut a.folders);
+        for parent in ["", "A00", "A00/A00"] {
+            for i in 0..25 {
+                let name = format!("A{i:02}");
+                a.folders.push(FolderInfo {
+                    path: if parent.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{parent}/{name}")
+                    },
+                    name,
+                    parent: (!parent.is_empty()).then(|| parent.to_owned()),
+                    depth: 0,
+                    note_count: 0,
+                });
+            }
+        }
+        a.select_batch(id.clone(), false, c);
+        a.note_batch_menu(&id, gpui::point(px(310.), px(250.)), c);
+        a.folders = old;
+        assert!(matches!(
+            a.context_menu.as_ref().unwrap().kind,
+            ContextMenuKind::Batch
+        ));
+        assert!(a.overlay == ActiveOverlay::None);
+    });
+    window.draw(cx).clear(cx);
+    for key in ["down", "right", "right", "end"] {
+        view.update(cx, |a, c| assert!(a.cascade_key(key, window, c)));
+        window.draw(cx).clear(cx);
+    }
+    let scroll = |s: &str| view.read(cx).cascade.scroll(s);
+    assert!(scroll("A00/A00").max_offset().y > px(200.));
+    assert!(scroll("A00/A00").offset().y < px(0.));
+    assert_eq!(scroll("A00").offset().y, px(0.));
+    let target = scroll("A00/A00").bounds().center();
+    let prior = scroll("A00/A00").offset().y;
+    window.dispatch_event(
+        gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+            position: target,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(96.))),
+            ..Default::default()
+        }),
+        cx,
+    );
+    window.draw(cx).clear(cx);
+    assert!(view.read(cx).cascade.scroll("A00/A00").offset().y > prior);
+    assert_eq!(view.read(cx).cascade.scroll("").offset().y, px(0.));
+    assert_eq!(view.read(cx).cascade.scroll("A00").offset().y, px(0.));
+    view.update(cx, |a, c| {
+        a.tags = (0..80)
+            .map(|i| TagInfo {
+                name: format!("标签{i:02}"),
+                count: 1,
+            })
+            .collect();
+        a.open_context_menu(ContextMenuKind::Labels, gpui::point(px(310.), px(250.)), c);
+    });
+    window.draw(cx).clear(cx);
+    let tags = view.read(cx).cascade.scroll("#tags/");
+    assert!(tags.max_offset().y > px(1000.));
+    view.update(cx, |a, c| assert!(a.cascade_key("up", window, c)));
+    window.draw(cx).clear(cx);
+    assert!(tags.offset().y < px(0.));
+    view.update(cx, |a, c| {
+        a.batch_input
+            .update(c, |i, c| i.set_value("标签79", window, c))
+    });
+    window.draw(cx).clear(cx);
+    window.draw(cx).clear(cx);
+    assert_eq!(tags.offset().y, px(0.));
+    assert_eq!(tags.max_offset().y, px(0.));
+    view.update(cx,|a,c|{
+let id=a.batch.ids.first().unwrap().clone();
+                                                a.select_batch(id,false,c);
+                                                assert!(!a.batch.enabled&&a.context_menu.is_none());
+                                                a.set_editor_mode(EditorMode::Preview,window,c);
+                                                a.outline_open_preview=false;
+                                                a.toggle_outline(c);
+                                                a.toggle_outline(c);
+                                                assert!(!a.outline_enabled());
+                                                let html=rich_html::prepare("<font color='red'>红色文字</font>\n\n<span style='background-color:yellow'>底色</span>\n\n<details open>\n<summary>标题</summary>\n\n- 一个\n- 两个\n\n</details>\n\n<progress value='70' max='100'>70%</progress>");
+                                                a.preview_state=c.new(|c|TextViewState::markdown(&html,c).hit_testable(true));
+                                            });
+    window.draw(cx).clear(cx);
+    window.draw(cx).clear(cx);
+    assert!(
+        rich_html::RENDERED.load(Ordering::Relaxed) & 7 == 7,
+        "missing native markup rendering"
+    );
+    for expected in [false, true] {
+        let (point, open) = rich_html::FOLD.take().unwrap();
+        assert_ne!(open, expected);
+        click_at(point, window, cx);
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        assert_eq!(rich_html::FOLD.get().unwrap().1, expected, "fold toggle");
+    }
 }

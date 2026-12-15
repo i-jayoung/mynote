@@ -23,6 +23,7 @@ pub(super) struct TabUi {
     pub calendar: Option<chrono::NaiveDate>,
     pub knowledge: bool,
     pub knowledge_motion: Option<(Instant, f32)>,
+    pub outline_motion: Option<(Instant, f32)>,
     pub collapsed_relations: HashSet<&'static str>,
     pub suggestions: Option<String>,
     pub repair: Option<String>,

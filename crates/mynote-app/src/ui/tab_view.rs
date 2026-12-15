@@ -200,6 +200,7 @@ impl MyNoteApp {
                     .border_b_2()
                     .hover(|hover| hover.bg(t::fg().opacity(0.05)))
                     .tooltip(move |_, cx| cx.new(|_| TabBadge(index, hint.clone())).into())
+                    .tooltip_show_delay(Duration::from_secs(3))
                     .on_drag(TabBadge(key, title.clone()), |data, _, _, cx| {
                         cx.new(|_| data.clone())
                     })
@@ -472,7 +473,9 @@ impl MyNoteApp {
     pub(super) fn tab_popup(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (target, point) = self.tab_ui.menu?;
         let mut rows = Vec::new();
-        let entry = |index: usize, text: String| {
+        let mut width = 112_f32;
+        let mut entry = |index: usize, text: String| {
+            width = width.max(super::context_menu::label_width(window, &text) + 34.);
             div()
                 .id(("tab-menu-item", index))
                 .h(px(30.))
@@ -638,7 +641,14 @@ impl MyNoteApp {
             );
         }
         let bounds = window.viewport_size();
-        let height = px(rows.len() as f32 * 30. + 12.).min(bounds.height - px(60.));
+        let natural = px(rows.len() as f32 * 30. + 12.);
+        let height = natural.min(bounds.height - px(60.));
+        let gutter = if height < natural {
+            super::SCROLL_GUTTER
+        } else {
+            0.
+        };
+        let width = px(width.min(302.) + gutter).min(bounds.width - px(16.));
         Some(
             deferred(
                 div()
@@ -655,9 +665,10 @@ impl MyNoteApp {
                         v_flex()
                             .id("tabs-menu")
                             .absolute()
-                            .w(px(220.))
+                            .w(width)
+                            .shadow_lg()
                             .h(height)
-                            .left(point.x.min(bounds.width - px(230.)).max(px(0.)))
+                            .left(point.x.min(bounds.width - width - px(8.)).max(px(0.)))
                             .top(point.y.min(bounds.height - height - px(6.)))
                             .occlude()
                             .p(px(5.))
@@ -672,7 +683,7 @@ impl MyNoteApp {
                                 v_flex()
                                     .id("tabs-menu-scroll")
                                     .size_full()
-                                    .pr(px(super::SCROLL_GUTTER))
+                                    .pr(px(gutter))
                                     .children(rows)
                                     .overflow_y_scrollbar(),
                             )

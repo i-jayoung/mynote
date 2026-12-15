@@ -16,6 +16,20 @@ use gpui_component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName as LucideIcon;
 use std::time::Duration;
 
+pub(super) fn label_width(w: &Window, text: &str) -> f32 {
+    let s = text.lines().next().unwrap_or_default();
+    f32::from(
+        w.text_system()
+            .shape_line(
+                s.to_owned().into(),
+                px(12.5),
+                &[w.text_style().to_run(s.len())],
+                None,
+            )
+            .width,
+    )
+    .ceil()
+}
 impl MyNoteApp {
     pub(super) fn render_context_menu(
         &self,
@@ -30,15 +44,32 @@ impl MyNoteApp {
 
         let bounds = window.viewport_size();
         let local_storage = super::show_local_storage(&self.config);
-        let menu_w = match &menu.kind {
-            ContextMenuKind::ListSort => px(super::list_sort::SORT_MENU_WIDTH),
-            ContextMenuKind::Note { .. } if self.is_trash_view() => px(176.),
-            ContextMenuKind::Note { .. } => px(220.),
-            ContextMenuKind::Folder { .. } => px(188.),
-            ContextMenuKind::FolderSection => px(164.),
-            ContextMenuKind::Tag { .. } => px(168.),
-        };
-
+        use super::batch::Action;
+        use super::cascade::{item, split};
+        let limit = (((f32::from(bounds.height) - if local_storage { 448. } else { 382. }) / 32.)
+            as usize)
+            .clamp(2, 6);
+        let measured = |label: &str| (label_width(window, label) + 58.).max(121.);
+        let menu_w = px(match &menu.kind {
+            ContextMenuKind::ListSort => super::list_sort::SORT_MENU_WIDTH,
+            ContextMenuKind::Note { .. } if self.is_trash_view() => measured("恢复笔记"),
+            ContextMenuKind::Note { note_id, .. } => self
+                .folder_width("", window, limit)
+                .max(measured(if local_storage {
+                    "在资源管理器中显示"
+                } else if self.backend.is_note_on_desktop(note_id) {
+                    "聚焦桌面卡片"
+                } else {
+                    "添加标签"
+                }))
+                .max(141.),
+            ContextMenuKind::Batch => self.folder_width("", window, limit).max(149.),
+            ContextMenuKind::Move => self.folder_width("", window, 9),
+            ContextMenuKind::Labels => 206.,
+            ContextMenuKind::Folder { .. } => measured("新建顶级文件夹"),
+            ContextMenuKind::FolderSection => measured("新建文件夹"),
+            ContextMenuKind::Tag { .. } => measured("重命名标签"),
+        });
         let mut rows: Vec<AnyElement> = Vec::new();
         // Track exact rendered menu height (padding 5*2 + border 1*2 = 12) so the popup
         // anchors directly at the cursor and flips upward cleanly near the bottom edge.
@@ -50,13 +81,112 @@ impl MyNoteApp {
             *est_h += h;
         };
         match &menu.kind {
+            ContextMenuKind::Move => {
+                if let Some((region, h)) = self.folder_region("", 0, 9, cx) {
+                    rows.push(region);
+                    add_row(&mut est_h, h)
+                } else {
+                    rows.push(
+                        div()
+                            .p(px(6.))
+                            .text_size(px(12.))
+                            .text_color(t::fg2())
+                            .child("暂无文件夹")
+                            .into_any_element(),
+                    );
+                    add_row(&mut est_h, 30.)
+                }
+            }
+            ContextMenuKind::Labels => {
+                let (region, h) = self.tag_region(9, cx);
+                rows.push(region);
+                add_row(&mut est_h, h)
+            }
+            ContextMenuKind::Batch => {
+                let count = self.batch.ids.len();
+                rows.push(
+                    div()
+                        .h(px(24.))
+                        .px(px(10.))
+                        .text_color(t::amber())
+                        .text_size(px(12.))
+                        .child(format!("已选 {count} 篇笔记"))
+                        .into_any_element(),
+                );
+                add_row(&mut est_h, 24.);
+                rows.push(split());
+                add_row(&mut est_h, 7.);
+                let mut actions = Vec::new();
+                if self.is_trash_view() {
+                    actions.push(("恢复笔记", LucideIcon::Clock, Action::Restore))
+                } else {
+                    let pinned = self
+                        .notes
+                        .iter()
+                        .filter(|n| n.pinned && self.batch.ids.contains(&n.id))
+                        .count();
+                    if pinned < count {
+                        actions.push(("置顶笔记", LucideIcon::Star, Action::Pin))
+                    }
+                    if pinned > 0 {
+                        actions.push(("取消置顶", LucideIcon::PinOff, Action::Unpin))
+                    }
+                    if self.view.starts_with("t:") {
+                        actions.push(("移除当前标签", LucideIcon::Tag, Action::Untag))
+                    }
+                }
+                for (label, icon, action) in actions {
+                    rows.push(
+                        item(label, icon, false)
+                            .on_click(cx.listener(move |a, _, w, c| {
+                                a.context_menu = None;
+                                a.apply_batch(a.batch.ids.iter().cloned().collect(), action, w, c);
+                                c.notify()
+                            }))
+                            .into_any_element(),
+                    );
+                    add_row(&mut est_h, 30.)
+                }
+                if !self.is_trash_view() {
+                    rows.push(self.tag_trigger(cx));
+                    add_row(&mut est_h, 30.);
+                    if let Some((region, h)) = self.folder_region("", 0, limit, cx) {
+                        rows.push(split());
+                        add_row(&mut est_h, 7.);
+                        rows.push(
+                            div()
+                                .h(px(20.))
+                                .px(px(10.))
+                                .text_size(px(11.))
+                                .text_color(t::fg3())
+                                .child("移动到文件夹")
+                                .into_any_element(),
+                        );
+                        add_row(&mut est_h, 20.);
+                        rows.push(region);
+                        add_row(&mut est_h, h)
+                    }
+                    rows.push(split());
+                    add_row(&mut est_h, 7.);
+                    rows.push(
+                        item("删除笔记", LucideIcon::X, true)
+                            .on_click(cx.listener(|a, _, w, c| {
+                                a.context_menu = None;
+                                a.delete_selection(w, c);
+                                c.notify()
+                            }))
+                            .into_any_element(),
+                    );
+                    add_row(&mut est_h, 30.);
+                }
+            }
             ContextMenuKind::ListSort => rows = self.sort_menu_rows(cx),
             ContextMenuKind::Note {
                 note_id,
                 title,
                 pinned,
                 encrypted,
-                folder,
+                folder: _,
                 file_path,
             } => {
                 let key = note_id.clone();
@@ -64,12 +194,19 @@ impl MyNoteApp {
                     h_flex()
                         .id("pick-note")
                         .h(px(30.))
+                        .flex_shrink_0()
                         .px(px(10.))
                         .items_center()
                         .rounded(px(6.))
                         .text_size(px(12.5))
                         .text_color(t::fg())
                         .hover(|s| s.bg(t::bg3()))
+                        .gap(px(8.))
+                        .child(
+                            Icon::new(LucideIcon::SquareCheck)
+                                .xsmall()
+                                .text_color(t::fg2()),
+                        )
                         .child("多选")
                         .on_click(cx.listener(move |a, _, w, c| {
                             a.context_menu = None;
@@ -86,6 +223,7 @@ impl MyNoteApp {
                         h_flex()
                             .id("ctx-restore")
                             .h(px(30.))
+                            .flex_shrink_0()
                             .px(px(10.))
                             .gap(px(8.))
                             .items_center()
@@ -106,6 +244,7 @@ impl MyNoteApp {
                         h_flex()
                             .id("ctx-purge")
                             .h(px(30.))
+                            .flex_shrink_0()
                             .px(px(10.))
                             .gap(px(8.))
                             .items_center()
@@ -141,6 +280,7 @@ impl MyNoteApp {
                         h_flex()
                             .id("ctx-open")
                             .h(px(30.))
+                            .flex_shrink_0()
                             .px(px(10.))
                             .gap(px(8.))
                             .items_center()
@@ -162,6 +302,7 @@ impl MyNoteApp {
                         h_flex()
                             .id("ctx-pin")
                             .h(px(30.))
+                            .flex_shrink_0()
                             .px(px(10.))
                             .gap(px(8.))
                             .items_center()
@@ -183,6 +324,7 @@ impl MyNoteApp {
                         h_flex()
                             .id("ctx-desktop-card")
                             .h(px(30.))
+                            .flex_shrink_0()
                             .px(px(10.))
                             .gap(px(8.))
                             .items_center()
@@ -210,6 +352,7 @@ impl MyNoteApp {
                             h_flex()
                                 .id("ctx-desktop-card-close")
                                 .h(px(30.))
+                                .flex_shrink_0()
                                 .px(px(10.))
                                 .gap(px(8.))
                                 .items_center()
@@ -236,6 +379,7 @@ impl MyNoteApp {
                             h_flex()
                                 .id("ctx-encrypt")
                                 .h(px(30.))
+                                .flex_shrink_0()
                                 .px(px(10.))
                                 .gap(px(8.))
                                 .items_center()
@@ -267,6 +411,7 @@ impl MyNoteApp {
                                 h_flex()
                                     .id("ctx-lock-now")
                                     .h(px(30.))
+                                    .flex_shrink_0()
                                     .px(px(10.))
                                     .gap(px(8.))
                                     .items_center()
@@ -292,6 +437,7 @@ impl MyNoteApp {
                                 h_flex()
                                     .id("ctx-unlock")
                                     .h(px(30.))
+                                    .flex_shrink_0()
                                     .px(px(10.))
                                     .gap(px(8.))
                                     .items_center()
@@ -320,6 +466,7 @@ impl MyNoteApp {
                             h_flex()
                                 .id("ctx-chpwd")
                                 .h(px(30.))
+                                .flex_shrink_0()
                                 .px(px(10.))
                                 .gap(px(8.))
                                 .items_center()
@@ -353,6 +500,7 @@ impl MyNoteApp {
                             h_flex()
                                 .id("ctx-decrypt")
                                 .h(px(30.))
+                                .flex_shrink_0()
                                 .px(px(10.))
                                 .gap(px(8.))
                                 .items_center()
@@ -386,6 +534,7 @@ impl MyNoteApp {
                             h_flex()
                                 .id("ctx-copy-path")
                                 .h(px(30.))
+                                .flex_shrink_0()
                                 .px(px(10.))
                                 .gap(px(8.))
                                 .items_center()
@@ -407,6 +556,7 @@ impl MyNoteApp {
                             h_flex()
                                 .id("ctx-reveal")
                                 .h(px(30.))
+                                .flex_shrink_0()
                                 .px(px(10.))
                                 .gap(px(8.))
                                 .items_center()
@@ -435,77 +585,22 @@ impl MyNoteApp {
                         );
                     }
 
-                    let other_folders: Vec<AnyElement> = self
-                        .ordered_folders()
-                        .into_iter()
-                        .filter(|f| f.path != *folder)
-                        .enumerate()
-                        .map(|(i, f)| {
-                            let nid = note_id.clone();
-                            let target_f = f.path.clone();
-                            let indent = px(10. + (f.depth as f32) * 12.);
-                            h_flex()
-                                .id(("ctx-mv", i))
-                                .h(px(28.))
-                                .flex_shrink_0()
-                                .pl(indent)
-                                .pr(px(8.))
-                                .gap(px(8.))
-                                .items_center()
-                                .rounded(px(6.))
-                                .text_size(px(12.))
-                                .text_color(t::fg2())
-                                .hover(|s| s.bg(t::bg3()).text_color(t::fg()))
-                                .active(|a| a.bg(t::bg4()).text_color(t::fg()))
-                                .pressable()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.context_menu = None;
-                                    this.move_note_to_folder(&nid, target_f.clone(), cx);
-                                }))
-                                .child(Icon::new(IconName::Folder).xsmall().text_color(t::fg3()))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .child(format!("移到 {}", f.name)),
-                                )
-                                .into_any_element()
-                        })
-                        .collect();
-                    if !other_folders.is_empty() {
-                        let folder_list_h =
-                            ((other_folders.len() as f32) * 30.0 - 2.0).clamp(28.0, 148.0);
-                        add_row(&mut est_h, 7.0); // divider
-                        add_row(&mut est_h, 20.0); // "移动到文件夹"
-                        add_row(&mut est_h, folder_list_h);
-                        rows.push(div().h(px(1.)).my(px(3.)).bg(t::line()).into_any_element());
+                    rows.push(self.tag_trigger(cx));
+                    if let Some((region, h)) = self.folder_region("", 0, limit, cx) {
+                        rows.push(split());
+                        add_row(&mut est_h, 7.);
                         rows.push(
                             div()
+                                .h(px(20.))
                                 .px(px(10.))
-                                .py(px(2.))
                                 .text_size(px(11.))
                                 .text_color(t::fg3())
                                 .child("移动到文件夹")
                                 .into_any_element(),
                         );
-                        rows.push(
-                            div()
-                                .id("ctx-move-scroll")
-                                .w_full()
-                                .max_h(px(148.))
-                                .overflow_y_scrollbar()
-                                .child(
-                                    v_flex()
-                                        .w_full()
-                                        .pr(px(super::SCROLL_GUTTER))
-                                        .gap(px(2.))
-                                        .children(other_folders),
-                                )
-                                .into_any_element(),
-                        );
+                        add_row(&mut est_h, 20.);
+                        rows.push(region);
+                        add_row(&mut est_h, h);
                     }
                     add_row(&mut est_h, 7.0); // divider
                     add_row(&mut est_h, 30.0); // delete
@@ -514,6 +609,7 @@ impl MyNoteApp {
                         h_flex()
                             .id("ctx-delete")
                             .h(px(30.))
+                            .flex_shrink_0()
                             .px(px(10.))
                             .gap(px(8.))
                             .items_center()
@@ -543,6 +639,7 @@ impl MyNoteApp {
                     h_flex()
                         .id("ctx-f-new-note")
                         .h(px(30.))
+                        .flex_shrink_0()
                         .px(px(10.))
                         .gap(px(8.))
                         .items_center()
@@ -563,6 +660,7 @@ impl MyNoteApp {
                     h_flex()
                         .id("ctx-f-sub")
                         .h(px(30.))
+                        .flex_shrink_0()
                         .px(px(10.))
                         .gap(px(8.))
                         .items_center()
@@ -587,6 +685,7 @@ impl MyNoteApp {
                     h_flex()
                         .id("ctx-f-top")
                         .h(px(30.))
+                        .flex_shrink_0()
                         .px(px(10.))
                         .gap(px(8.))
                         .items_center()
@@ -613,6 +712,7 @@ impl MyNoteApp {
                     h_flex()
                         .id("ctx-f-ren")
                         .h(px(30.))
+                        .flex_shrink_0()
                         .px(px(10.))
                         .gap(px(8.))
                         .items_center()
@@ -634,7 +734,7 @@ impl MyNoteApp {
                                 .w(px(14.))
                                 .text_size(px(12.))
                                 .text_color(t::fg3())
-                                .child("✎"),
+                                .child(Icon::new(LucideIcon::Pencil).xsmall()),
                         )
                         .child("重命名文件夹")
                         .into_any_element(),
@@ -644,6 +744,7 @@ impl MyNoteApp {
                         h_flex()
                             .id("ctx-f-del")
                             .h(px(30.))
+                            .flex_shrink_0()
                             .px(px(10.))
                             .gap(px(8.))
                             .items_center()
@@ -667,6 +768,7 @@ impl MyNoteApp {
                     h_flex()
                         .id("ctx-fs-new")
                         .h(px(30.))
+                        .flex_shrink_0()
                         .px(px(10.))
                         .gap(px(8.))
                         .items_center()
@@ -695,6 +797,7 @@ impl MyNoteApp {
                     h_flex()
                         .id("ctx-t-ren")
                         .h(px(30.))
+                        .flex_shrink_0()
                         .px(px(10.))
                         .gap(px(8.))
                         .items_center()
@@ -716,7 +819,7 @@ impl MyNoteApp {
                                 .w(px(14.))
                                 .text_size(px(12.))
                                 .text_color(t::fg3())
-                                .child("✎"),
+                                .child(Icon::new(LucideIcon::Pencil).xsmall()),
                         )
                         .child("重命名标签")
                         .into_any_element(),
@@ -726,6 +829,7 @@ impl MyNoteApp {
                     h_flex()
                         .id("ctx-t-del")
                         .h(px(30.))
+                        .flex_shrink_0()
                         .px(px(10.))
                         .gap(px(8.))
                         .items_center()
@@ -746,6 +850,7 @@ impl MyNoteApp {
 
         // Compute exact height for non-folder-list rows we pushed above
         match &menu.kind {
+            ContextMenuKind::Batch | ContextMenuKind::Labels | ContextMenuKind::Move => {}
             ContextMenuKind::ListSort => {
                 for _ in &rows {
                     add_row(&mut est_h, 30.);
@@ -759,7 +864,7 @@ impl MyNoteApp {
             ContextMenuKind::Note { encrypted, .. } => {
                 // open + pin + (1 encrypt OR 3 encrypted actions) + (2 local path actions if local)
                 let action_rows =
-                    3 + if *encrypted { 3 } else { 1 } + if local_storage { 2 } else { 0 };
+                    5 + if *encrypted { 3 } else { 1 } + if local_storage { 2 } else { 0 };
                 for _ in 0..action_rows {
                     add_row(&mut est_h, 30.0);
                 }
@@ -785,7 +890,7 @@ impl MyNoteApp {
             }
         }
 
-        let menu_h = px(est_h);
+        let menu_h = px(est_h).min((bounds.height - px(54.)).max(px(64.)));
         let left = if menu.position.x + menu_w + px(12.) <= bounds.width {
             menu.position.x.max(px(8.))
         } else if menu.position.x >= menu_w + px(8.) {
@@ -825,7 +930,10 @@ impl MyNoteApp {
                     })
                     .child(
                         v_flex()
-                            .id("ctx-panel")
+                            .id(("ctx-panel", menu.seq))
+                            .shadow_lg()
+                            .max_h(menu_h)
+                            .when(menu_h < px(est_h), |s| s.overflow_y_scroll())
                             .absolute()
                             .left(left)
                             .top(top)
@@ -861,7 +969,8 @@ impl MyNoteApp {
                                     }
                                 },
                             ),
-                    ),
+                    )
+                    .when(!closing, |s| s.children(self.flyouts(window, cx))),
             )
             .with_priority(15)
             .into_any_element(),
@@ -903,6 +1012,7 @@ impl MyNoteApp {
                 h_flex()
                     .id(("fdd-item", i))
                     .h(px(30.))
+                    .flex_shrink_0()
                     .flex_shrink_0()
                     .pl(indent)
                     .pr(px(10.))
@@ -1007,6 +1117,7 @@ impl MyNoteApp {
                                     h_flex()
                                         .id("fdd-new-folder")
                                         .h(px(30.))
+                                        .flex_shrink_0()
                                         .px(px(10.))
                                         .gap(px(8.))
                                         .items_center()

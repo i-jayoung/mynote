@@ -109,11 +109,19 @@ impl MyNoteApp {
         self.open_reviews(index, cx);
     }
 
-    pub(super) fn review_modal(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    pub(super) fn review_modal(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(review) = &self.review else {
+            return self
+                .empty_library_panel(
+                    window,
+                    cx,
+                    gpui_kit_assets::IconName::ClipboardCheck,
+                    "AI 与 API 修改审阅",
+                    "暂无待审提案",
+                    "需要你确认的修改会出现在这里。",
+                )
+                .into_any_element();
+        };
         let size = window.viewport_size();
         let mut panel = v_flex()
             .w(px(780.).min(size.width - px(40.)))
@@ -133,9 +141,6 @@ impl MyNoteApp {
                             .on_click(cx.listener(|this, _, _, cx| this.close_overlay(cx))),
                     ),
             );
-        let Some(review) = &self.review else {
-            return panel.child("暂无待审提案");
-        };
         let index = review.index;
         panel = panel.child(
             h_flex()
@@ -192,18 +197,20 @@ impl MyNoteApp {
                     .child("原文已变更或无法读取。请拒绝此提案，再让客户端重新提交。"),
             );
         }
-        panel.child(
-            h_flex()
-                .justify_end()
-                .gap(px(8.))
-                .child(action_btn("reject-review", "拒绝", false).on_click(
-                    cx.listener(|this, _, window, cx| this.decide_review(false, window, cx)),
-                ))
-                .when(review.preview.is_some(), |row| {
-                    row.child(action_btn("approve-review", "批准修改", true).on_click(
-                        cx.listener(|this, _, window, cx| this.decide_review(true, window, cx)),
+        panel
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(action_btn("reject-review", "拒绝", false).on_click(
+                        cx.listener(|this, _, window, cx| this.decide_review(false, window, cx)),
                     ))
-                }),
-        )
+                    .when(review.preview.is_some(), |row| {
+                        row.child(action_btn("approve-review", "批准修改", true).on_click(
+                            cx.listener(|this, _, window, cx| this.decide_review(true, window, cx)),
+                        ))
+                    }),
+            )
+            .into_any_element()
     }
 }

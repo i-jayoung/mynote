@@ -22,7 +22,8 @@ pub fn mynote_markdown_extensions() -> MarkdownExtensions {
     static EXT: OnceLock<MarkdownExtensions> = OnceLock::new();
     EXT.get_or_init(|| {
         MarkdownExtensions::default()
-            .parser_revision(3)
+            .parser_revision(4)
+            .plugin(super::rich_html::RichHtml)
             .plugin(super::mermaid::Mermaid)
             .plugin(BlockMathPlugin)
             .plugin(InlineMathPlugin)

@@ -5,6 +5,7 @@ mod backup;
 mod batch;
 mod todos;
 const SCROLL_GUTTER: f32 = 16.;
+mod cascade;
 mod context_menu;
 pub mod desktop_card;
 mod editing;
@@ -18,6 +19,7 @@ mod mermaid;
 mod modals;
 mod note_list;
 mod review;
+mod rich_html;
 mod search;
 mod security;
 mod settings;
@@ -193,6 +195,7 @@ pub struct MyNoteApp {
     assets: assets::Browser,
     batch: batch::Selection,
     batch_input: Entity<InputState>,
+    cascade: cascade::Cascade,
     pub(super) context_menu: Option<ContextMenuState>,
     pub(super) closing_context_menu: Option<ContextMenuState>,
     pub(super) context_menu_seq: usize,
@@ -377,6 +380,34 @@ impl MyNoteApp {
         }
 
         let mut subs = Vec::new();
+        let batch_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索或添加标签"));
+        subs.push(cx.subscribe_in(
+            &batch_input,
+            window,
+            |a, input, event: &InputEvent, w, c| {
+                if a.tags_open() {
+                    match event {
+                        InputEvent::Change => {
+                            a.cascade.reset_filter();
+                            c.notify()
+                        }
+                        InputEvent::PressEnter { .. } => {
+                            let tag = input
+                                .read(c)
+                                .value()
+                                .trim()
+                                .trim_start_matches('#')
+                                .trim()
+                                .to_string();
+                            if !tag.is_empty() {
+                                a.pick_destination(tag, true, w, c)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            },
+        ));
 
         for textarea in [&body_input, &capture_input] {
             subs.push(cx.observe(textarea, |_, entity, cx| {
@@ -937,8 +968,8 @@ impl MyNoteApp {
             table: None,
             assets: Default::default(),
             batch: Default::default(),
-            batch_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("输入目标目录或标签名称")),
+            batch_input,
+            cascade: Default::default(),
             pending_editor_sync: false,
             view: "all".into(),
             mode: EditorMode::Edit,
@@ -1628,6 +1659,9 @@ impl MyNoteApp {
                 return;
             }
         }
+        let now = cx.background_executor().now();
+        self.tab_ui.outline_motion =
+            (!cx.reduce_motion()).then(|| (now, self.outline_progress(now)));
         match self.mode {
             EditorMode::Preview => self.outline_open_preview = !self.outline_open_preview,
             EditorMode::Split => self.outline_open_split = !self.outline_open_split,
@@ -1867,8 +1901,8 @@ impl MyNoteApp {
         //    document on the next frame and cache it (cancelled immediately if user switches again).
         const LARGE_PREVIEW_PREFIX_BYTES: usize = 4_200;
         if let Some(prefix) = slice_markdown_preview_prefix(body, LARGE_PREVIEW_PREFIX_BYTES) {
-            let prefix_owned = prefix.to_owned();
-            let full_owned = body.to_owned();
+            let prefix_owned = rich_html::prepare(prefix);
+            let full_owned = rich_html::prepare(body);
             let seq = self.note_switch_seq;
             self.preview_state =
                 cx.new(|cx| TextViewState::markdown(&prefix_owned, cx).hit_testable(true));
@@ -1894,7 +1928,7 @@ impl MyNoteApp {
         }
 
         // 3. Normal-sized uncached note: parse once into a fresh cached TextViewState.
-        let body_owned = body.to_owned();
+        let body_owned = rich_html::prepare(body);
         let next_state = cx.new(|cx| TextViewState::markdown(&body_owned, cx).hit_testable(true));
         self.preview_state = next_state.clone();
         self.insert_preview_cache(h, next_state);
@@ -3478,7 +3512,6 @@ impl MyNoteApp {
                 | ActiveOverlay::Reviews
                 | ActiveOverlay::Table
                 | ActiveOverlay::Assets
-                | ActiveOverlay::Batch
                 | ActiveOverlay::ConfirmDelete(_)
                 | ActiveOverlay::ConfirmClose
                 | ActiveOverlay::ConfirmBackup
@@ -3556,6 +3589,14 @@ impl MyNoteApp {
     ) {
         self.closing_context_menu = None;
         self.context_menu_close_task = None;
+        self.cascade = Default::default();
+        if matches!(
+            kind,
+            ContextMenuKind::Note { .. } | ContextMenuKind::Batch | ContextMenuKind::Move
+        ) {
+            self.cascade
+                .prepare(&self.folders, &self.config.folder_order);
+        }
         self.modal_focus_pending = true;
         self.context_menu_seq = self.context_menu_seq.wrapping_add(1);
         self.context_menu = Some(ContextMenuState {
@@ -3571,6 +3612,7 @@ impl MyNoteApp {
             return;
         };
         self.context_menu_seq = self.context_menu_seq.wrapping_add(1);
+        self.cascade.cancel_hover();
         prev.seq = self.context_menu_seq;
         self.closing_context_menu = Some(prev);
         self.context_menu_close_task = Some(cx.spawn(async move |weak, cx| {
@@ -3579,6 +3621,7 @@ impl MyNoteApp {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.closing_context_menu = None;
+                this.cascade = Default::default();
                 this.context_menu_close_task = None;
                 cx.notify();
             });
@@ -4545,6 +4588,17 @@ impl Render for MyNoteApp {
                     this.handle_shortcut_keydown(ev, cx);
                     return;
                 }
+                let key = &ev.keystroke;
+                if !key.modifiers.control
+                    && !key.modifiers.platform
+                    && !key.modifiers.alt
+                    && !key.modifiers.shift
+                    && this.cascade_key(&key.key, window, cx)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.workspace_key(ev, window, cx) {
                     window.prevent_default();
                     cx.stop_propagation();
@@ -4577,6 +4631,7 @@ impl Render for MyNoteApp {
                         return;
                     }
                     if this.overlay == ActiveOverlay::None
+                        && this.context_menu.is_none()
                         && this.batch.enabled
                         && this.list_focus.is_focused(window)
                     {
@@ -4594,7 +4649,9 @@ impl Render for MyNoteApp {
                         return;
                     }
                     if this.context_menu.is_some() {
-                        this.close_context_menu(cx);
+                        if !this.pop_cascade(cx) {
+                            this.close_context_menu(cx);
+                        }
                         window.prevent_default();
                         cx.stop_propagation();
                         return;

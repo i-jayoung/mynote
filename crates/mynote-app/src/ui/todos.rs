@@ -513,6 +513,10 @@ impl MyNoteApp {
         if self.batch.enabled {
             let visible: HashSet<_> = rows.iter().map(|r| r.key.as_str()).collect();
             self.batch.ids.retain(|key| visible.contains(key.as_str()));
+            if self.batch.ids.is_empty() {
+                self.batch = Default::default();
+                self.todos.menu = None;
+            }
         }
         self.todos.rows = rows;
         if self.todos.restore
@@ -1623,7 +1627,16 @@ impl MyNoteApp {
         } else {
             vec!["编辑", toggle, "忽略此笔记的待办", "多选", "删除"]
         };
-        let x = pos.x.min(w.viewport_size().width - px(186.)).max(px(4.));
+        let width = px(labels
+            .iter()
+            .map(|t| {
+                super::context_menu::label_width(w, if *t == "完成" { "标记完成" } else { t }) + 61.
+            })
+            .fold(126., f32::max));
+        let x = pos
+            .x
+            .min(w.viewport_size().width - width - px(8.))
+            .max(px(8.));
         let y = pos
             .y
             .min(w.viewport_size().height - px(24. + labels.len() as f32 * 31.))
@@ -1654,7 +1667,9 @@ impl MyNoteApp {
                         .absolute()
                         .left(x)
                         .top(y)
-                        .w(px(178.))
+                        .w(width)
+                        .max_h(w.viewport_size().height - px(50.))
+                        .overflow_y_scroll()
                         .p(px(6.))
                         .rounded(px(9.))
                         .border_1()
@@ -1671,6 +1686,12 @@ impl MyNoteApp {
                                     });
                             h_flex()
                                 .id(("task-menu-item", idx))
+                                .flex_shrink_0()
+                                .gap(px(9.))
+                                .when(
+                                    label == "删除" || label == "移至今天" || label == "多选",
+                                    |s| s.mt(px(3.)).border_t_1().border_color(t::line()),
+                                )
                                 .items_center()
                                 .h(px(31.))
                                 .px(px(10.))
@@ -1689,6 +1710,29 @@ impl MyNoteApp {
                                             }
                                         },
                                     ))
+                                })
+                                .child({
+                                    use gpui_component::Sizable as _;
+                                    use gpui_kit_assets::IconName as I;
+                                    gpui_component::Icon::new(match label {
+                                        "编辑" => I::Pencil,
+                                        "完成" => I::SquareCheck,
+                                        "取消完成" => I::Circle,
+                                        "移至今天" => I::Calendar,
+                                        "移至明天" => I::ArrowRight,
+                                        "多选" => I::SquareCheck,
+                                        "忽略此笔记的待办" => I::EyeOff,
+                                        "删除" => I::X,
+                                        _ => I::CalendarDays,
+                                    })
+                                    .xsmall()
+                                    .text_color(
+                                        if label == "删除" {
+                                            t::red()
+                                        } else {
+                                            t::fg2()
+                                        },
+                                    )
                                 })
                                 .child(if label == "完成" {
                                     "标记完成"

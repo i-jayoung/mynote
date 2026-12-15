@@ -274,7 +274,7 @@ impl MyNoteApp {
         &self,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> gpui::AnyElement {
         let size = super::modals::library_modal_size(window);
         let mut body = v_flex()
             .w(size.width)
@@ -295,10 +295,19 @@ impl MyNoteApp {
                     ),
             );
         let Some(history) = &self.history else {
-            return body.child("正在读取历史记录…");
+            return body.child("正在读取历史记录…").into_any_element();
         };
         let Some(selected) = history.versions.get(history.selected) else {
-            return body.child("还没有可恢复的版本。编辑保存后将保留之前的内容。");
+            return self
+                .empty_library_panel(
+                    window,
+                    cx,
+                    gpui_kit_assets::IconName::Clock,
+                    "本机版本历史",
+                    "暂无可恢复的版本",
+                    "下次编辑并保存这篇笔记时，将保留修改前的内容。",
+                )
+                .into_any_element();
         };
         let mut versions = v_flex()
             .size_full()
@@ -455,6 +464,7 @@ impl MyNoteApp {
                     )),
                 ),
         )
+        .into_any_element()
     }
 }
 

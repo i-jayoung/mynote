@@ -1,4 +1,3 @@
-use super::helpers::{FormInput, action_btn};
 use super::*;
 use gpui::StatefulInteractiveElement;
 use std::collections::BTreeSet;
@@ -49,77 +48,13 @@ impl MyNoteApp {
         self.batch.anchor = Some(id.clone());
         if !self.batch.ids.remove(&id) {
             self.batch.ids.insert(id);
+        } else if self.batch.ids.is_empty() {
+            self.batch = Default::default();
+            self.todos.stamp = None;
+            self.todos.menu = None;
+            self.context_menu = None;
         }
         cx.notify();
-    }
-
-    pub(super) fn batch_modal(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let mut actions = if self.is_trash_view() {
-            vec![("恢复", Action::Restore)]
-        } else {
-            vec![
-                ("移动", Action::Move),
-                ("添加标签", Action::Tag),
-                ("置顶笔记", Action::Pin),
-                ("取消置顶", Action::Unpin),
-                ("删除", Action::Delete),
-            ]
-        };
-        if self.view.starts_with("t:") {
-            actions.insert(0, ("移除当前标签", Action::Untag));
-        }
-        v_flex()
-            .w(px(464.))
-            .p(px(18.))
-            .rounded(px(10.))
-            .gap(px(14.))
-            .bg(t::bg2())
-            .text_color(t::fg())
-            .child(format!("批量操作 · {} 篇", self.batch.ids.len()))
-            .when(!self.is_trash_view(), |panel| {
-                panel.child(FormInput::new(&self.batch_input))
-            })
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .children(
-                        actions
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, (name, action))| {
-                                action_btn(("batch-action", index), name, false).on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        let ids = this.batch.ids.iter().cloned().collect();
-                                        if matches!(action, Action::Delete) {
-                                            if this.notes.iter().any(|note| {
-                                                note.encrypted && this.batch.ids.contains(&note.id)
-                                            }) {
-                                                this.show_toast(
-                                                    "所选笔记包含加密笔记，请先取消加密或取消选中",
-                                                    false,
-                                                    cx,
-                                                );
-                                                return;
-                                            }
-                                            this.open_overlay(
-                                                ActiveOverlay::ConfirmDelete(DeleteTarget::Batch(
-                                                    ids,
-                                                )),
-                                                cx,
-                                            );
-                                        } else {
-                                            this.apply_batch(ids, action, window, cx);
-                                        }
-                                    }),
-                                )
-                            }),
-                    )
-                    .child(
-                        action_btn("exit-batch", "关闭", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.close_overlay(cx))),
-                    ),
-            )
     }
 
     pub(super) fn apply_batch(
@@ -135,8 +70,25 @@ impl MyNoteApp {
         if ids.is_empty() || self.batch_busy {
             return;
         }
-        let tag = self.view.strip_prefix("t:").unwrap_or_default().to_owned();
         let value = self.batch_input.read(cx).value().trim().to_owned();
+        self.apply_batch_value(ids, action, value, window, cx);
+    }
+    pub(super) fn apply_batch_value(
+        &mut self,
+        ids: Vec<String>,
+        action: Action,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.guard.locked
+            || self.batch_busy
+            || ids.is_empty()
+            || self.is_trash_view() != matches!(action, Action::Restore)
+        {
+            return;
+        }
+        let tag = self.view.strip_prefix("t:").unwrap_or_default().to_owned();
         if matches!(action, Action::Tag | Action::Move)
             && value.trim_start_matches('#').trim().is_empty()
         {
@@ -191,7 +143,9 @@ impl MyNoteApp {
                                     Action::Move => input.folder = Some(value.clone()),
                                     Action::Tag => {
                                         let mut tags = note.tags.clone();
-                                        tags.push(value.clone());
+                                        if !tags.contains(&value) {
+                                            tags.push(value.clone());
+                                        }
                                         input.tags = Some(tags);
                                     }
                                     Action::Pin | Action::Unpin => {
@@ -291,6 +245,11 @@ impl MyNoteApp {
     }
     pub(super) fn select_all_rows(&mut self, cx: &mut Context<Self>) {
         let ids = self.row_keys(cx);
+        if ids.is_empty() {
+            self.batch = Default::default();
+            cx.notify();
+            return;
+        }
         self.batch.enabled = true;
         self.batch.view = self.view.clone();
         self.batch.anchor = ids.first().cloned();
@@ -320,12 +279,17 @@ impl MyNoteApp {
             cx,
         )
     }
-    pub(super) fn note_batch_menu(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn note_batch_menu(
+        &mut self,
+        id: &str,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.batch.ids.contains(id) {
             self.batch.ids.clear();
             self.select_batch(id.to_owned(), false, cx)
         }
-        self.open_overlay(ActiveOverlay::Batch, cx)
+        self.open_context_menu(ContextMenuKind::Batch, position, cx)
     }
     pub(super) fn selection_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let active = self.batch.enabled;
@@ -459,8 +423,8 @@ impl MyNoteApp {
                     .text_color(if label == "删除" { t::red() } else { t::fg() })
                     .when(!enabled, |s| s.opacity(0.38))
                     .when(enabled, |s| {
-                        s.hover(|s| s.bg(t::bg4()))
-                            .on_click(cx.listener(move |a, _, w, c| {
+                        s.hover(|s| s.bg(t::bg4())).on_click(cx.listener(
+                            move |a, ev: &gpui::ClickEvent, w, c| {
                                 if label == "删除" {
                                     a.delete_selection(w, c)
                                 } else if tasks {
@@ -478,7 +442,15 @@ impl MyNoteApp {
                                         "恢复" => Action::Restore,
                                         _ => {
                                             a.batch_input.update(c, |i, c| i.set_value("", w, c));
-                                            a.open_overlay(ActiveOverlay::Batch, c);
+                                            a.open_context_menu(
+                                                if label == "标签" {
+                                                    ContextMenuKind::Labels
+                                                } else {
+                                                    ContextMenuKind::Move
+                                                },
+                                                ev.position(),
+                                                c,
+                                            );
                                             return;
                                         }
                                     };
@@ -489,7 +461,8 @@ impl MyNoteApp {
                                         c,
                                     )
                                 }
-                            }))
+                            },
+                        ))
                     })
                     .child(label)
             }))
