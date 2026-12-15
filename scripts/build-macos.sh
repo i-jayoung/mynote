@@ -39,7 +39,7 @@ for file in mynote mynote-mcp; do
   lipo "$binaries/$file" -verify_arch "$arch"
   install -m 755 "$binaries/$file" "$contents/MacOS/$file"
 done
-cp docs/{SECURITY,SYNC_PROTOCOL,CLOUD_DEPLOYMENT,VALIDATION,API_AND_MCP,V0.4.0,UPDATES}.md "$contents/Resources/docs/"
+cp docs/{SECURITY,SYNC_PROTOCOL,CLOUD_DEPLOYMENT,VALIDATION,API_AND_MCP,GUIDE,UPDATES}.md "$contents/Resources/docs/"
 iconutil -c icns "$stage/MyNote.iconset" -o "$contents/Resources/MyNote.icns"
 cat >"$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

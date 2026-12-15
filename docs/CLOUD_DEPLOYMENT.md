@@ -6,9 +6,19 @@
 |---|---|---|
 | 正式 | https://mynote.demoo.org | mynote-sync、mynote-backups、mynote-updates |
 
-打开[健康检查](https://mynote.demoo.org/v1/health)查看当前服务版本。服务端与桌面端独立发布。线上 Worker（v0.4.4+）已内置 Windows x64 / ARM64、macOS ARM64 / x86_64 安装版与便携版共八类文件的下载白名单；只要文件名规则不变，后续桌面版本（如 v0.4.8）无需重新部署 Worker。不得重置账号或重建 Coordinator。保留同步和备份桶，更新清单及八个包只写入独立的 `mynote-updates` 桶。详见[更新说明](UPDATES.md)。
+打开[健康检查](https://mynote.demoo.org/v1/health)查看当前服务版本。服务端与桌面端独立发布。线上 Worker（v0.4.4+）已内置 Windows x64 / ARM64、macOS ARM64 / x86_64 安装版与便携版共八类文件的下载白名单；只要文件名规则不变，后续桌面版本（如 v0.5.4）无需重新部署 Worker。不得重置账号或重建 Coordinator。保留同步和备份桶，更新清单及八个包只写入独立的 `mynote-updates` 桶。详见[更新说明](UPDATES.md)。
 
-路由为 `mynote.demoo.org/*`，目标 Worker 为 `mynote-sync`。正式客户端仅使用 `https://mynote.demoo.org`。更新前请确认笔记已同步，更新后重新登录。新域名不读取其他地址的凭据或缓存。自建服务请在编译前修改 `crates/mynote-app/src/backend/sync.rs` 中的 `SERVICE`。
+路由为 `mynote.demoo.org/*`，目标 Worker 为 `mynote-sync`。正式客户端仅使用 `https://mynote.demoo.org`。更换服务域名前请确认笔记已同步，更换后重新登录。新域名不读取其他地址的凭据或缓存。自建服务请在编译前修改 `crates/mynote-app/src/backend/sync.rs` 中的 `SERVICE`。
+
+### 三个桶分别存放什么
+
+| 私有桶 | 内容 | 维护方式 |
+| --- | --- | --- |
+| `mynote-sync` | 设备同步所需的加密对象 | 与 Coordinator 的元数据配套维护 |
+| `mynote-backups` | 用户主动或定时创建的备份快照 | 通过备份功能管理保留和恢复 |
+| `mynote-updates` | 桌面安装包、便携包与签名清单 | 由[桌面发布流程](RELEASE.md)管理，通过 `/v1/updates/` 读取 |
+
+三个桶承担不同用途。清理旧桌面版本时只处理更新桶内的版本目录。检查桌面版本请核对[更新清单](https://mynote.demoo.org/v1/updates/latest.json)，检查 Worker 请访问[健康检查](https://mynote.demoo.org/v1/health)。
 
 ## 在另一 Cloudflare 账号部署
 

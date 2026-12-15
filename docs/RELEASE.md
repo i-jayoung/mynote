@@ -1,6 +1,6 @@
 # 桌面发布指南
 
-普通用户下载安装见 [README 下载入口](../README.md#下载与安装v050) 与 [更新说明](UPDATES.md)。本文面向项目维护者，所有命令均在仓库根目录执行。
+普通用户下载安装见 [README 下载入口](../README.md#下载与安装) 与 [更新说明](UPDATES.md)。本文面向项目维护者，所有命令均在仓库根目录执行。
 
 ## 选择构建范围
 
@@ -23,6 +23,12 @@
 3. 在可信 Windows 发布机运行 `Publish-All.cmd`（或命令行加 `--publish`）。脚本在确认本地 `main` 与远端一致后创建并推送 `vX.Y.Z` 标签，并只接受该标签触发的 `Build Desktop Installers` 构建。
 4. 构建完成后，脚本核对四份归档的提交 SHA、文件摘要、PE/Mach-O 架构与便携标记，组装离线合集；将全部 18 个文件上传至 GitHub Release 草稿并核对远端摘要；接着签名并上传八个包与清单至 Cloudflare R2 `mynote-updates` 桶；通过客户端生产域名回读核验全部八个文件与 Ed25519 签名后切换 `latest.json`，最后将 GitHub Release 公开为 Latest。
 
+### 发布前检查
+
+- 核对 [README 下载表](../README.md#下载与安装) 中的八个文件名和版本。安装器、便携包和 macOS 应用都随附 `docs/GUIDE.md`。改名时同步维护 `scripts/windows.iss`、`scripts/Build-Windows.ps1` 和 `scripts/build-macos.sh`。
+- Git 标签只触发构建。发布完成后检查 GitHub 最新公开 Release 有 18 个文件，再运行下文的只读校验，确认签名清单与八个实际下载一致。服务健康检查中的版本只代表 Worker。
+- 标签推送后若需修改桌面代码，创建新版本并重新构建。保留旧标签供追溯。
+
 ## 产物清单
 
 每次正式构建独立输出至 `dist/v<版本>/<构建编号>/`（下表省略 `MyNote-<版本>-` 前缀）：
@@ -42,16 +48,16 @@
 - **下载中断**：重跑自动复用已校验通过的本地归档缓存；任意文件缺失、损坏、架构或提交不匹配均不会切换线上版本。
 - **版本保留策略**：线上 `mynote-updates` 桶保留当前版本及最近 3 个历史版本，自动清理更早版本。修复线上问题请升级版本号，禁止降级或替换同名已发布包。
 - **重打包历史标签**：`python -I -X utf8 -u scripts/build_all.py --tag v0.4.3`（仅打包，不发布）。
-- **只读验证线上状态**（无需私钥）：`node scripts/publish-updates.mjs verify 0.5.0`。
+- **只读验证线上状态**（无需私钥）：`node scripts/publish-updates.mjs verify 0.5.4`。
 
 ## 手工发布备用入口
 
 如需在外部环境完成平台代码签名或 Apple 公证，先将最终签名后的八个包和同名 `.sha256` 放入同一目录，再执行：
 
 ```powershell
-./scripts/Release-Desktop.ps1 -Version 0.5.0 -PackageDir dist/verified
-./scripts/Release-Desktop.ps1 -Version 0.5.0 -PackageDir dist/verified -Notes target/notes-0.5.0.txt -Publish
-node scripts/publish-updates.mjs verify 0.5.0
+./scripts/Release-Desktop.ps1 -Version 0.5.4 -PackageDir dist/verified
+./scripts/Release-Desktop.ps1 -Version 0.5.4 -PackageDir dist/verified -Notes target/notes-0.5.4.txt -Publish
+node scripts/publish-updates.mjs verify 0.5.4
 ```
 
 手工模式不替代 GitHub 来源校验，也不会自动创建或公开 GitHub Release。
@@ -67,7 +73,7 @@ node scripts/publish-updates.mjs verify 0.5.0
 
 根目录 `Cargo.toml` 的 `[workspace.package].version` 是唯一版本源。修改后运行 `cargo check --workspace --offline` 同步 `Cargo.lock`（缺依赖时去掉 `--offline`）。
 
-支持 `x.y.z-alpha.N`、`x.y.z-beta.N`、`x.y.z-rc.N` 与正式版 `x.y.z`（主版本 0–98，次版本/修订号 0–99，预发布序号 1–32）。应用左下角与安装向导标题显示三段版本号（如 `V0.5.0`），API、MCP、系统安装记录与产物文件名保留完整版本字符串。
+支持 `x.y.z-alpha.N`、`x.y.z-beta.N`、`x.y.z-rc.N` 与正式版 `x.y.z`（主版本 0–98，次版本/修订号 0–99，预发布序号 1–32）。应用左下角与安装向导标题显示三段版本号（如 `V0.5.4`），API、MCP、系统安装记录与产物文件名保留完整版本字符串。
 
 - **Windows**：文件版本为 `x.y.z.rank`（alpha / beta / rc 分别自 1 / 33 / 65 起算，正式版为 99）。
 - **macOS**：`CFBundleShortVersionString` 为三段版本，`CFBundleVersion` 为 `(100x + y + 1).z.rank`。

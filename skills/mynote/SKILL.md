@@ -47,6 +47,7 @@ Use the configured MyNote tools. Stdio and HTTP MCP require a per-client credent
 
 - **Encrypted notes (`encrypted: true`)**: Body content is encrypted locally on disk and cannot be read or overwritten via MCP/API (only metadata such as title, folder, tags, and pinned status can be inspected). Skip encrypted notes when summarizing content and inform the user if they ask about one.
 - Write clean GitHub-Flavored Markdown: headings (`##`), checklists (`- [ ]`), tables, fenced code blocks, and quotes.
-- Omit the folder for quick notes unless the user specifies one. The server defaults to the granted directory or the vault’s default folder (默认文件夹). Use paths returned by list_folders for explicit destinations.
+- Omit the folder for quick notes unless the user specifies one. The server defaults to the granted directory or the vault’s default folder (默认文件夹). Use the exact paths returned by `list_folders` for explicit destinations. An older vault may store the displayed 默认文件夹 at 收件箱. If both names exist, keep them separate.
+- Keep `_mynote_todos.md` and its metadata intact. Manage independent tasks in the desktop app. To add a checklist to an ordinary note, use a Markdown task line such as `- [ ] Follow up`.
 - Prefer `append_to_note` (or `PATCH` with `append`) over overwriting when adding entries to an existing log or daily note.
 - External deletion is disabled. Note PATCH requests other than a pure append require desktop approval and return HTTP 202.

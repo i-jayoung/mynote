@@ -96,7 +96,8 @@ impl AssetSource for AppAssets {
 fn configure_theme(cx: &mut gpui::App) {
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |theme| {
-        theme.scrollbar_mode = gpui_component::scroll::ScrollbarMode::Always;
+        // Let every pane, including the typewriter, share the native fade and idle timer.
+        theme.scrollbar_mode = gpui_component::scroll::ScrollbarMode::Scrolling;
         theme.highlight_theme = HighlightTheme::default_dark();
         theme.colors.background = crate::theme::bg2();
         theme.colors.foreground = crate::theme::fg();

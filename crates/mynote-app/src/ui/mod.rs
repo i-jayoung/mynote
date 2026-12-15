@@ -1166,7 +1166,6 @@ impl MyNoteApp {
                         ws.merge_startup(std::mem::take(&mut self.workspace));
                         self.folder_tree.collapsed.clone_from(&ws.collapsed);
                         self.workspace = ws;
-                        self.sync_typing_scrollbar(cx);
                     }
                     Err(_) => {
                         self.tab_ui.blocked = true;

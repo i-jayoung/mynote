@@ -30,7 +30,7 @@ mynote/
 │  ├─ SECURITY.md                     # 安全边界、加密机制与使用说明
 │  ├─ SYNC_PROTOCOL.md                # 云端同步协议 v1 规范
 │  ├─ UPDATES.md                      # 应用内更新机制与签名排查
-│  ├─ V0.4.0.md                       # v0.4 系列工作区功能与升级指南
+│  ├─ GUIDE.md                        # 工作区、待办、快捷键与升级指南
 │  └─ VALIDATION.md                   # 回归测试、性能基准与验收记录
 ├─ scripts/                           # 打包、签名、安装器与基准测试脚本
 │  ├─ build_all.py                    # GitHub Actions 编排、归档验签、离线合集组装与发布入口
@@ -118,8 +118,8 @@ mynote/
   - `hotkeys.rs`、`tray.rs`、`card_window.rs`、`mac.rs`：全局快捷键、系统托盘、桌面便签窗口控制与 macOS 平台集成
   - `icon_art.rs`、`image_loader.rs`：矢量图标光栅化与受限并发/缓存的异步图片加载器
 - **GPUI 视图层 `src/ui/`**：
-  - **主框架与导航**：`mod.rs`（主视图与协调器）、`state.rs`、`helpers.rs`、`titlebar.rs`、`sidebar.rs`、`note_list.rs`、`tabs.rs`、`tab_view.rs`、`workspace.rs`、`search.rs`、`context_menu.rs`、`batch.rs`
-  - **编辑与渲染**：`editor.rs`、`editing.rs`、`typewriter.rs`、`markdown_ext.rs`、`mermaid.rs`、`table.rs`、`wiki.rs`、`assets.rs`
+  - **主框架与导航**：`mod.rs`（主视图与协调器）、`state.rs`、`helpers.rs`、`titlebar.rs`、`sidebar.rs`、`note_list.rs`、`tabs.rs`、`tab_view.rs`、`workspace.rs`、`search.rs`、`context_menu.rs`、`cascade.rs`、`folder_names.rs`、`list_sort.rs`、`batch.rs`、`todos.rs`
+  - **编辑与渲染**：`editor.rs`、`editing.rs`、`typewriter.rs`、`markdown_ext.rs`、`rich_html.rs`、`mermaid.rs`、`table.rs`、`wiki.rs`、`assets.rs`
   - **知识、历史与审阅**：`knowledge.rs`、`history.rs`、`review.rs`
   - **悬浮便签与弹窗设置**：`desktop_card.rs`、`modals.rs`、`settings.rs`、`security.rs`、`backup.rs`、`updates.rs`
   - **原生窗口回归测试**：`smoke.rs`（Windows 隐藏窗口交互与压测套件）
@@ -151,8 +151,10 @@ MCP (HTTP / Stdio) ┘            │
 
 ## 4. UI 布局与交互原则
 
-- **原生绘制与虚拟化**：GPUI 在 Windows 与 macOS 上原生绘制界面与 Markdown；标签栏与笔记列表按视口构造可见条目，保持万篇库下毫秒级切换。
-- **防挤压滚动**：所有滚动容器统一采用「外层 `overflow_y_scrollbar()` + 内层 `v_flex().w_full()` + 子项 `flex_shrink_0()`」，确保列表、侧栏与弹窗在任意内容量下均不挤压裁切。
+- **原生绘制与虚拟化**：GPUI 在 Windows 与 macOS 上原生绘制界面与 Markdown；标签栏与笔记列表按视口构造可见条目，测试条件与测量结果见[验证记录](VALIDATION.md)。
+- **滚动条** 由 `main.rs` 的 `configure_theme` 统一指定 `ScrollbarMode::Scrolling`。普通容器、独立滚动句柄和正文输入共用主题的淡入、闲置及淡出时序。打字机模式仅处理光标跟随和底部留白。版本对比、目录各层和标签选择分别持有滚动位置。
+- **输入与预览** 拼音预输入和确认后的光标共用运动轨迹。新文字按原字形位置渐显，避免改变行高。Markdown 预览在原生组件中处理支持的 HTML 样式、折叠区和进度条。
+- **文件夹名称** 界面可以将旧库的「收件箱」显示为「默认文件夹」。路径选择保留两个实体目录并存的情况，避免更改链接、同步身份或授权范围。
 - **独立拖拽区**：自定义 38px 标题栏将交互控件与 `WindowControlArea::Drag` 严格隔离，macOS 垂直居中原生交通灯按钮。
 - **删除保护**：普通删除优先进入回收站，单篇加密笔记需先取消加密才允许删除，批量删除与危险操作均带二次确认。
 

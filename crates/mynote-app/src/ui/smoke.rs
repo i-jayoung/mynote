@@ -164,6 +164,10 @@ fn run_window(
             gpui_component::init(cx);
             desktop_card::DesktopCardManager::init(cx);
             crate::configure_theme(cx);
+            assert_eq!(
+                gpui_component::Theme::global(cx).scrollbar_mode,
+                gpui_component::scroll::ScrollbarMode::Scrolling,
+            );
             bind_app_shortcuts(None, &ShortcutConfig::default(), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(

@@ -63,7 +63,7 @@ try {
     Copy-Item -LiteralPath "$bin/mynote.exe","$bin/mynote-mcp.exe" -Destination $stage.FullName
     Set-Content -LiteralPath "$stage/MyNote.portable" -Value "$version windows-$arch" -Encoding ascii
     $docs = New-Item -ItemType Directory -Path "$stage/docs"
-    foreach ($doc in 'SECURITY','API_AND_MCP','SYNC_PROTOCOL','CLOUD_DEPLOYMENT','VALIDATION','V0.4.0','UPDATES') {
+    foreach ($doc in 'SECURITY','API_AND_MCP','SYNC_PROTOCOL','CLOUD_DEPLOYMENT','VALIDATION','GUIDE','UPDATES') {
         Copy-Item -LiteralPath "docs/$doc.md" -Destination $docs.FullName
     }
     $portable = "MyNote-$version-windows-$arch-portable.zip"
