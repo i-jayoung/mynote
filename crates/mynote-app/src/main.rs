@@ -47,6 +47,7 @@ gpui_kit_assets::icon_assets!(
         ClipboardCheck,
         Paperclip,
         Pencil,
+        Ellipsis,
         EyeOff,
         Circle,
         Tag,

@@ -4172,6 +4172,7 @@ impl MyNoteApp {
             return;
         }
         self.checkpoint_workspace(true, cx);
+        self.close_todo_card(cx);
         desktop_card::DesktopCardManager::close_all(&self.backend, false, cx);
         self.folder_dropdown = None;
         self.backend.updates.lock().unwrap().restart = restart;
@@ -4517,6 +4518,7 @@ impl Render for MyNoteApp {
             self.batch = Default::default();
         }
         self.prepare_todos(window, cx);
+        self.animate_todos(window);
         self.follow_outline(window.viewport_size().height);
         self.schedule_typewriter(window, cx);
         if self.backup.blocked() {

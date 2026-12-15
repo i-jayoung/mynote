@@ -261,7 +261,7 @@ fn run_window(
                             assert!(finished, "timed out waiting for workspace");
                             if first_frame_only {
                                 reached.store(2010, Ordering::Release);
-                                close_test_windows(cx);
+                                close_test_windows(cx).await;
                                 return;
                             }
                         }
@@ -404,6 +404,12 @@ fn run_window(
                                     eprintln!(
                                         "initial calendar and fixed shortcut geometry passed"
                                     );
+                                }
+                                if step == 3 {
+                                    check_row_slide(&view,handle.into(),cx);
+                                }
+                                if step == 5 {
+                                    check_task_card(&view,handle.into(),cx).await;
                                 }
                                 if step == 11 {
                                     // Single-item list isolates layout from the expected sort.
@@ -1060,7 +1066,7 @@ fn run_window(
                     }
                     Err(error) => eprintln!("window failed {error}"),
                 }
-                close_test_windows(cx);
+                close_test_windows(cx).await;
             })
             .detach();
         });
@@ -1073,12 +1079,16 @@ fn run_window(
 
 // Win32 schedules HWND destruction on the foreground executor. Drop the
 // windows while the message pump is still running, before TLS teardown.
-fn close_test_windows(cx: &mut gpui::AsyncApp) {
+async fn close_test_windows(cx: &mut gpui::AsyncApp) {
     cx.update(|cx| {
         for handle in cx.windows() {
             let _ = cx.update_window(handle, |_, window, _| window.remove_window());
         }
     });
+    // Let posted HWND teardown and IME messages drain before closing the pump.
+    cx.background_executor()
+        .timer(Duration::from_millis(80))
+        .await;
     cx.update(|cx| cx.quit());
 }
 
@@ -1361,4 +1371,98 @@ fn verify_fixture(view: &Entity<MyNoteApp>, window: &mut Window, cx: &mut App) {
         window.draw(cx).clear(cx);
     }
     assert!(!text.is_empty());
+}
+
+fn check_row_slide(
+    view: &Entity<MyNoteApp>,
+    handle: gpui::AnyWindowHandle,
+    cx: &mut gpui::AsyncApp,
+) {
+    let moved = cx.update(|c| {
+        c.update_window(handle, |_, w, c| {
+            let probe = view.read(c).todos.row_probe.clone();
+            let before = view.read(c).todos.first_text.bounds();
+            let selected = view.read(c).workspace.todo.selected.clone();
+            for index in [0, 2] {
+                view.update(c, |a, c| {
+                    a.workspace.todo.selected = a.todos.rows[index].key.clone();
+                    c.notify()
+                });
+                w.draw(c).clear(c);
+            }
+            assert_eq!(before, view.read(c).todos.first_text.bounds());
+            view.update(c, |a, c| {
+                a.workspace.todo.selected = selected;
+                c.notify()
+            });
+            probe
+                .get()
+                .map(|(actual, goal)| (actual.top() != goal.top(), c.reduce_motion()))
+        })
+        .unwrap()
+    });
+    assert!(
+        moved.is_some_and(|(sliding, reduced)| sliding || reduced),
+        "missing task selection movement"
+    );
+    eprintln!("todo selection glides independently of row layout");
+}
+async fn check_task_card(
+    view: &Entity<MyNoteApp>,
+    handle: gpui::AnyWindowHandle,
+    cx: &mut gpui::AsyncApp,
+) {
+    cx.update(|c| {
+        c.update_window(handle, |_, w, c| {
+            view.update(c, |app, c| app.probe_pin_todos(w, c));
+        })
+        .unwrap()
+    });
+    for _ in 0..120 {
+        if cx.update(|c| view.read(c).probe_card(0).is_some()) {
+            break;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+    for index in 0..2 {
+        let (card, original) =
+            cx.update(|c| view.read(c).probe_card(index).expect("desktop todo window"));
+        for done in [!original, original] {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            cx.update(|c| {
+                card.update(c, |_, w, c| {
+                    w.resize(size(px(350.), px(218.)));
+                    w.draw(c).clear(c);
+                    click_at(gpui::point(px(28.), px(84. + 55. * index as f32)), w, c);
+                })
+                .unwrap()
+            });
+            for _ in 0..150 {
+                if cx.update(|c| {
+                    let a = view.read(c);
+                    !a.todos.busy && a.probe_card(index).is_some_and(|v| v.1 == done)
+                }) {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(15))
+                    .await;
+            }
+            assert_eq!(
+                cx.update(|c| view.read(c).probe_card(index).unwrap().1),
+                done
+            );
+        }
+    }
+    cx.update(|c| {
+        c.update_window(handle, |_, w, c| {
+            view.update(c, |a, c| a.probe_unpin_todos(w, c));
+        })
+        .unwrap()
+    });
+    eprintln!("desktop task card batch pin, two-way checks and unpin passed");
 }

@@ -120,6 +120,7 @@ mynote/
 - **GPUI 视图层 `src/ui/`**：
   - **主框架与导航**：`mod.rs`（主视图与协调器）、`state.rs`、`helpers.rs`、`titlebar.rs`、`sidebar.rs`、`note_list.rs`、`tabs.rs`、`tab_view.rs`、`workspace.rs`、`search.rs`、`context_menu.rs`、`cascade.rs`、`folder_names.rs`、`list_sort.rs`、`batch.rs`、`todos.rs`
   - **编辑与渲染**：`editor.rs`、`editing.rs`、`typewriter.rs`、`markdown_ext.rs`、`rich_html.rs`、`mermaid.rs`、`table.rs`、`wiki.rs`、`assets.rs`
+  - **待办与桌面卡片** `todos.rs` 管理列表、筛选和写入队列。`todos/motion.rs` 在固定布局上绘制勾线、删除线和文字渐变。`todos/card.rs` 管理独立窗口和本机钉选引用，操作回到对应库的主窗口复核，沿用同一写入队列。
   - **知识、历史与审阅**：`knowledge.rs`、`history.rs`、`review.rs`
   - **悬浮便签与弹窗设置**：`desktop_card.rs`、`modals.rs`、`settings.rs`、`security.rs`、`backup.rs`、`updates.rs`
   - **原生窗口回归测试**：`smoke.rs`（Windows 隐藏窗口交互与压测套件）

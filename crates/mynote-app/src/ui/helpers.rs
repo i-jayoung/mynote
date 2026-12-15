@@ -136,6 +136,7 @@ type Rect = gpui::Bounds<gpui::Pixels>;
 /// parent or entering a modal doesn't make the pill lag behind the buttons.
 #[derive(Clone, Default, IntoElement)]
 pub(super) struct ChoiceTrack {
+    pub(super) color: Option<gpui::Hsla>,
     pub(super) target: std::rc::Rc<std::cell::Cell<Option<Rect>>>,
     #[cfg(all(test, windows))]
     pub probe: Option<ChoiceProbe>,
@@ -224,7 +225,8 @@ impl RenderOnce for ChoiceTrack {
                     probe.set(Some((rect, button)));
                 }
                 window.paint_quad(
-                    gpui::fill(rect, t::amber()).corner_radii(gpui::Corners::all(px(7.))),
+                    gpui::fill(rect, self.color.unwrap_or_else(t::amber))
+                        .corner_radii(gpui::Corners::all(px(7.))),
                 );
                 if moving {
                     window.request_animation_frame();
@@ -246,7 +248,7 @@ impl ChoiceTrack {
             .child(self.mark())
     }
 
-    fn mark(&self) -> impl IntoElement + use<> {
+    pub(super) fn mark(&self) -> impl IntoElement + use<> {
         let slot = self.target.clone();
         gpui::canvas(move |bounds, _, _| slot.set(Some(bounds)), |_, (), _, _| ())
             .absolute()

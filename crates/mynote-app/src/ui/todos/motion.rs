@@ -1,0 +1,162 @@
+//! Reversible paint-only task completion, shared by the list and its floating window.
+use super::*;
+use gpui::{Bounds, Hsla, PathBuilder, canvas, fill, point, size};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Ink {
+    check: f32,
+    strike: f32,
+}
+
+impl Ink {
+    pub(super) fn settled(done: bool) -> Self {
+        let v = u8::from(done) as f32;
+        Self {
+            check: v,
+            strike: v,
+        }
+    }
+
+    pub(super) fn checkbox(self) -> gpui::Stateful<gpui::Div> {
+        let progress = self.check;
+        h_flex()
+            .id("task-check")
+            .size(px(17.))
+            .flex_shrink_0()
+            .relative()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(t::fg3().blend(t::amber().opacity(progress)))
+            .bg(t::amber().opacity(0.15 * progress))
+            .hover(|s| s.border_color(t::amber()))
+            .cursor_pointer()
+            .when(progress > 0., |s| {
+                s.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |b, (), w, _| {
+                            let center = b.center();
+                            let at = |x, y| center + point(px(x), px(y));
+                            let mut path = PathBuilder::stroke(px(1.8));
+                            path.move_to(at(-5., 0.));
+                            let a = (progress / 0.34).min(1.);
+                            path.line_to(at(-5. + 3.5 * a, 3.5 * a));
+                            if progress > 0.34 {
+                                let u = (progress - 0.34) / 0.66;
+                                path.line_to(at(-1.5 + 6.5 * u, 3.5 - 7.5 * u));
+                            }
+                            if let Ok(path) = path.build() {
+                                w.paint_path(path, t::amber())
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                )
+            })
+    }
+
+    pub(super) fn title(self, text: &str, color: Hsla) -> gpui::Div {
+        let color = color.blend(t::fg3().opacity(self.strike));
+        div()
+            .truncate()
+            .relative()
+            .text_size(px(13.))
+            .text_color(color)
+            .child(text.to_owned())
+            .when(self.strike > 0., |s| {
+                let label: SharedString = text.into();
+                s.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |b, (), w, _| {
+                            let run = w.text_style().to_run(label.len());
+                            let width = w
+                                .text_system()
+                                .shape_line(label, px(13.), &[run], None)
+                                .width
+                                .min(b.size.width);
+                            let line = Bounds::new(
+                                point(b.left(), b.center().y - px(0.65)),
+                                size(width * self.strike, px(1.3)),
+                            );
+                            w.paint_quad(fill(line, color));
+                        },
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                )
+            })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Tick {
+    start: Instant,
+    from: Ink,
+    done: bool,
+}
+impl Tick {
+    pub(super) fn new(previous: Option<Self>, done: bool, now: Instant) -> Self {
+        let from = previous.map_or_else(|| Ink::settled(!done), |tick| tick.sample(now));
+        Self {
+            start: now,
+            from,
+            done,
+        }
+    }
+    pub(super) fn running(self, now: Instant) -> bool {
+        now.saturating_duration_since(self.start).as_millis() < if self.done { 400 } else { 245 }
+    }
+    fn sample(self, now: Instant) -> Ink {
+        let ms = now.saturating_duration_since(self.start).as_secs_f32() * 1000.;
+        let target = u8::from(self.done) as f32;
+        let tween = |from: f32, delay: f32, time: f32| {
+            let p = ((ms - delay) / time).clamp(0., 1.);
+            from + (target - from) * (p * p * (3. - 2. * p))
+        };
+        let delay = if self.done && self.from.strike == 0. {
+            70.
+        } else {
+            0.
+        };
+        Ink {
+            check: tween(self.from.check, 0., 180.),
+            strike: tween(self.from.strike, delay, if self.done { 320. } else { 220. }),
+        }
+    }
+}
+
+impl TodoUi {
+    pub(super) fn ink(&self, row: &Row) -> Ink {
+        if !self.ticks.is_empty()
+            && let Some(tick) = self.ticks.get(&row.pin())
+            && tick.done == row.done
+        {
+            return tick.sample(Instant::now());
+        }
+        Ink::settled(row.done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn completion_reverses_from_both_live_channels() {
+        let start = Instant::now();
+        let forward = Tick::new(None, true, start);
+        let mid = start + Duration::from_millis(150);
+        let ink = forward.sample(mid);
+        assert!(ink.strike > 0. && ink.strike < ink.check && ink.check < 1.);
+        let reverse = Tick::new(Some(forward), false, mid);
+        assert_eq!(reverse.sample(mid).check, ink.check);
+        assert_eq!(reverse.sample(mid).strike, ink.strike);
+        let end = mid + Duration::from_millis(250);
+        assert!(!reverse.running(end));
+        assert_eq!(reverse.sample(end).strike, 0.);
+        assert_eq!(forward.sample(end).strike, 1.);
+    }
+}

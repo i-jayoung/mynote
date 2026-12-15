@@ -13,6 +13,10 @@ use std::{
     time::Instant,
 };
 
+mod card;
+mod motion;
+use card::Pin;
+
 const ROW: f32 = 62.;
 const EDIT_PAGE: usize = 8;
 fn today() -> NaiveDate {
@@ -26,6 +30,7 @@ pub(super) struct Position {
     top: String,
     offset: f32,
     pub(super) selected: String,
+    desktop: card::Desktop,
 }
 
 fn task_key(id: &str, line: &TaskLine) -> String {
@@ -139,6 +144,7 @@ struct Form {
     month: NaiveDate,
     shortcut: Option<usize>,
     from_editor: bool,
+    pin_new: bool,
 }
 impl Form {
     fn capture(&mut self, c: &App) {
@@ -184,6 +190,7 @@ struct NoteChange {
 type Draft = (Vec<Row>, Vec<String>, NaiveDate);
 #[derive(Clone, Default)]
 struct Job {
+    pin_new: Option<String>,
     draft: Option<Draft>,
     items: Vec<Delta>,
     notes: Vec<NoteChange>,
@@ -273,6 +280,7 @@ impl Job {
 #[derive(Default)]
 pub(super) struct TodoUi {
     store: TodoStore,
+    item_index: std::cell::OnceCell<HashMap<String, usize>>,
     pub rows: Vec<Row>,
     pub pending: usize,
     pub late: usize,
@@ -296,9 +304,12 @@ pub(super) struct TodoUi {
     pub highlight: Option<(usize, Instant, usize)>,
     write_generation: u64,
     show_ignored: bool,
-    tick: Option<(String, Instant)>,
+    ticks: HashMap<Pin, motion::Tick>,
+    card: card::Handle,
     #[cfg(all(test, windows))]
     pub first_text: ScrollHandle,
+    #[cfg(all(test, windows))]
+    pub row_probe: helpers::ChoiceProbe,
     #[cfg(all(test, windows))]
     pub filter_probe: helpers::ChoiceProbe,
     #[cfg(all(test, windows))]
@@ -344,6 +355,7 @@ impl MyNoteApp {
                     match result {
                         Ok((store, conflicts)) => {
                             a.todos.loaded = true;
+                            a.todos.item_index.take();
                             a.todos.store = store;
                             a.todos.conflicts = conflicts;
                             a.todos.stamp = None;
@@ -386,11 +398,13 @@ impl MyNoteApp {
         self.todos.reveal = None;
         self.todos.stamp = None;
         // Explicit reordering replaces the frozen multi-select order, not the selected IDs.
+        self.todos.ticks.clear();
         self.todos.rows.clear();
         self.tab_ui.task_scroll.set_offset(Default::default());
     }
 
     pub(super) fn prepare_todos(&mut self, window: &mut Window, c: &mut Context<Self>) {
+        self.sync_todo_card(window, c);
         let active = self.view == "tasks";
         if self.todos.active && !active {
             self.todos.menu = None;
@@ -422,6 +436,18 @@ impl MyNoteApp {
             return;
         }
         self.todos.stamp = Some(stamp);
+        // Keep changing tasks in their original slots until both ink channels settle.
+        let holding = active && !self.todos.ticks.is_empty() && !self.batch.enabled;
+        let slots: HashMap<_, _> = if holding {
+            self.todos
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, row)| (row.pin(), i))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let mut rows = vec![];
         let mut pending = 0;
         let mut late = 0;
@@ -445,7 +471,8 @@ impl MyNoteApp {
         };
         for t in &self.todos.store.items {
             let date = core::valid_date(&t.date);
-            if accept(t.done, date, true, date == target)
+            if (accept(t.done, date, true, date == target)
+                || (holding && slots.contains_key(&Pin::Item(t.id.clone()))))
                 && (q.is_empty() || t.text.to_lowercase().contains(&q) || t.date.contains(&q))
             {
                 rows.push(Row {
@@ -486,7 +513,8 @@ impl MyNoteApp {
                 let date = core::dates(&t.text).next().or(heading);
                 let hit = target
                     .is_some_and(|d| heading == Some(d) || core::dates(&t.text).any(|v| v == d));
-                if accept(t.checked, date, false, hit)
+                if (accept(t.checked, date, false, hit)
+                    || (holding && slots.contains_key(&Pin::line(&n.id, t))))
                     && (note_hit || t.text.to_lowercase().contains(&q))
                 {
                     rows.push(Row {
@@ -503,7 +531,9 @@ impl MyNoteApp {
         }
         self.todos.pending = pending;
         self.todos.late = late;
-        if self.batch.enabled && !self.todos.rows.is_empty() {
+        if holding {
+            rows.sort_by_cached_key(|r| slots.get(&r.pin()).copied().unwrap_or(usize::MAX));
+        } else if self.batch.enabled && !self.todos.rows.is_empty() {
             let previous: HashMap<_, _> = self
                 .todos
                 .rows
@@ -556,6 +586,7 @@ impl MyNoteApp {
             .iter()
             .filter_map(|(old, _)| old.as_ref().map(|i| &i.id))
             .collect();
+        self.todos.item_index.take();
         self.todos.store.items.retain(|i| !removed.contains(&i.id));
         self.todos
             .store
@@ -593,6 +624,8 @@ impl MyNoteApp {
         let keys = std::mem::take(&mut job.keys);
         let recover = job.recover.is_some();
         let retry = job.draft.take();
+        let pin_new = job.pin_new.take();
+        let changes = self.workspace.todo.desktop.changed_pins(&job);
         c.spawn_in(w, async move |weak, cx| {
             let result = cx
                 .background_executor()
@@ -611,6 +644,33 @@ impl MyNoteApp {
                     error: Some(e.to_string()),
                     ..Default::default()
                 });
+                if out.store.is_some()
+                    && let Some(id) = pin_new
+                {
+                    let pins = &mut a.workspace.todo.desktop.pins;
+                    let pin = Pin::Item(id);
+                    if !pins.contains(&pin) {
+                        pins.insert(0, pin)
+                    }
+                }
+                if !changes.is_empty() {
+                    let pins = &mut a.workspace.todo.desktop.pins;
+                    pins.retain_mut(|pin| {
+                        if let Some(replacement) = changes.get(pin) {
+                            let saved = match pin {
+                                Pin::Item(_) => out.store.is_some(),
+                                Pin::Line { id, .. } => out.notes.iter().any(|n| n.id == *id),
+                            };
+                            if saved {
+                                let Some(replacement) = replacement else {
+                                    return false;
+                                };
+                                *pin = replacement.clone();
+                            }
+                        }
+                        true
+                    });
+                }
                 let ok = out.store.is_some() || !out.notes.is_empty();
                 if ok {
                     a.guard.local_change(&a.config, true);
@@ -618,6 +678,7 @@ impl MyNoteApp {
                 if let Some(store) = out.store
                     && a.todos.queue.is_empty()
                 {
+                    a.todos.item_index.take();
                     a.todos.store = store
                 }
                 if !out.notes.is_empty() {
@@ -737,6 +798,7 @@ impl MyNoteApp {
     fn set_filter(&mut self, i: usize, c: &mut Context<Self>) {
         self.batch = Default::default();
         self.todos.show_ignored = false;
+        self.todos.ticks.clear();
         self.workspace.todo.filter = i;
         self.workspace.todo.top.clear();
         self.workspace.todo.offset = 0.;
@@ -802,6 +864,7 @@ impl MyNoteApp {
             return;
         }
         match label {
+            "钉到桌面" | "从桌面移除" => self.pin_todos(&rows, label == "钉到桌面", w, c),
             "多选" => {
                 w.focus(&self.list_focus, c);
                 self.select_batch(rows[0].key.clone(), false, c)
@@ -914,6 +977,9 @@ impl MyNoteApp {
                 self.workspace.todo.selected = item.id.clone();
                 self.todos.reveal = Some(item.id.clone())
             }
+            if self.todos.form.pin_new {
+                job.pin_new = Some(item.id.clone())
+            }
             job.keys.push(item.id.clone());
             job.items.push((None, Some(item)));
         }
@@ -978,8 +1044,23 @@ impl MyNoteApp {
             self.show_toast("待办文件未就绪，已保留输入", false, c);
             return;
         }
-        if matches!(label, "完成" | "取消完成") && rows.len() == 1 && !c.reduce_motion() {
-            self.todos.tick = Some((rows[0].key.clone(), Instant::now()));
+        if matches!(label, "完成" | "取消完成") {
+            let done = label == "完成";
+            let now = Instant::now();
+            for row in rows.iter().filter(|row| row.done != done) {
+                if row.key == self.workspace.todo.selected
+                    && let Some((id, line)) = &row.line
+                {
+                    let mut next = line.clone();
+                    next.checked = done;
+                    self.workspace.todo.selected = task_key(id, &next);
+                }
+                if !c.reduce_motion() {
+                    let pin = row.pin();
+                    let tick = motion::Tick::new(self.todos.ticks.get(&pin).copied(), done, now);
+                    self.todos.ticks.insert(pin, tick);
+                }
+            }
         }
         if editing && rows.len() == 1 {
             self.workspace.todo.selected = rows[0].key.clone()
@@ -1044,6 +1125,14 @@ impl MyNoteApp {
         }
     }
     pub(super) fn todo_tick(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        if !self.todos.ticks.is_empty() {
+            let now = Instant::now();
+            self.todos.ticks.retain(|_, tick| tick.running(now));
+            if self.todos.ticks.is_empty() {
+                self.todos.stamp = None;
+            }
+            c.notify();
+        }
         if self
             .todos
             .flash
@@ -1304,8 +1393,14 @@ impl MyNoteApp {
         } else {
             "没有匹配的待办".into()
         };
+        let track = helpers::ChoiceTrack {
+            color: Some(t::list_selected()),
+            #[cfg(all(test, windows))]
+            probe: Some(self.todos.row_probe.clone()),
+            ..Default::default()
+        };
         let rows = (start..end)
-            .map(|idx| self.todo_row(idx, c))
+            .map(|idx| self.todo_row(idx, &track, c))
             .collect::<Vec<_>>();
         v_flex()
             .flex_1()
@@ -1389,9 +1484,17 @@ impl MyNoteApp {
                             .pr(px(SCROLL_GUTTER))
                             .track_scroll(scroll)
                             .overflow_y_scroll()
-                            .child(div().h(px(start as f32 * ROW)).flex_shrink_0())
-                            .children(rows)
-                            .child(div().h(px((count - end) as f32 * ROW)).flex_shrink_0())
+                            .child(
+                                v_flex()
+                                    .relative()
+                                    .id(("task-highlight", filter))
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .child(track)
+                                    .child(div().h(px(start as f32 * ROW)).flex_shrink_0())
+                                    .children(rows)
+                                    .child(div().h(px((count - end) as f32 * ROW)).flex_shrink_0()),
+                            )
                             .when(count == 0, |e| {
                                 e.child(
                                     div()
@@ -1471,7 +1574,12 @@ impl MyNoteApp {
                 )
             })
     }
-    fn todo_row(&self, idx: usize, c: &mut Context<Self>) -> AnyElement {
+    fn todo_row(
+        &self,
+        idx: usize,
+        track: &helpers::ChoiceTrack,
+        c: &mut Context<Self>,
+    ) -> AnyElement {
         let row = &self.todos.rows[idx];
         let picked = self.batch.ids.contains(&row.key);
         let multi = self.batch.enabled;
@@ -1486,7 +1594,9 @@ impl MyNoteApp {
         let check = row.clone();
         let key: SharedString = format!("todo-{}", row.key).into();
         let done = row.done;
+        let ink = self.todos.ink(row);
         h_flex()
+            .relative()
             .id(key)
             .w_full()
             .h(px(ROW))
@@ -1495,7 +1605,8 @@ impl MyNoteApp {
             .rounded(px(7.))
             .items_center()
             .flex_shrink_0()
-            .when(selected, |s| s.bg(t::list_selected()))
+            .when(selected && multi, |s| s.bg(t::list_selected()))
+            .when(selected && !multi, |s| s.child(track.mark()))
             .when(
                 self.todos
                     .flash
@@ -1528,64 +1639,29 @@ impl MyNoteApp {
             }))
             .when(multi, |s| s.child(self.pick_box(picked, idx)))
             .when(!multi, |s| {
-                let checkbox = h_flex()
-                    .id("task-check")
-                    .size(px(17.))
-                    .flex_shrink_0()
-                    .justify_center()
-                    .items_center()
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(if done { t::amber() } else { t::fg3() })
-                    .text_color(t::amber())
-                    .text_size(px(14.))
-                    .hover(|s| s.border_color(t::amber()))
-                    .when(done, |s| s.bg(t::amber_bg()).child("✓"))
-                    .on_click(c.listener(move |a, _, w, c| {
-                        c.stop_propagation();
-                        a.on_tasks(
-                            if done { "取消完成" } else { "完成" },
-                            vec![check.clone()],
-                            w,
-                            c,
-                        )
-                    }));
-                // Only the toggled box fades. Never animate dimensions or reposition
-                // recycled list rows while the asynchronous save is completing.
-                if self
-                    .todos
-                    .tick
-                    .as_ref()
-                    .is_some_and(|(key, at)| key == &row.key && at.elapsed().as_millis() < 140)
-                {
-                    s.child(checkbox.with_animation(
-                        ("tick", done as usize),
-                        Animation::new(Duration::from_millis(140)).with_easing(ease_out_cubic),
-                        |e, d| e.opacity(0.65 + 0.35 * d),
-                    ))
-                } else {
-                    s.child(checkbox)
-                }
+                s.child(ink.checkbox().on_click(c.listener(move |a, _, w, c| {
+                    c.stop_propagation();
+                    a.on_tasks(
+                        if done { "取消完成" } else { "完成" },
+                        vec![check.clone()],
+                        w,
+                        c,
+                    )
+                })))
             })
             .child(
                 v_flex()
                     .min_w(px(0.))
                     .flex_1()
                     .gap(px(5.))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(13.))
-                            .text_color(if done {
-                                t::fg3()
-                            } else if selected {
-                                t::list_selected_text()
-                            } else {
-                                t::fg()
-                            })
-                            .when(done, |s| s.line_through())
-                            .child(row.text.clone()),
-                    )
+                    .child(ink.title(
+                        &row.text,
+                        if selected {
+                            t::list_selected_text()
+                        } else {
+                            t::fg()
+                        },
+                    ))
                     .child(
                         div()
                             .truncate()
@@ -1610,6 +1686,17 @@ impl MyNoteApp {
                         text.into_any_element()
                     }),
             )
+            .when(
+                !multi && self.workspace.todo.desktop.pins.contains(&row.pin()),
+                |r| {
+                    use gpui_component::Sizable as _;
+                    r.child(
+                        gpui_component::Icon::new(gpui_kit_assets::IconName::Pin)
+                            .xsmall()
+                            .text_color(t::amber()),
+                    )
+                },
+            )
             .into_any_element()
     }
     pub(super) fn todo_menu(&self, w: &Window, c: &mut Context<Self>) -> Option<AnyElement> {
@@ -1617,7 +1704,7 @@ impl MyNoteApp {
             return None;
         };
         let toggle = if row.done { "取消完成" } else { "完成" };
-        let labels = if self.batch.enabled {
+        let mut labels = if self.batch.enabled {
             vec!["完成", "取消完成", "改期", "编辑", "删除"]
         } else if row.item.is_some() {
             vec![
@@ -1632,6 +1719,36 @@ impl MyNoteApp {
         } else {
             vec!["编辑", toggle, "忽略此笔记的待办", "多选", "删除"]
         };
+        let pins = &self.workspace.todo.desktop.pins;
+        let mut actions = Vec::new();
+        if self.batch.enabled {
+            let pinned: HashSet<_> = pins.iter().collect();
+            let mut any = false;
+            let mut all = true;
+            for r in self
+                .todos
+                .rows
+                .iter()
+                .filter(|r| self.batch.ids.contains(&r.key))
+            {
+                let on = pinned.contains(&r.pin());
+                any |= on;
+                all &= on;
+            }
+            if !all {
+                actions.push("钉到桌面")
+            }
+            if any {
+                actions.push("从桌面移除")
+            }
+        } else {
+            actions.push(if pins.contains(&row.pin()) {
+                "从桌面移除"
+            } else {
+                "钉到桌面"
+            });
+        }
+        labels.splice(2..2, actions);
         let width = px(labels
             .iter()
             .map(|t| {
@@ -1725,6 +1842,8 @@ impl MyNoteApp {
                                         "取消完成" => I::Circle,
                                         "移至今天" => I::Calendar,
                                         "移至明天" => I::ArrowRight,
+                                        "钉到桌面" => I::Pin,
+                                        "从桌面移除" => I::PinOff,
                                         "多选" => I::SquareCheck,
                                         "忽略此笔记的待办" => I::EyeOff,
                                         "删除" => I::X,
@@ -1732,7 +1851,9 @@ impl MyNoteApp {
                                     })
                                     .xsmall()
                                     .text_color(
-                                        if label == "删除" {
+                                        if label == "钉到桌面" {
+                                            t::amber()
+                                        } else if label == "删除" {
                                             t::red()
                                         } else {
                                             t::fg2()

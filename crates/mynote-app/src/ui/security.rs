@@ -446,6 +446,7 @@ impl MyNoteApp {
             return;
         }
         self.checkpoint_workspace(true, cx);
+        self.close_todo_card(cx);
         self.session = std::sync::Arc::new(());
         self.catalog_job = None;
         self.refresh_job = None;
@@ -558,6 +559,7 @@ impl MyNoteApp {
                                 cx,
                             );
                             let quitting = self.guard.quitting.take();
+                            self.close_todo_card(cx);
                             *self = Self::new(self.backend.clone(), window, cx);
                             self.guard.quitting = quitting;
                             self.guard.locked = self.backend.vault.read().unwrap().locked();

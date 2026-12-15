@@ -315,6 +315,25 @@ impl MyNoteApp {
                         "待办事项".to_owned()
                     }),
             )
+            .when(self.view == "tasks", |r| {
+                use gpui_component::Sizable as _;
+                r.child(
+                    div()
+                        .id("desktop-todos")
+                        .p(px(5.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t::bg4()))
+                        .child(gpui_component::Icon::new(gpui_kit_assets::IconName::Pin).small())
+                        .on_click(cx.listener(move |a, _, w, c| {
+                            if active {
+                                a.todo_action("钉到桌面", w, c)
+                            } else {
+                                a.show_todo_card(w, c)
+                            }
+                        })),
+                )
+            })
             .when(!active, |r| {
                 r.child(
                     div()
