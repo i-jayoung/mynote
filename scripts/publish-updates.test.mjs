@@ -1,10 +1,26 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, createPublicKey, verify } from "node:crypto";
-import { prepare, publicKey, publish, pruneKeys, verifyLive } from "./publish-updates.mjs";
+import { download, prepare, publicKey, publish, pruneKeys, verifyLive } from "./publish-updates.mjs";
 
 const {privateKey:key}=generateKeyPairSync("ed25519");
 const make=v=>prepare(v,"更新说明",file=>Buffer.from(file),key);
+
+test("a broken connection cannot prepend a partial package to the retry", () => {
+  let calls = 0;
+  const partial = Object.assign(new Error("short transfer"), {status:18, stdout:Buffer.from("ABCD")});
+  const bytes = download("example.zip", (_, args) => {
+    calls++;
+    if (args.includes("--retry")) return Buffer.from("ABCDABCDEFGH");
+    if (calls === 1) throw partial;
+    return Buffer.from("ABCDEFGH");
+  });
+  assert.equal(bytes.toString(), "ABCDEFGH");
+  assert.equal(calls, 2);
+  calls = 0;
+  assert.throws(() => download("example.zip", () => { calls++; throw partial; }), /short transfer/);
+  assert.equal(calls, 4);
+});
 
 test("four native installers and four portable ZIPs must all verify before rollout",()=>{
   const store=memoryStore();

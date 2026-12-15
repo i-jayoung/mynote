@@ -352,6 +352,7 @@ def main():
         tooling = {'README.md', 'docs/RELEASE.md', 'docs/ARCHITECTURE.md', 'Build-All.cmd', 'Publish-All.cmd',
                    '.github/workflows/build-daily.yml', 'Build-Daily.cmd',
                    'scripts/build_all.py', 'scripts/test_build_all.py', 'scripts/Release-Desktop.ps1',
+                   'scripts/publish-updates.mjs', 'scripts/publish-updates.test.mjs',
                    'scripts/Install-Windows.cmd', 'scripts/Install-Mac.command'}
         if not set(changed).issubset(tooling):
             if args.publish:

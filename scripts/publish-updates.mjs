@@ -123,12 +123,21 @@ function cfStore(work) {
   };
 }
 
-function download(path) {
-  return execFileSync("curl", [
-    "--disable", "--fail", "--silent", "--show-error", "--retry", "3",
-    "--retry-all-errors", "--connect-timeout", "15", "--max-time", "240",
+export function download(path, run = execFileSync) {
+  const args = [
+    "--disable", "--fail", "--silent", "--show-error",
+    "--connect-timeout", "15", "--max-time", "240",
     "https://mynote.demoo.org/v1/updates/" + path,
-  ], {windowsHide:true, maxBuffer:257*1024*1024});
+  ];
+  // curl cannot rewind stdout on retry. Start with an empty buffer for each
+  // request so a truncated response never prefixes the next complete one.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return run("curl", args, {windowsHide:true, maxBuffer:257*1024*1024});
+    } catch (error) {
+      if (attempt >= 4 || !error.status) throw error;
+    }
+  }
 }
 
 export function verifyLive(version, pinned, read = download) {
