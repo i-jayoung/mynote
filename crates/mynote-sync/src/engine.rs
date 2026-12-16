@@ -171,6 +171,31 @@ fn content_tag(tree: &Tree, path: &str, k: &KeyManager) -> String {
     }
     k.fingerprint(summary.as_bytes())
 }
+/// Commit through the ordinary encrypted change log. Duplicate imports share one op ID.
+pub fn capture_operation(
+    k: &KeyManager,
+    env: &mynote_core::key_manager::capture::Envelope,
+) -> Result<(SyncOperation, Vec<u8>)> {
+    let (path, md) = env.markdown(k)?;
+    let mut entry = Entry {
+        path,
+        data: Some(md.into_bytes()),
+    };
+    let mut op = SyncOperation {
+        object: entry.oid(k, false)?,
+        op: env.id.clone(),
+        base: 0,
+        deleted: false,
+        digest: String::new(),
+        key_version: k.header.version,
+        device: String::new(),
+        seq: 0,
+    };
+    let data = k.seal("sync", &aad(&op), &entry.pack())?;
+    op.digest = digest(&data);
+    Ok((op, data))
+}
+
 fn aad(o: &SyncOperation) -> String {
     format!("{}/{}/{}/{}", o.object, o.op, o.base, o.deleted)
 }

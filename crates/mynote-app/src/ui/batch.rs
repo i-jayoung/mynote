@@ -291,30 +291,15 @@ impl MyNoteApp {
         }
         self.open_context_menu(ContextMenuKind::Batch, position, cx)
     }
-    pub(super) fn selection_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn selection_actions(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let active = self.batch.enabled;
         h_flex()
-            .h(px(28.))
+            .flex_shrink_0()
             .items_center()
             .gap(px(10.))
             .text_size(px(12.))
+            .line_height(px(18.))
             .text_color(t::amber())
-            .child(
-                div()
-                    .flex_1()
-                    .text_size(px(15.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(t::fg())
-                    .child(if active {
-                        format!(
-                            "已选 {} {}",
-                            self.batch.ids.len(),
-                            if self.view == "tasks" { "项" } else { "篇" }
-                        )
-                    } else {
-                        "待办事项".to_owned()
-                    }),
-            )
             .when(self.view == "tasks", |r| {
                 use gpui_component::Sizable as _;
                 r.child(
@@ -338,8 +323,9 @@ impl MyNoteApp {
                 r.child(
                     div()
                         .id("new-todo")
+                        .cursor_pointer()
                         .px(px(7.))
-                        .py(px(5.))
+                        .py(px(3.))
                         .rounded(px(7.))
                         .bg(t::amber_bg())
                         .hover(|s| s.bg(t::amber_bg_hover()))
@@ -364,15 +350,11 @@ impl MyNoteApp {
                         .text_color(t::fg2())
                         .on_click(cx.listener(|a, _, _, c| {
                             a.batch = Default::default();
+                            a.todos.stamp = None;
                             c.notify()
                         })),
                 )
             })
-            .with_animation(
-                ("multi-header", active as usize),
-                Animation::new(Duration::from_millis(160)),
-                |r, d| r.opacity(0.45 + 0.55 * d),
-            )
     }
     pub(super) fn pick_box(&self, checked: bool, idx: usize) -> impl IntoElement + use<> {
         h_flex()

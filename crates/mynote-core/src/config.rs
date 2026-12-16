@@ -737,6 +737,13 @@ pub struct AppConfig {
     pub api_opt_in: bool,
     pub api_port: u16,
     pub api_token: String,
+    /// Derived only after an authenticated account sync. Never serialize this capability.
+    #[serde(skip)]
+    pub cloud_writer: String,
+    #[serde(default)]
+    pub local_desktop: Option<(ShortcutConfig, Vec<DesktopCardState>, u32)>,
+    #[serde(default)]
+    pub protected_order: String,
     #[serde(default)]
     pub shortcuts: ShortcutConfig,
     #[serde(default)]
@@ -786,6 +793,9 @@ impl Default for AppConfig {
             api_opt_in: false,
             api_port: 7878,
             api_token: generate_token(),
+            cloud_writer: String::new(),
+            local_desktop: None,
+            protected_order: String::new(),
             shortcuts: ShortcutConfig::default(),
             folder_order: Vec::new(),
             backup: BackupConfig::default(),
@@ -827,6 +837,15 @@ fn default_idle() -> u32 {
     5
 }
 impl AppConfig {
+    pub fn local_api(&self) -> bool {
+        self.api_enabled && self.local_path.is_none()
+    }
+    pub fn window_path(&self) -> PathBuf {
+        if self.local_path.is_some() {
+            return self.vault_path.join("window.json");
+        }
+        config_file_path().with_file_name("window.json")
+    }
     fn secrets(&mut self, writing: bool) -> Result<bool> {
         use sha2::{Digest, Sha256};
         static REFS: std::sync::LazyLock<
@@ -834,7 +853,7 @@ impl AppConfig {
         > = std::sync::LazyLock::new(Default::default);
         let mut refs = REFS.lock().unwrap_or_else(|e| e.into_inner());
         let mut changed = false;
-        let mut fields = vec![&mut self.api_token];
+        let mut fields = vec![&mut self.api_token, &mut self.protected_order];
         for c in self.profiles.values_mut().chain([&mut self.backup]) {
             fields.extend([
                 &mut c.webdav.password,
@@ -880,7 +899,12 @@ impl AppConfig {
                 .with_context(|| format!("Failed to parse config: {}", path.display()))?;
             cfg.enforce_api_preference();
             cfg.shortcuts.normalize_all();
-            if cfg.secrets(false)? {
+            let migrated = cfg.secrets(false)?;
+            if !cfg.protected_order.is_empty() {
+                (cfg.folder_order, cfg.local_order) = serde_json::from_str(&cfg.protected_order)?;
+                cfg.protected_order.clear();
+            }
+            if migrated {
                 cfg.save()?;
             }
             Ok(cfg)
@@ -897,8 +921,13 @@ impl AppConfig {
             fs::create_dir_all(parent)?;
         }
         let mut redacted = self.clone();
-        if redacted.secure {
+        if redacted.secure
+            && (!redacted.folder_order.is_empty() || !redacted.local_order.is_empty())
+        {
+            redacted.protected_order =
+                serde_json::to_string(&(&redacted.folder_order, &redacted.local_order))?;
             redacted.folder_order.clear();
+            redacted.local_order.clear();
         }
         redacted.secrets(true)?;
         let raw = serde_json::to_string_pretty(&redacted)?;

@@ -148,6 +148,46 @@ impl MyNoteApp {
             c,
         )
     }
+    // Moving across a gap must leave time to reach the child. A row or a deeper
+    // panel cancels this timer on entry, including when the menu opens leftward.
+    pub(super) fn leave_branches(&mut self, depth: usize, w: &mut Window, c: &mut Context<Self>) {
+        if self
+            .cascade
+            .hover
+            .as_ref()
+            .is_some_and(|p| p.depth == depth && p.branch.is_none() && p.rect == Bounds::default())
+        {
+            return;
+        }
+        self.cascade.hover = None;
+        if self.cascade.path.len() <= depth {
+            return;
+        }
+        let seq = self.context_menu_seq;
+        let task = c.spawn_in(w, async move |weak, c| {
+            c.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
+            let _ = weak.update_in(c, |a, _, c| {
+                if a.context_menu.as_ref().map(|m| m.seq) == Some(seq) {
+                    a.cascade.hover = None;
+                    a.cascade.keyboard = None;
+                    a.cascade.path.truncate(depth);
+                    c.notify();
+                }
+            });
+        });
+        self.cascade.hover = Some(PendingHover {
+            depth,
+            branch: None,
+            rect: Bounds::default(),
+            _task: task,
+        });
+    }
+    #[cfg(all(test, windows))]
+    pub(super) fn open_depth(&self) -> usize {
+        self.cascade.path.len()
+    }
     fn arm_branch(
         &mut self,
         depth: usize,
@@ -162,10 +202,11 @@ impl MyNoteApp {
         }) {
             return;
         }
-        self.cascade.hover = None;
         if self.cascade.path.get(depth).map(|(b, _)| b) == next.as_ref() {
+            self.leave_branches(depth + 1, w, c);
             return;
         }
+        self.cascade.hover = None;
         let seq = self.context_menu_seq;
         self.cascade.keyboard = None;
         let delay = if self.cascade.path.len() > depth {
@@ -225,6 +266,7 @@ impl MyNoteApp {
             // Enter covers layout changes under a stationary pointer. Motion also
             // recovers a cancelled hover without making the user exit the row.
             .on_mouse_move(c.listener(move |a, _, w, c| {
+                c.stop_propagation();
                 a.arm_branch(depth, motion_branch.clone(), motion_rect.get(), w, c)
             }))
             .on_hover(c.listener(move |a, over: &bool, w, c| {
@@ -626,6 +668,10 @@ impl MyNoteApp {
                     .border_1()
                     .border_color(t::line2())
                     .shadow_lg()
+                    .on_mouse_move(c.listener(move |a, _, w, c| {
+                        c.stop_propagation();
+                        a.leave_branches(d + 1, w, c);
+                    }))
                     .on_any_mouse_down(|_, _, c| c.stop_propagation())
                     .on_scroll(|_, _, c| c.stop_propagation())
                     .child(child)

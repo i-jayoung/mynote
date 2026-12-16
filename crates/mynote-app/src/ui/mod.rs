@@ -2269,7 +2269,12 @@ impl MyNoteApp {
     }
 
     fn matching_notes(&self, cx: &App) -> Vec<&NoteSummary> {
-        let q = self.search_input.read(cx).value().trim().to_lowercase();
+        // Sidebar selection runs before the first draw clears the shared task filter.
+        let q = if self.todos.active {
+            String::new()
+        } else {
+            self.search_input.read(cx).value().trim().to_lowercase()
+        };
         let v = self.view.as_str();
         if v == "recent" {
             return self.recent_notes(&q);

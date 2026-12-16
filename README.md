@@ -10,16 +10,16 @@ MyNote 是一款面向 Windows 和 macOS 的原生 Markdown 笔记应用。选�
 
 ## 下载与安装
 
-**桌面版 v0.5.8**　[GitHub Release 与 SHA-256 校验文件](https://github.com/i-jayoung/mynote/releases/tag/v0.5.8) · [查看最新公开版本](https://github.com/i-jayoung/mynote/releases/latest)
+**桌面版 v0.6.0**　[GitHub Release 与 SHA-256 校验文件](https://github.com/i-jayoung/mynote/releases/tag/v0.6.0) · [查看最新公开版本](https://github.com/i-jayoung/mynote/releases/latest)
 
 已安装 v0.3.10 或更高版本时，打开 **设置 → 关于与更新 → 检查更新** 即可。首次安装按设备选择一行。
 
 | 设备 | 安装版 | 便携版 |
 | --- | --- | --- |
-| **Windows x64**（Intel / AMD 64 位） | [下载 EXE](https://mynote.demoo.org/v1/updates/0.5.8/MyNote-0.5.8-windows-x64-Setup.exe) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.5.8/MyNote-0.5.8-windows-x64-portable.zip) |
-| **Windows ARM64** | [下载 EXE](https://mynote.demoo.org/v1/updates/0.5.8/MyNote-0.5.8-windows-arm64-Setup.exe) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.5.8/MyNote-0.5.8-windows-arm64-portable.zip) |
-| **macOS Apple Silicon**（M 系列） | [下载 PKG](https://mynote.demoo.org/v1/updates/0.5.8/MyNote-0.5.8-macos-arm64.pkg) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.5.8/MyNote-0.5.8-macos-arm64-portable.zip) |
-| **macOS Intel**（x86_64） | [下载 PKG](https://mynote.demoo.org/v1/updates/0.5.8/MyNote-0.5.8-macos-x86_64.pkg) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.5.8/MyNote-0.5.8-macos-x86_64-portable.zip) |
+| **Windows x64**（Intel / AMD 64 位） | [下载 EXE](https://mynote.demoo.org/v1/updates/0.6.0/MyNote-0.6.0-windows-x64-Setup.exe) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.6.0/MyNote-0.6.0-windows-x64-portable.zip) |
+| **Windows ARM64** | [下载 EXE](https://mynote.demoo.org/v1/updates/0.6.0/MyNote-0.6.0-windows-arm64-Setup.exe) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.6.0/MyNote-0.6.0-windows-arm64-portable.zip) |
+| **macOS Apple Silicon**（M 系列） | [下载 PKG](https://mynote.demoo.org/v1/updates/0.6.0/MyNote-0.6.0-macos-arm64.pkg) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.6.0/MyNote-0.6.0-macos-arm64-portable.zip) |
+| **macOS Intel**（x86_64） | [下载 PKG](https://mynote.demoo.org/v1/updates/0.6.0/MyNote-0.6.0-macos-x86_64.pkg) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.6.0/MyNote-0.6.0-macos-x86_64-portable.zip) |
 
 - **Windows** 运行 `Setup.exe`。多数 Intel 和 AMD 电脑请选择 x64。
 - **macOS** 在「关于本机」查看芯片，M 系列选择 Apple Silicon，运行 `.pkg` 安装。
@@ -63,7 +63,7 @@ MyNote 是一款面向 Windows 和 macOS 的原生 Markdown 笔记应用。选�
 - **本地库** 直接使用你选择的目录。普通 Markdown 和附件可被具有文件权限的程序读取。本机历史、草稿和工作区按库保存。
 - **加密云空间** 登录后切换到独立的账号空间。请先确认当前空间，再导入内容。同步会传播修改和删除，建议另外保留可恢复的备份。
 - **备份** 可选本地目录、WebDAV、S3、GitHub、Gitee 等。普通库 ZIP 内的普通笔记和附件是明文，安全库使用加密快照。详见[安全与恢复](docs/SECURITY.md)。
-- **AI 与自动化** 桌面包内含 `mynote-mcp`。在「设置 → AI 与 MCP」为每个客户端授权，确认目录范围。创建和追加可直接写入，覆盖正文或修改笔记属性需要在桌面端审阅。HTTP API 默认关闭。[查看配置示例](docs/API_AND_MCP.md)
+- **AI 与自动化**　登录后可在「设置 → 云端 API」复制投递密钥，或从「AI 与 MCP」复制云端配置。调用端加密，桌面端关闭也可新增笔记。退出后恢复独立的本地 API 设置和本地笔记。本地 HTTP 默认关闭。[查看配置示例](docs/API_AND_MCP.md)
 
 ## 从源码运行
 

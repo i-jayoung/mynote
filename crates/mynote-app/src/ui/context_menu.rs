@@ -926,7 +926,10 @@ impl MyNoteApp {
                                 this.close_context_menu(cx);
                             }))
                             .on_scroll(|_, _, cx| cx.stop_propagation())
-                            .on_mouse_move(|_, _, cx| cx.stop_propagation())
+                            .on_mouse_move(cx.listener(|a, _, w, c| {
+                                c.stop_propagation();
+                                a.leave_branches(0, w, c);
+                            }))
                     })
                     .child(
                         v_flex()
@@ -948,6 +951,10 @@ impl MyNoteApp {
                                 s.occlude()
                                     .cursor_default()
                                     .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                                    .on_mouse_move(cx.listener(|a, _, w, c| {
+                                        c.stop_propagation();
+                                        a.leave_branches(0, w, c)
+                                    }))
                                     .on_scroll(|_, _, cx| cx.stop_propagation())
                             })
                             .children(rows)

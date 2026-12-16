@@ -1,6 +1,23 @@
-# MyNote 本地 HTTP API、MCP 与 AI Skill 文档
+# MyNote 云端与本地 API、MCP 与 AI Skill 文档
 
 四种架构均自带同架构 MCP。Windows 位于主程序旁的 `mynote-mcp.exe`；Mac 位于 `MyNote.app/Contents/MacOS/mynote-mcp`。安装版和便携版使用相同协议。移动免安装目录或切换架构后，请检查客户端启动路径，在设置中重新生成配置。不要将令牌打进分发包。
+
+## 登录账号后使用云端投递
+
+登录并同步成功后，本地回环监听停止，云端接收新增笔记，无需启动桌面程序。云端凭据仅能投递，无法读取已有内容或调用本地工具。原本的本地 Stdio 授权仍只指向原本地库。需要云端写入的调用方请更换配置。
+
+1. 在 **设置 → AI 与 MCP** 复制云端配置，替换旧配置后重启 MCP 客户端。新配置运行 `mynote-mcp --cloud`，用环境变量 `MYNOTE_CLOUD_KEY` 接收投递密钥，只提供 `create_note`。请保护含密钥的客户端配置。
+2. 命令行和 Skill 也可使用 **设置 → 云端 API → 复制投递密钥**，在可信调用端通过密钥管理器设置同名环境变量。向 `mynote-mcp --capture` 的标准输入写入一条 UTF-8 JSON。标题、正文至少填一项，文件夹可省略。示例输入如下。
+
+```json
+{"title":"周报","body":"- [ ] 整理资料","tags":["项目"],"pinned":false}
+```
+
+返回 `queued` 表示密文进入队列，桌面端解锁并同步后才出现在笔记库。暂停同步期间仍可投递。请求超时后先核对，重新调用命令会生成新编号。单条加密前数据最多 512 KiB，每个空间每分钟最多 60 次投递，最多积压 500 条。密钥泄露时在设置中重置并更新全部调用端。退出桌面账号不会撤销已发出的投递密钥。
+
+自建调用方建议直接使用随包命令，或使用 Rust 的 `mynote_core::key_manager::capture::Writer`。向 `https://mynote.demoo.org/v1/notes` 发出的 POST 只携带 `writer.bearer()` 派生的 Bearer 和 `writer.encrypt(input)` 生成的 JSON 密文信封。不要上传导出的密钥或明文。重试同一信封可去重。协议细节见[同步协议](SYNC_PROTOCOL.md)。
+
+## 未登录的本地模式
 
 MyNote 提供三种自动化与 AI 接入方式，访问当前已授权的本地笔记库。安全库锁定时返回 HTTP 423 或 VAULT_LOCKED，解锁后沿用原有授权。独立 MCP 对安全库使用桌面端的回环接口，需同时启动桌面应用并启用 API。
 

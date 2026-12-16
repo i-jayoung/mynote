@@ -1,6 +1,7 @@
 use mynote_core::Note;
 use mynote_core::knowledge::Document;
 pub(super) use mynote_core::knowledge::locate;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use super::workspace::Workspace;
@@ -141,8 +142,24 @@ impl StartupCatalog {
 }
 
 #[derive(Default)]
+struct IndexedNote {
+    metadata: String,
+    body: String,
+    note: Option<std::sync::Arc<Note>>,
+    // A redraw with the same filter only needs to look up the previous result.
+    last_match: Cell<Option<(u64, bool)>>,
+}
+
+#[derive(Default)]
+struct Query {
+    text: String,
+    generation: u64,
+}
+
+#[derive(Default)]
 pub(super) struct Index {
-    documents: HashMap<String, (String, String, Option<std::sync::Arc<Note>>)>,
+    documents: HashMap<String, IndexedNote>,
+    query: RefCell<Query>,
     pub revision: u64,
     pending: usize,
     due: std::collections::BTreeMap<chrono::NaiveDate, usize>,
@@ -155,11 +172,11 @@ impl Index {
     pub fn add_metadata(&mut self, note: &mynote_core::NoteSummary) {
         self.documents.insert(
             note.id.clone(),
-            (
-                format!("{}\n{}\n{}", note.title, note.folder, note.tags.join(" ")).to_lowercase(),
-                String::new(),
-                None,
-            ),
+            IndexedNote {
+                metadata: format!("{}\n{}\n{}", note.title, note.folder, note.tags.join(" "))
+                    .to_lowercase(),
+                ..Default::default()
+            },
         );
     }
 
@@ -205,21 +222,25 @@ impl Index {
         self.knowledge.insert(note.id.clone(), doc);
         self.documents.insert(
             note.id.clone(),
-            (
-                format!("{}\n{}\n{}", note.title, note.folder, note.tags.join(" ")).to_lowercase(),
-                if note.encrypted {
+            IndexedNote {
+                metadata: format!("{}\n{}\n{}", note.title, note.folder, note.tags.join(" "))
+                    .to_lowercase(),
+                body: if note.encrypted {
                     String::new()
                 } else {
                     note.body.to_lowercase()
                 },
-                (!note.encrypted).then(|| std::sync::Arc::new(note.clone())),
-            ),
+                note: (!note.encrypted).then(|| std::sync::Arc::new(note.clone())),
+                ..Default::default()
+            },
         );
     }
 
     pub fn transfer(&mut self, id: &str, previous: &mut Self) {
         self.track_dates(id, previous.pending_dates.remove(id).unwrap_or_default());
         if let Some(data) = previous.documents.remove(id) {
+            // Query generations are local to each catalog.
+            data.last_match.set(None);
             self.documents.insert(id.into(), data);
         }
         if let Some(data) = previous.knowledge.remove(id) {
@@ -228,7 +249,7 @@ impl Index {
     }
 
     pub fn cached(&self, id: &str) -> Option<&Note> {
-        self.documents.get(id)?.2.as_deref()
+        self.documents.get(id)?.note.as_deref()
     }
     pub fn same_body(&self, left: &str, right: &str) -> bool {
         self.cached(left)
@@ -239,11 +260,30 @@ impl Index {
     }
 
     pub fn matches(&self, id: &str, query: &str) -> bool {
-        query.is_empty()
-            || self
-                .documents
-                .get(id)
-                .is_some_and(|(metadata, body, _)| metadata.contains(query) || body.contains(query))
+        if query.is_empty() {
+            return true;
+        }
+        let Some(doc) = self.documents.get(id) else {
+            return false;
+        };
+        // Don't retain or compare a large paste on every row.
+        let scan = || doc.metadata.contains(query) || doc.body.contains(query);
+        if query.len() > 256 {
+            return scan();
+        }
+        let mut current = self.query.borrow_mut();
+        if current.text != query {
+            current.text = query.to_owned();
+            current.generation += 1;
+        }
+        if let Some((generation, matched)) = doc.last_match.get()
+            && generation == current.generation
+        {
+            return matched;
+        }
+        let matched = scan();
+        doc.last_match.set(Some((current.generation, matched)));
+        matched
     }
 
     pub fn snippet(&self, id: &str, query: &str) -> Option<String> {
@@ -294,7 +334,22 @@ mod tests {
         measure("SQLite metadata", || {
             assert_eq!(reopened.cached_catalog().unwrap().len(), 10_000)
         });
-        measure("body contains", || {
+        let mut query = "parse_9853(";
+        measure("body contains (new query)", || {
+            query = if query == "parse_9853(" {
+                "parse_3285("
+            } else {
+                "parse_9853("
+            };
+            assert_eq!(
+                notes
+                    .iter()
+                    .filter(|note| index.matches(&note.id, query))
+                    .count(),
+                1
+            )
+        });
+        measure("body contains (same query)", || {
             assert_eq!(
                 notes
                     .iter()
@@ -306,6 +361,30 @@ mod tests {
         measure("single file read", || {
             assert_eq!(reopened.get_note(&target).unwrap().id, target)
         });
+        Ok(())
+    }
+
+    #[test]
+    fn matches_refresh_after_edits_and_catalog_transfer() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let vault = mynote_core::Vault::open(folder.path().into())?;
+        let mut note = vault.create_note(mynote_core::CreateNoteInput {
+            body: Some("第一版".into()),
+            ..Default::default()
+        })?;
+        let mut old = Index::default();
+        let mut fresh = Index::default();
+        old.update(&note);
+        fresh.update(&note);
+        assert!(old.matches(&note.id, "第一版"));
+        assert!(!fresh.matches(&note.id, "第二版"));
+        fresh.transfer(&note.id, &mut old);
+        assert!(!fresh.matches(&note.id, "第二版"));
+        note.body = "第二版".into();
+        fresh.update(&note);
+        assert!(fresh.matches(&note.id, "第二版"));
+        assert!(!fresh.matches(&note.id, "第一版"));
+        assert!(fresh.matches(&note.id, ""));
         Ok(())
     }
 

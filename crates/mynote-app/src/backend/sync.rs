@@ -1,5 +1,7 @@
+mod desktop;
 use super::AppBackend;
 use anyhow::{Context, Result, ensure};
+use desktop::Desktop;
 use mynote_core::credentials;
 use mynote_core::{
     AppConfig, Vault, VaultEvent, config_file_path,
@@ -17,6 +19,18 @@ pub const SERVICE: &str = "https://mynote.demoo.org";
 /// Sessions and cache paths are scoped to exactly one origin. Never forward a session
 /// or automatically upload an existing local directory to a different service.
 pub(super) fn select_service(c: &mut AppConfig) -> bool {
+    if c.local_path.is_some() && c.local_desktop.is_none() {
+        // Older releases shared these preferences with the local vault.
+        c.local_desktop = Some((
+            std::mem::take(&mut c.shortcuts),
+            std::mem::take(&mut c.desktop_cards),
+            c.lock_minutes,
+        ));
+        c.lock_minutes = 5;
+        if c.server == SERVICE {
+            return true;
+        }
+    }
     if c.server == SERVICE {
         return false;
     }
@@ -61,6 +75,12 @@ pub(super) fn return_local(c: &mut AppConfig) {
     c.vault_path = c.local_path.take().unwrap();
     c.secure = secure_vault::is_secure(&c.vault_path);
     c.folder_order = std::mem::take(&mut c.local_order);
+    c.cloud_writer.clear();
+    if let Some((keys, cards, idle)) = c.local_desktop.take() {
+        c.shortcuts = keys;
+        c.desktop_cards = cards;
+        c.lock_minutes = idle;
+    }
     c.backup = c.profiles.get(&c.vault_path).cloned().unwrap_or_default();
     c.encrypted_backup = !c.secure && c.vault_path.join(".mynote/sync.json").exists();
     c.username.clear();
@@ -78,6 +98,7 @@ pub enum Command {
     Devices,
     Revoke(String),
     Sync(bool),
+    RotateWriter,
     Pause,
     Acknowledge,
     Switch,
@@ -119,6 +140,12 @@ impl AppBackend {
         Ok(())
     }
     pub fn vault_signal(&self, kind: &str) {
+        if kind == "vault_changed" {
+            let cfg = self.config.read().unwrap();
+            if let Some(tx) = self.api_port_tx.lock().unwrap().as_ref() {
+                let _ = tx.send(if cfg.local_api() { cfg.api_port } else { 0 });
+            }
+        }
         self.emit_event(VaultEvent {
             kind: kind.into(),
             note_id: None,
@@ -209,7 +236,7 @@ impl AppBackend {
                 self.set_transition_stage("正在初始化加密云端空间…");
                 let id = k.header.id.clone();
                 let cache = cache_root(&c.server, &f.user, &id)?;
-                let prepare = || -> Result<Vault> {
+                let prepare = || -> Result<(Vault, Option<Desktop>)> {
                     if c.local_path.is_some() {
                         ensure!(cache == *path, "账号空间已变更，已保留旧缓存");
                     }
@@ -224,9 +251,14 @@ impl AppBackend {
                     let next = Vault::open_cache(&cache, k)?;
                     credentials::store(&format!("cache-{id}"), secret.as_bytes())?;
                     cl.persist()?;
-                    Ok(next)
+                    let desktop = if c.local_path.is_none() {
+                        Desktop::prepare(&next, &CloudVault::connect(&c.server, &id)?)?
+                    } else {
+                        None
+                    };
+                    Ok((next, desktop))
                 };
-                let next = match prepare() {
+                let (next, desktop) = match prepare() {
                     Ok(v) => v,
                     Err(e) => {
                         self.set_transition_stage("");
@@ -241,6 +273,15 @@ impl AppBackend {
                         cfg.profiles.insert(path.clone(), cfg.backup.clone());
                         cfg.local_path = Some(path.clone());
                         cfg.local_order = std::mem::take(&mut cfg.folder_order);
+                        cfg.local_desktop = Some((
+                            std::mem::take(&mut cfg.shortcuts),
+                            std::mem::take(&mut cfg.desktop_cards),
+                            cfg.lock_minutes,
+                        ));
+                        cfg.lock_minutes = 5;
+                        if let Some(profile) = desktop {
+                            profile.apply(cfg);
+                        }
                         cfg.backup = cfg.profiles.get(&cache).cloned().unwrap_or_default();
                     }
                     cfg.username = f.user;
@@ -306,6 +347,9 @@ impl AppBackend {
                                     && counts.conflicts == 0)
                             })()
                             .unwrap_or(false);
+                    if !clean {
+                        Desktop::retain(&c, &old)?;
+                    }
                     self.update_settings(return_local)?;
                     old.lock();
                     self.clear_unlocked_passwords();
@@ -503,7 +547,7 @@ impl AppBackend {
                     }
                 }
             }
-            Sync(_) | Acknowledge => {
+            Sync(_) | Acknowledge | RotateWriter => {
                 let id = linked.context("尚未连接云端库")?;
                 let base = config_file_path().parent().unwrap().join("sync");
                 fs::create_dir_all(&base)?;
@@ -538,6 +582,11 @@ impl AppBackend {
                         return Err(e);
                     }
                 };
+                let profile = if c.local_path.is_some() && !self.vault.read().unwrap().locked() {
+                    self.sync_desktop(&c, &remote, matches!(cmd, RotateWriter))
+                } else {
+                    Ok(())
+                };
                 let r = db.run_with_progress(
                     &self.vault,
                     path,
@@ -545,6 +594,7 @@ impl AppBackend {
                     matches!(cmd, Sync(true)),
                     progress,
                 )?;
+                profile?;
                 out.refresh = r.changed;
                 if c.local_path.is_none() && !self.vault.read().unwrap().locked() {
                     let h = remote
@@ -640,6 +690,9 @@ fn remove_cache(c: &AppConfig) -> Result<()> {
                         name.as_str(),
                         "index.enc"
                             | "vault.meta"
+                            | "desktop-base.enc"
+                            | "desktop-pending.enc"
+                            | "window.json"
                             | "state.sqlite"
                             | "state.sqlite-shm"
                             | "state.sqlite-wal"
@@ -722,6 +775,10 @@ fn desktop_switch() -> Result<()> {
     let local = tempfile::tempdir()?;
     let path = local.path().to_path_buf();
     let cfg = AppConfig {
+        api_enabled: true,
+        api_opt_in: true,
+        lock_minutes: 11,
+        folder_order: vec!["local".into()],
         server: url.into(),
         vault_path: path.clone(),
         ..Default::default()
@@ -756,12 +813,40 @@ fn desktop_switch() -> Result<()> {
     login(user)?;
     let sync = || backend.execute(Command::Sync(false), Form::default());
     sync()?;
+    assert!(!backend.config.read().unwrap().local_api());
+    assert!(backend.set_api_enabled(true).is_err());
+    assert!(backend.get_mcp_info().stdio_config_json.contains("--cloud"));
+    backend.update_settings(|c| {
+        assert_eq!(c.lock_minutes, 5);
+        assert!(c.folder_order.is_empty());
+        c.folder_order = vec!["account a".into()];
+        c.shortcuts.new_note = "ctrl-alt-m".into();
+        c.lock_minutes = 13;
+    })?;
+    let workspace = {
+        let v = backend.vault.read().unwrap();
+        let path = v.data_dir()?.join("workspace.enc");
+        fs::create_dir_all(path.parent().unwrap())?;
+        let ws = v.with_keys(|k| {
+            k.seal(
+                "desktop-workspace",
+                &k.header.id,
+                br#"{"widths":[221,308]}"#,
+            )
+        })?;
+        fs::write(&path, ws)?;
+        path
+    };
     let cache = backend.vault.read().unwrap().root().to_owned();
     let id = {
         let v = backend.vault.read().unwrap();
         assert!(v.list_notes(&SearchFilter::default())?.is_empty());
         let n = v.create_note(note("private note"))?;
         v.encrypt_note(&n.id, "note-password")?;
+        let mut draft = v.decrypt_note_content(&n.id, "note-password", false)?;
+        draft.encrypted = true;
+        draft.body = "unsaved fixture".into();
+        v.checkpoint_draft(&draft, Some("note-password"), "test")?;
         n.id
     };
     let c = backend.config.read().unwrap().clone();
@@ -786,8 +871,59 @@ fn desktop_switch() -> Result<()> {
         backend.vault.read().unwrap().get_note(&original.id)?.title,
         "local only"
     );
+    fs::remove_file(&workspace)?;
+    let history_path = workspace
+        .parent()
+        .unwrap()
+        .join("history")
+        .join(mynote_sync::protocol::digest(id.as_bytes()));
+    fs::remove_file(&history_path)?;
+    {
+        let local = backend.config.read().unwrap();
+        assert_eq!(local.folder_order, ["local"]);
+        assert!(local.local_api() && local.cloud_writer.is_empty());
+        assert_eq!(local.lock_minutes, 11);
+    }
+    use mynote_core::key_manager::capture::Writer;
+    let writer = Writer::parse(&c.cloud_writer)?;
+    let envelope = writer.encrypt(note("closed desktop"))?;
+    let http = reqwest::blocking::Client::new();
+    let send = |bearer: String| {
+        http.post(format!("{url}/v1/notes"))
+            .bearer_auth(bearer)
+            .json(&envelope)
+            .send()
+    };
+    assert_eq!(send("invalid".into())?.status(), 401);
+    let mut corrupt = writer.encrypt(note("unauthenticated"))?;
+    corrupt.id = mynote_core::key_manager::id();
+    assert!(
+        http.post(format!("{url}/v1/notes"))
+            .bearer_auth(writer.bearer())
+            .json(&corrupt)
+            .send()?
+            .status()
+            .is_success()
+    );
+    assert_eq!(
+        http.post(format!("{url}/v1/notes"))
+            .bearer_auth(writer.bearer())
+            .json(&note("plaintext"))
+            .send()?
+            .status(),
+        401
+    );
+    assert!(send(writer.bearer())?.status().is_success());
+    assert!(send(writer.bearer())?.status().is_success());
     login(other)?;
     sync()?;
+    let b = backend.config.read().unwrap().clone();
+    assert_ne!(b.cloud_writer, c.cloud_writer);
+    assert!(b.folder_order.is_empty());
+    assert_eq!(
+        send(Writer::parse(&b.cloud_writer)?.bearer())?.status(),
+        401
+    );
     assert!(
         backend
             .vault
@@ -801,6 +937,29 @@ fn desktop_switch() -> Result<()> {
     sync()?;
     {
         let v = backend.vault.read().unwrap();
+        let a = backend.config.read().unwrap();
+        assert_eq!(a.shortcuts.new_note, "ctrl-alt-m");
+        assert_eq!(a.folder_order, ["account a"]);
+        assert_eq!(a.lock_minutes, 13);
+        let bytes =
+            v.with_keys(|k| k.open("desktop-workspace", &k.header.id, &fs::read(&workspace)?))?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes)?["widths"][1],
+            308
+        );
+        assert_eq!(
+            v.get_note(&format!("capture-{}", envelope.id))?.title,
+            "closed desktop"
+        );
+        assert_eq!(
+            send(writer.bearer())?.json::<serde_json::Value>()?["status"],
+            "merged"
+        );
+        assert!(
+            v.revisions(&id, Some("note-password"))?
+                .iter()
+                .any(|r| r.body == "unsaved fixture")
+        );
         assert!(v.decrypt_note_content(&id, "wrong", false).is_err());
         assert!(
             v.decrypt_note_content(&id, "note-password", false)?
@@ -809,6 +968,8 @@ fn desktop_switch() -> Result<()> {
         );
         v.create_note(note("offline"))?;
     }
+    backend.execute(Command::RotateWriter, Form::default())?;
+    assert_eq!(send(writer.bearer())?.status(), 401);
     backend.execute(Command::Pause, Form::default())?;
     logout()?;
     assert!(cache.exists());
@@ -823,7 +984,7 @@ fn desktop_switch() -> Result<()> {
             .unwrap()
             .list_notes(&SearchFilter::default())?
             .len(),
-        2
+        3
     );
     let change = |old: &str| {
         backend.execute(

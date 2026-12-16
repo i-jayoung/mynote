@@ -440,6 +440,42 @@ impl CloudVault {
             id: id.into(),
         })
     }
+    pub fn desktop(&self) -> Result<V> {
+        self.client.get(&self.route("desktop"))
+    }
+    pub fn save_record(&self, data: &[u8]) -> Result<String> {
+        let h = digest(data);
+        self.put(&format!("objects/{h}"), data)?;
+        Ok(h)
+    }
+    pub fn save_desktop(&self, mut meta: V, bytes: &[u8]) -> Result<V> {
+        let h = self.save_record(bytes)?;
+        meta["profile"] = json!(h);
+        Ok(response(
+            self.client
+                .send(Method::PUT, &self.route("desktop"))
+                .json(&meta)
+                .send()?,
+        )?
+        .json()?)
+    }
+    pub fn promote(&self, op: &SyncOperation, data: &[u8]) -> Result<()> {
+        if let Err(e) = crate::Remote::commit(self, op, data)
+            && !is_conflict_error(&e)
+        {
+            return Err(e);
+        }
+        self.client.post(
+            &self.route("captured"),
+            json!({"id":op.op,"object":op.object}),
+        )?;
+        Ok(())
+    }
+    pub fn quarantine(&self, id: &str) -> Result<()> {
+        self.client
+            .post(&self.route("quarantine"), json!({"id":id}))?;
+        Ok(())
+    }
     fn route(&self, s: &str) -> String {
         format!("/vaults/{}/{s}", self.id)
     }

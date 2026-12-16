@@ -1,4 +1,5 @@
 use crate::protocol::*;
+mod desktop;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ed25519_dalek::{Signature, VerifyingKey};
 use opaque_ke::{
@@ -546,7 +547,16 @@ impl Coordinator {
         if len == 0 && matches!(method, Method::Put | Method::Post) {
             return reject(411);
         }
-        if len > if binary { 32 * 1024 * 1024 } else { 65536 } {
+        let capture = method == Method::Post && path == "/v1/notes";
+        if len
+            > if binary {
+                32 * 1024 * 1024
+            } else if capture {
+                704 * 1024
+            } else {
+                65536
+            }
+        {
             return reject(413);
         }
         let b: V = if !binary && matches!(method, Method::Post | Method::Put) {
@@ -554,6 +564,9 @@ impl Coordinator {
         } else {
             V::Null
         };
+        if capture {
+            return self.capture(&b, auth, &ip);
+        }
         if method == Method::Post && path.starts_with("/v1/auth/") && !path.ends_with("/logout") {
             return self.account(&path, &b, &ip, auth, &device);
         }
@@ -727,6 +740,12 @@ impl Coordinator {
         }
         if self.get(&access)? != info["public"] {
             return reject(403);
+        }
+        if matches!(*action, "desktop" | "captured" | "quarantine") {
+            if home != v || !rest.is_empty() {
+                return reject(403);
+            }
+            return self.desktop(v, action, method, &b);
         }
         if *action == "events" && method == Method::Get {
             let is_ws = req

@@ -442,7 +442,7 @@ impl MyNoteApp {
         self.guard.last_transition_stage = self.backend.transition_stage();
         self.guard.running = Some((cmd.clone(), rx));
         let backend = self.backend.clone();
-        if matches!(cmd, Cmd::Sync(_) | Cmd::Acknowledge) {
+        if matches!(cmd, Cmd::Sync(_) | Cmd::Acknowledge | Cmd::RotateWriter) {
             self.guard.begin_sync(automatic);
         }
         std::thread::spawn(move || {
@@ -451,7 +451,8 @@ impl MyNoteApp {
         cx.notify()
     }
     pub fn start_exit_sync(&mut self, cx: &mut Context<Self>) {
-        let has_pending = self.guard.dirty_during_sync
+        let has_pending = self.config.local_path.is_some()
+            || self.guard.dirty_during_sync
             || self.guard.next.is_some()
             || self.guard.status == "待同步"
             || self.guard.status == "等待同步";
@@ -594,24 +595,54 @@ impl MyNoteApp {
                 _ => None,
             };
             if let Some(res) = res {
-                let sync = matches!(cmd, Cmd::Sync(_) | Cmd::Acknowledge);
+                let sync = matches!(cmd, Cmd::Sync(_) | Cmd::Acknowledge | Cmd::RotateWriter);
                 let account_switch = matches!(cmd, Cmd::Login | Cmd::Logout);
                 let close_menu = matches!(cmd, Cmd::AddMember | Cmd::AccountPassword);
                 let logged_in = matches!(cmd, Cmd::Login);
                 let logged_out = matches!(cmd, Cmd::Logout);
                 let unlocked = matches!(cmd, Cmd::Unlock | Cmd::Recover);
+                let rotated = matches!(cmd, Cmd::RotateWriter);
                 let restore = matches!(cmd, Cmd::RestoreCopy(_));
                 self.guard.running = None;
                 self.guard.attempt = None;
                 self.backend.set_transition_stage("");
                 self.guard.last_transition_stage.clear();
+                let prev = self.config.shortcuts.clone();
                 self.config = self.backend.config.read().unwrap().clone();
                 match res {
                     Ok(mut result) => {
                         if close_menu {
                             self.guard.menu = "";
                         }
+                        if rotated {
+                            self.show_toast("投递密钥已重置，请更新调用端", false, cx);
+                        }
                         if result.switched {
+                            super::bind_app_shortcuts(Some(&prev), &self.config.shortcuts, cx);
+                            self.backend.reload_hotkeys(&self.config);
+                            if account_switch
+                                && matches!(window.window_bounds(), gpui::WindowBounds::Windowed(_))
+                            {
+                                let bounds = super::initial_bounds(cx, &self.config)
+                                    .unwrap_or_else(|| {
+                                        gpui::Bounds::centered(
+                                            None,
+                                            gpui::size(px(1340.), px(820.)),
+                                            cx,
+                                        )
+                                    });
+                                window.resize(bounds.size);
+                                if let Some(handle) =
+                                    crate::backend::card_window::NativeCardWindow::from_window(
+                                        window,
+                                    )
+                                {
+                                    handle.set_position(
+                                        bounds.origin.x.into(),
+                                        bounds.origin.y.into(),
+                                    );
+                                }
+                            }
                             super::desktop_card::DesktopCardManager::close_all(
                                 &self.backend,
                                 false,
@@ -673,7 +704,7 @@ impl MyNoteApp {
                         if result.refresh {
                             self.guard.locked = self.backend.vault.read().unwrap().locked();
                             if !self.guard.locked {
-                                if unlocked || logged_in {
+                                if unlocked || logged_in || logged_out {
                                     super::desktop_card::DesktopCardManager::restore_persisted(
                                         self.backend.clone(),
                                         cx,

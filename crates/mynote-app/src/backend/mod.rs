@@ -470,6 +470,7 @@ impl AppBackend {
     fn configure_api(&self, port: Option<u16>, enabled: Option<bool>) -> anyhow::Result<AppConfig> {
         let mut cfg = self.config.write().unwrap();
         let mut next = cfg.clone();
+        anyhow::ensure!(cfg.local_path.is_none(), "云端空间不开放本地 API");
         if let Some(port) = port {
             anyhow::ensure!(port > 0, "端口号必须在 1 ~ 65535 之间");
             next.api_port = port;
@@ -508,6 +509,7 @@ impl AppBackend {
     pub fn regenerate_token(&self) -> anyhow::Result<AppConfig> {
         let mut cfg = self.config.write().unwrap();
         let mut next = cfg.clone();
+        anyhow::ensure!(cfg.local_path.is_none(), "已切换到云端空间");
         next.api_token = generate_token();
         next.save()?;
         *cfg = next.clone();
@@ -529,6 +531,10 @@ impl AppBackend {
             cfg.save()?;
             cfg.clone()
         };
+        self.reload_hotkeys(&cfg_clone);
+        Ok(cfg_clone)
+    }
+    pub fn reload_hotkeys(&self, cfg_clone: &AppConfig) {
         if let Ok(guard) = self.hotkey_reload_tx.lock()
             && let Some(ref tx) = *guard
         {
@@ -538,7 +544,6 @@ impl AppBackend {
                 cfg_clone.shortcuts.toggle_window.clone(),
             ));
         }
-        Ok(cfg_clone)
     }
 
     pub fn get_mcp_info(&self) -> McpInfo {
@@ -562,6 +567,11 @@ impl AppBackend {
                 }
             }
         });
+        let stdio_config = if cfg.local_path.is_some() {
+            json!({"mcpServers":{"mynote":{"command":stdio_bin,"args":["--cloud"],"env":{"MYNOTE_CLOUD_KEY":"<client-token>"}}}})
+        } else {
+            stdio_config
+        };
         let http_config = json!({
             "mcpServers": {
                 "mynote": {
@@ -616,7 +626,7 @@ impl AppBackend {
     }
 
     pub fn simulate_api_write(&self) -> anyhow::Result<Note> {
-        anyhow::ensure!(self.config.read().unwrap().api_enabled, "请先开启本地 API");
+        anyhow::ensure!(self.config.read().unwrap().local_api(), "请先开启本地 API");
         let now = chrono::Local::now().format("%m月%d日 %H:%M").to_string();
         let note = self.vault.read().unwrap().create_note(CreateNoteInput {
             title: Some(format!("AI 自动化摘要 {}", now)),

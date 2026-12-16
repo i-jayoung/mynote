@@ -177,7 +177,7 @@ fn main() {
             disabled: false,
         }]);
 
-        let bounds = ui::initial_bounds(cx).unwrap_or_else(|| {
+        let bounds = ui::initial_bounds(cx, &backend.config.read().unwrap()).unwrap_or_else(|| {
             let mut width = 1340.0_f32;
             let mut height = 820.0_f32;
             if let Some(screen) = cx.primary_display().map(|d| d.visible_bounds()) {

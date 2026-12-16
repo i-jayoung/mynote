@@ -37,9 +37,11 @@ pub(super) struct TabUi {
     pub(super) awaiting_workspace: bool,
 }
 
-pub(crate) fn initial_bounds(cx: &App) -> Option<gpui::Bounds<Pixels>> {
-    let bytes =
-        std::fs::read(mynote_core::config_file_path().with_file_name("window.json")).ok()?;
+pub(crate) fn initial_bounds(
+    cx: &App,
+    config: &mynote_core::AppConfig,
+) -> Option<gpui::Bounds<Pixels>> {
+    let bytes = std::fs::read(config.window_path()).ok()?;
     let [left, top, width, height]: [f32; 4] = serde_json::from_slice(&bytes).ok()?;
     let screens = cx.displays();
     let screen = screens
@@ -97,7 +99,7 @@ impl MyNoteApp {
 
                 self.tab_ui.bounds = Some(rect);
                 let seq = WINDOW_SAVE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-                let path = mynote_core::config_file_path().with_file_name("window.json");
+                let path = self.config.window_path();
                 cx.background_executor()
                     .spawn(async move {
                         let lock = WINDOW_SAVE_LOCK.get_or_init(|| std::sync::Mutex::new(()));
@@ -229,6 +231,9 @@ impl MyNoteApp {
                 Workspace::save_bytes(&vault, &bytes)
             };
             if result.is_ok() {
+                if self.config.local_path.is_some() {
+                    self.guard.schedule_sync(Instant::now());
+                }
                 self.tab_ui.fingerprint = Some(hash);
                 self.tab_ui.saving_fingerprint = None;
             } else {
@@ -262,6 +267,10 @@ impl MyNoteApp {
                 }
                 match outcome {
                     Ok(true) => {
+                        if this.config.local_path.is_some() {
+                            this.guard
+                                .schedule_sync(Instant::now() + Duration::from_secs(2));
+                        }
                         this.tab_ui.fingerprint = Some(hash);
                     }
                     Ok(false) => {}

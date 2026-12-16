@@ -1,3 +1,4 @@
+mod cloud;
 use mynote_core::{AppConfig, Vault, handle_mcp_payload};
 use serde_json::Value;
 use std::io::{self, BufRead, Write};
@@ -21,10 +22,21 @@ fn resolve_vault_path() -> anyhow::Result<(PathBuf, bool)> {
         return Ok((PathBuf::from(env_path), require_secure));
     }
     let cfg = AppConfig::load()?;
+    anyhow::ensure!(cfg.local_path.is_none(), "请重新配置云端 MCP，使用 --cloud");
     Ok((cfg.vault_path, require_secure || cfg.secure))
 }
 
 fn main() {
+    if let Some(mode) = std::env::args()
+        .nth(1)
+        .filter(|s| matches!(s.as_str(), "--cloud" | "--capture"))
+    {
+        if let Err(e) = cloud::run(mode == "--capture") {
+            eprintln!("mynote-mcp: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let (vault_path, require_secure) = resolve_vault_path().unwrap_or_else(|e| {
         eprintln!("mynote-mcp: {e}");
         std::process::exit(1)
@@ -63,7 +75,7 @@ fn main() {
             };
             let response = (|| -> anyhow::Result<Option<Value>> {
                 let cfg = AppConfig::load()?;
-                anyhow::ensure!(cfg.api_enabled, "API disabled");
+                anyhow::ensure!(cfg.local_api(), "API disabled");
                 anyhow::ensure!(
                     cfg.vault_path.canonicalize()? == vault_path.canonicalize()?,
                     "VAULT_LOCKED"

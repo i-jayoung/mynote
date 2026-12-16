@@ -2,13 +2,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, verify } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
 import { prepare } from "../../scripts/publish-updates.mjs";
 
 test("signed desktop releases and regular health requests share the Worker", async () => {
   const mf = new Miniflare({
     compatibilityDate:"2026-04-01", host:"127.0.0.1", modules:true,
-    scriptPath:".cloudflare/output/v1/workers/default/bundle/entry.mjs",
+    scriptPath:fileURLToPath(new URL("./.cloudflare/output/v1/workers/default/bundle/entry.mjs", import.meta.url)),
     modulesRules:[{type:"ESModule",include:["**/*.js"]},{type:"CompiledWasm",include:["**/*.wasm"]}],
     durableObjects:{COORDINATOR:{className:"Coordinator", useSQLite:true}},
     r2Buckets:["SYNC","BACKUPS","UPDATES"],

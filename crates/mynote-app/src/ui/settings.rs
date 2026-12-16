@@ -30,7 +30,7 @@ const LOCAL_TABS: &[TabItem] = &[
 ];
 const CLOUD_TABS: &[TabItem] = &[
     (SettingsTab::Shortcuts, "st-keys", "快捷键"),
-    (SettingsTab::Api, "st-api", "本地 API"),
+    (SettingsTab::Api, "st-api", "云端 API"),
     (SettingsTab::Mcp, "st-mcp", "AI 与 MCP"),
     (SettingsTab::Backup, "st-backup", "备份与恢复"),
     (SettingsTab::Account, "st-account", "账号与同步"),
@@ -152,6 +152,35 @@ impl MyNoteApp {
             };
 
         let body: AnyElement = match tab {
+            SettingsTab::Api | SettingsTab::Mcp if self.config.local_path.is_some() => {
+                let mcp=tab==SettingsTab::Mcp;
+                v_flex().w_full().min_w(px(0.)).gap(px(12.))
+                    .child(section_h3(if mcp {"云端 MCP 与 Skill"}else{"云端 API · 始终接收"}))
+                    .child(section_hint("只可新增笔记。调用端先加密，桌面端关闭时仍可投递。下次解锁并同步后，笔记会自动合并。"))
+                    .child(code_box(if mcp {self.mcp_info.stdio_config_json.clone()}else{format!("POST {}",mynote_core::key_manager::capture::ENDPOINT)}))
+                    .child(section_hint("将投递密钥保存在调用端的 MYNOTE_CLOUD_KEY 中。请勿向服务器发送密钥或明文，也不要把密钥粘贴进对话。"))
+                    .when(self.config.cloud_writer.is_empty(),|s|s.child(section_hint("请先完成一次云端同步以获取投递凭据。")))
+                    .when(!self.config.cloud_writer.is_empty(),|s|s.child(
+                        h_flex().gap(px(8.)).child(action_btn("copy-writer",if mcp{"复制 MCP 配置"}else{"复制投递密钥"},true)
+                        .on_click(cx.listener(move |this,_,_,cx|{
+                            let key=&this.config.cloud_writer;
+                            let text=if mcp{this.mcp_info.stdio_config_json.replace("<client-token>",key)}else{key.clone()};
+                            this.copy_str(text,"已复制，请妥善保管",cx)
+                        }))).child(action_btn("rotate-writer","重置投递密钥",false).on_click(cx.listener(|this,_,window,cx|{
+                            this.dispatch_security(crate::backend::sync::Command::RotateWriter,window,cx);
+                        })))))
+                    .child(section_hint("重置成功后，所有旧凭据立即失效，请更新各调用端。已接收的笔记仍会合并。"))
+                    .child(section_h3("命令行投递"))
+                    .child(code_box("mynote-mcp --capture".to_owned()))
+                    .child(section_hint("从标准输入读取一条 JSON，支持 title、body、tags、folder 和 pinned。"))
+                    .when(mcp,|s|s.child(action_btn("cloud-skill","安装或更新 Skill",false).on_click(cx.listener(|this,_,_,cx|{
+                        match this.backend.install_ai_skill(){
+                            Ok(_)=>this.show_toast("Skill 已更新",false,cx),
+                            Err(e)=>this.show_toast(e.to_string(),true,cx),
+                        }
+                    }))))
+                    .into_any_element()
+            }
             SettingsTab::Updates => self.updates_panel(cx).into_any_element(),
             SettingsTab::Account => self.account_panel(cx).into_any_element(),
             SettingsTab::Backup => self.render_backup(cx).into_any_element(),

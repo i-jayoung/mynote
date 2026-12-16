@@ -58,6 +58,12 @@ impl Ink {
     }
 
     pub(super) fn title(self, text: &str, color: Hsla) -> gpui::Div {
+        // A bare Markdown checkbox still maps to an editable line in its source note.
+        let text = if text.is_empty() {
+            "未命名待办"
+        } else {
+            text
+        };
         let color = color.blend(t::fg3().opacity(self.strike));
         div()
             .truncate()
@@ -107,8 +113,11 @@ impl Tick {
             done,
         }
     }
+    pub(super) fn end(self) -> Instant {
+        self.start + Duration::from_millis(if self.done { 400 } else { 245 })
+    }
     pub(super) fn running(self, now: Instant) -> bool {
-        now.saturating_duration_since(self.start).as_millis() < if self.done { 400 } else { 245 }
+        now < self.end()
     }
     fn sample(self, now: Instant) -> Ink {
         let ms = now.saturating_duration_since(self.start).as_secs_f32() * 1000.;
@@ -129,6 +138,72 @@ impl Tick {
     }
 }
 
+pub(super) const REFLOW_TIME: Duration = Duration::from_millis(280);
+
+/// Animate by persistent item / source-line identity. The edit key changes when
+/// a Markdown checkbox changes, so it cannot link the two painted rows.
+pub(super) struct Reflow {
+    start: Instant,
+    offsets: HashMap<usize, f32>,
+    front: Vec<usize>,
+}
+impl Reflow {
+    pub(super) fn between(
+        old: &[Row],
+        new: &[Row],
+        changed: &HashSet<Pin>,
+        now: Instant,
+    ) -> Option<Self> {
+        let slots: HashMap<_, _> = old.iter().enumerate().map(|(i, r)| (r.pin(), i)).collect();
+        let mut offsets = HashMap::new();
+        let mut front = Vec::new();
+        for (i, row) in new.iter().enumerate() {
+            let pin = row.pin();
+            if let Some(&from) = slots.get(&pin)
+                && from != i
+            {
+                offsets.insert(i, (from as f32 - i as f32) * ROW);
+                if changed.contains(&pin) {
+                    front.push(i)
+                }
+            }
+        }
+        (!offsets.is_empty()).then_some(Self {
+            start: now,
+            offsets,
+            front,
+        })
+    }
+    pub(super) fn progress(&self, now: Instant) -> f32 {
+        (now.saturating_duration_since(self.start).as_secs_f32() / REFLOW_TIME.as_secs_f32())
+            .min(1.)
+    }
+    pub(super) fn top(&self, i: usize, p: f32) -> f32 {
+        i as f32 * ROW
+            + self.offsets.get(&i).copied().unwrap_or_default() * (1. - ease_out_cubic(p))
+    }
+    pub(super) fn indices(&self, visible: std::ops::Range<usize>, p: f32) -> Vec<(usize, bool)> {
+        let mut indices: Vec<_> = visible
+            .clone()
+            .filter(|i| self.front.binary_search(i).is_err())
+            .map(|i| (i, false))
+            .collect();
+        // Draw the checked row above the displaced siblings, even when its
+        // destination is outside the virtualized window.
+        indices.extend(
+            self.front
+                .iter()
+                .copied()
+                .filter(|i| {
+                    let y = self.top(*i, p);
+                    y + ROW >= visible.start as f32 * ROW && y < visible.end as f32 * ROW
+                })
+                .map(|i| (i, true)),
+        );
+        indices
+    }
+}
+
 impl TodoUi {
     pub(super) fn ink(&self, row: &Row) -> Ink {
         if !self.ticks.is_empty()
@@ -144,6 +219,49 @@ impl TodoUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn both_task_sources_move_bidirectionally_and_keep_duplicate_lines_distinct() {
+        for solo in [false, true] {
+            let make = |line: usize, done: bool| {
+                let task = TaskLine {
+                    text: "重复".into(),
+                    line,
+                    offset: line * 12,
+                    checked: done,
+                };
+                Row {
+                    key: if solo {
+                        format!("i-{line}")
+                    } else {
+                        task_key("doc", &task)
+                    },
+                    item: None,
+                    line: (!solo).then_some(("doc".into(), task)),
+                    text: "重复".into(),
+                    meta: String::new(),
+                    date: None,
+                    done,
+                }
+            };
+            let start = Instant::now();
+            let before = [make(5, false), make(6, false), make(7, false)];
+            let after = [make(6, false), make(7, false), make(5, true)];
+            let changed = HashSet::from([before[0].pin()]);
+            for (a, b, from, to) in [(&before, &after, 0, 2), (&after, &before, 2, 0)] {
+                let m = Reflow::between(a, b, &changed, start).unwrap();
+                assert_eq!(m.top(to, 0.), from as f32 * ROW);
+                assert_eq!(m.top(to, 1.), to as f32 * ROW);
+                let mid = m.top(to, m.progress(start + Duration::from_millis(100)));
+                assert!(mid > 0. && mid < 2. * ROW);
+                assert_eq!(m.indices(0..3, 0.5).last(), Some(&(to, true)));
+                assert!(m.indices(from..from + 1, 0.).contains(&(to, true)));
+            }
+            assert!(Reflow::between(&before, &before, &changed, start).is_none());
+            let removed = Reflow::between(&before, &after[..2], &changed, start).unwrap();
+            assert_eq!(removed.top(0, 0.), ROW);
+            assert_eq!(removed.top(0, 1.), 0.);
+        }
+    }
     #[test]
     fn completion_reverses_from_both_live_channels() {
         let start = Instant::now();

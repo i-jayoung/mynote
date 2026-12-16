@@ -82,7 +82,7 @@ fn native_workspace_smoke() -> anyhow::Result<()> {
         vault.create_note(CreateNoteInput {
             title: Some("长笔记定位".into()),
             body: Some(format!(
-                "{}- [ ] 深处的任务 🐾\n{}",
+                "{}- [ ] 深处的任务 🐾\n- [ ] 动画校验\n- [ ] 动画校验\n- [ ] 动画校验\n{}",
                 "中文段落\n".repeat(510),
                 "结束段落\n".repeat(60)
             )),
@@ -282,6 +282,11 @@ fn run_window(
                                 .await;
                         }
                         if !stress {
+                            cx.update(|c| {
+                                c.update_window(handle.into(), |_, w, c| {
+                                    check_list_header(&view, w, c);
+                                }).unwrap();
+                            });
                             for step in 0..24 {
                                 if step == 1 {
                                     use super::list_sort::ListSort;
@@ -410,6 +415,9 @@ fn run_window(
                                 }
                                 if step == 5 {
                                     check_task_card(&view,handle.into(),cx).await;
+                                }
+                                if step==12{
+                                    check_note_task_motion(&view,handle.into(),cx).await;
                                 }
                                 if step == 11 {
                                     // Single-item list isolates layout from the expected sort.
@@ -1422,6 +1430,20 @@ async fn check_folder_hover(
             });
             wait(cx).await;
         }
+        cx.update(|c| {
+            handle
+                .update(c, |_, w, c| {
+                    w.draw(c).clear(c);
+                    assert!(view.read(c).open_depth() > 0);
+                    hover(gpui::point(px(12.), px(700.)), w, c);
+                })
+                .unwrap()
+        });
+        wait(cx).await;
+        cx.update(|c| {
+            assert_eq!(view.read(c).open_depth(), 0);
+            assert!(view.read(c).context_menu.is_some());
+        });
     }
 }
 
@@ -1587,6 +1609,59 @@ fn verify_fixture(view: &Entity<MyNoteApp>, window: &mut Window, cx: &mut App) {
     assert!(!text.is_empty());
 }
 
+async fn check_note_task_motion(
+    view: &Entity<MyNoteApp>,
+    handle: gpui::AnyWindowHandle,
+    cx: &mut gpui::AsyncApp,
+) {
+    let draw = |cx: &mut gpui::AsyncApp, action: usize| {
+        cx.update(|c| {
+            c.update_window(handle, |_, w, c| {
+                if action != 0 {
+                    view.update(c, |a, c| a.probe_note_motion(action, w, c));
+                }
+                w.draw(c).clear(c);
+                let a = view.read(c);
+                (
+                    a.todos.first_text.bounds().top(),
+                    a.note_task_motion_state(),
+                    a.todos.busy,
+                    c.reduce_motion(),
+                )
+            })
+            .unwrap()
+        })
+    };
+    draw(cx, 1);
+    cx.background_executor()
+        .timer(Duration::from_millis(200))
+        .await;
+    let (top, _, _, reduced) = draw(cx, 0);
+    for action in [2, 3] {
+        draw(cx, action);
+        let mut moved = false;
+        let mut settled = false;
+        for _ in 0..100 {
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+            let (y, (done, running), busy, _) = draw(cx, 0);
+            if running && y > top + px(0.5) && y < top + px(61.5) {
+                moved = true;
+            }
+            if !busy && !running && done == (action == 2) && (y - top).abs() < px(0.5) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(
+            settled && (reduced || moved),
+            "note task animation {action} moved={moved} settled={settled}"
+        );
+    }
+    draw(cx, 4);
+    eprintln!("three duplicate Markdown tasks reorder smoothly in both directions");
+}
 fn check_row_slide(
     view: &Entity<MyNoteApp>,
     handle: gpui::AnyWindowHandle,
@@ -1621,6 +1696,92 @@ fn check_row_slide(
     );
     eprintln!("todo selection glides independently of row layout");
 }
+fn check_list_header(view: &Entity<MyNoteApp>, w: &mut Window, c: &mut App) {
+    let original = view.read(c).workspace.widths;
+    let initial = view.read(c).view.clone();
+    for width in [245., 299., 300., 304., 490.] {
+        let mut reference = None;
+        for (name, batch) in [
+            ("all", false),
+            ("tasks", false),
+            ("pinned", false),
+            ("recent", false),
+            ("api", false),
+            ("trash", false),
+            (
+                "f:很长的文件夹名称不应该换行或者挤压列表上方的搜索框以及排序按钮",
+                false,
+            ),
+            (
+                "t:很长的标签名称不应该换行或者挤压列表上方的搜索框以及排序按钮",
+                false,
+            ),
+            ("tasks", true),
+            ("all", true),
+            ("all", false),
+        ] {
+            view.update(c, |a, c| {
+                a.workspace.widths = Some([232., width]);
+                a.view = name.into();
+                a.batch = Default::default();
+                if batch {
+                    a.select_all_rows(c);
+                }
+                c.notify();
+            });
+            for _ in 0..2 {
+                w.draw(c).clear(c);
+                let app = view.read(c);
+                assert_eq!(app.batch.enabled, batch);
+                let list = &app.note_list_follow;
+                let title = list.title_anchor.bounds();
+                let search = list.search_anchor.bounds();
+                let sort = list.sort_anchor.bounds();
+                assert!(title.size.width > px(0.) && search.size.width > px(0.));
+                assert_eq!(search.origin.x, title.origin.x);
+                assert_eq!(search.origin.y, sort.origin.y);
+                assert_eq!(search.size.height, sort.size.height);
+                assert_eq!(search.right() + px(6.), sort.left());
+                let actual = (title.origin, title.size.height, search, sort);
+                assert_eq!(
+                    *reference.get_or_insert(actual),
+                    actual,
+                    "{name} at {width}"
+                );
+            }
+        }
+        eprintln!("list header stable at {width} px: {:?}", reference.unwrap());
+    }
+    view.update(c, |a, c| {
+        a.view = "tasks".into();
+        a.search_input
+            .update(c, |s, c| s.set_value("深处的任务", w, c));
+        c.notify();
+    });
+    w.draw(c).clear(c);
+    view.update(c, |a, c| {
+        assert_eq!(a.note_list_follow.result_badge, Some(1));
+        a.view = "all".into();
+        assert_eq!(a.filtered_notes(c).len(), a.notes.len());
+        c.notify();
+    });
+    w.draw(c).clear(c);
+    assert_eq!(view.read(c).note_list_follow.result_badge, None);
+    view.update(c, |a, c| {
+        a.open_tasks(w, c);
+        assert_eq!(a.search_input.read(c).value(), "深处的任务");
+        a.search_input.update(c, |s, c| s.set_value("", w, c));
+        c.notify();
+    });
+    w.draw(c).clear(c);
+    view.update(c, |a, c| {
+        a.workspace.widths = original;
+        a.view = initial;
+        c.notify();
+    });
+    w.draw(c).clear(c);
+}
+
 async fn check_task_card(
     view: &Entity<MyNoteApp>,
     handle: gpui::AnyWindowHandle,

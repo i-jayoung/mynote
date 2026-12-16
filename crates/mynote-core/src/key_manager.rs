@@ -1,4 +1,5 @@
 //! Only wrapped keys leave the device. The authenticated header pins the storage mode.
+pub mod capture;
 use anyhow::{Result, anyhow, ensure};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};

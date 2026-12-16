@@ -1,13 +1,21 @@
 ---
 name: mynote
-description: Read, search, create, append, restore, and organize Markdown notes, folders, and tags in the user's MyNote desktop app via MCP tools or HTTP API. Use when the user asks to save a note, jot down a memo, look up past notes, summarize notes, extract todos, manage tags, restore deleted notes, or organize folders in MyNote.
+description: Queue end-to-end encrypted new notes in a MyNote cloud account, or read and organize a separately authorized local MyNote vault. Use when the user asks to save a note, jot down a memo, look up past notes, summarize notes, extract todos, manage tags, restore deleted notes, or organize folders in MyNote.
 ---
 
 # MyNote Skill
 
+## Cloud account (v0.6.0+)
+
+- Use the configured `mynote-cloud` server (`mynote-mcp --cloud`) for cloud notes. Its only tool is `create_note(title?, body?, folder?, tags?, pinned?)`. Supply a nonempty title or body. Never send a plaintext note or the exported key directly to the Worker.
+- When the user requests a cloud capture without a connected MCP server, run the bundled `mynote-mcp --capture` with one UTF-8 JSON object on stdin and an already configured `MYNOTE_CLOUD_KEY` in the process environment. The helper encrypts locally. Do not put the key in command arguments, prompts, logs or files. If access is missing, direct the user to Settings → Cloud API or AI & MCP.
+- Report `queued` as accepted for later desktop sync. Do not claim the note has already merged. If a request times out, do not automatically create another note. Cloud mode cannot search, read, update or delete notes. Never fall back to a local vault when a cloud operation fails or vice versa. If the intended space is unclear, ask first.
+
+## Local vault
+
 Use the configured MyNote tools. Stdio and HTTP MCP require a per-client credential issued by the desktop app. Respect the granted folder scope and never switch transports to bypass an authorization failure. A secure vault is available only through the running desktop application after local unlock. On HTTP 423 or VAULT_LOCKED, ask the user to unlock MyNote. Never request the master password or recovery key.
 
-## Connection Priority
+### Local connection priority
 
 1. **MCP Server (preferred)**: If the `mynote` MCP server is connected (Stdio or Streamable HTTP), call its tools directly:
    - **Notes**:

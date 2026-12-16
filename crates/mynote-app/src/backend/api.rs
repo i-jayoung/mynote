@@ -50,7 +50,7 @@ pub fn spawn_api_server(state: Arc<AppBackend>) {
     let init_port = state
         .config
         .read()
-        .map(|c| if c.api_enabled { c.api_port } else { 0 })
+        .map(|c| if c.local_api() { c.api_port } else { 0 })
         .unwrap_or(0);
     let (port_tx, mut port_rx) = tokio::sync::watch::channel(init_port);
     *state.api_port_tx.lock().unwrap() = Some(port_tx);
@@ -276,6 +276,21 @@ fn apply_cors_headers(headers: &mut HeaderMap, origin: HeaderValue) {
     );
 }
 
+// SSE clients without header support can use the legacy query parameter.
+// Never fall back to it when an explicit Authorization header is invalid.
+fn bearer_token<'a>(headers: &'a HeaderMap, query_token: Option<&'a str>) -> Option<&'a str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(value) = values.next() else {
+        return query_token.filter(|token| !token.is_empty());
+    };
+    if values.next().is_some() {
+        return None;
+    }
+    let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty()).then_some(token)
+}
+
 fn check_auth(
     state: &AppBackend,
     headers: &HeaderMap,
@@ -285,20 +300,10 @@ fn check_auth(
         .config
         .read()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal config error"))?;
-    if !cfg.api_enabled {
+    if !cfg.local_api() {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "API is disabled"));
     }
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| {
-            s.strip_prefix("Bearer ")
-                .or_else(|| s.strip_prefix("bearer "))
-        })
-        .map(str::trim)
-        .or(query_token);
-    if let Some(tok) = bearer
-        && !tok.is_empty()
+    if let Some(tok) = bearer_token(headers, query_token)
         && ct_eq(tok, &cfg.api_token)
     {
         drop(cfg);
@@ -324,7 +329,7 @@ async fn health(State(state): State<Arc<AppBackend>>) -> impl IntoResponse {
     let (enabled, port) = state
         .config
         .read()
-        .map(|c| (c.api_enabled, c.api_port))
+        .map(|c| (c.local_api(), c.api_port))
         .unwrap_or((false, 7878));
     Json(json!({
         "ok": true,
@@ -347,6 +352,18 @@ struct ListQuery {
     limit: Option<usize>,
 }
 
+// Check the active space again under the vault guard. A login can finish
+// between authenticating an HTTP request and acquiring the data lock.
+macro_rules! local_vault {
+    ($state:expr, $access:ident) => {{
+        let guard = $state.vault.$access().unwrap();
+        if !$state.config.read().unwrap().local_api() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        guard
+    }};
+}
+
 async fn list_notes(
     State(state): State<Arc<AppBackend>>,
     headers: HeaderMap,
@@ -364,7 +381,7 @@ async fn list_notes(
         source: q.source,
         limit: q.limit,
     };
-    match state.vault.read().unwrap().list_notes(&filter) {
+    match local_vault!(state, read).list_notes(&filter) {
         Ok(notes) => {
             state.record_api_log("GET", log_path, 200);
             (StatusCode::OK, Json(json!({ "notes": notes }))).into_response()
@@ -389,7 +406,7 @@ async fn get_note(
     if let Err(err) = check_auth(&state, &headers, None) {
         return auth_err_resp(&state, "GET", log_path, err);
     }
-    match state.vault.read().unwrap().get_note(&id) {
+    match local_vault!(state, read).get_note(&id) {
         Ok(note) => {
             state.record_api_log("GET", log_path, 200);
             (StatusCode::OK, Json(json!(sanitize_note(note)))).into_response()
@@ -431,7 +448,7 @@ async fn create_note(
         source: Some("api".into()),
         tags: p.tags,
     };
-    match state.vault.write().unwrap().create_note(input) {
+    match local_vault!(state, write).create_note(input) {
         Ok(note) => {
             state.record_api_log("POST", "/v1/notes", 201);
             state.emit_event(VaultEvent {
@@ -483,7 +500,7 @@ async fn update_note(
         tags: p.tags,
     };
     if !input.only_append() {
-        let result = state.vault.write().unwrap().propose(&id, input, "API");
+        let result = local_vault!(state, write).propose(&id, input, "API");
         let (code, data) = match result {
             Ok(id) => (StatusCode::ACCEPTED, json!({"id":id,"status":"pending"})),
             Err(error) if error.to_string().contains("已加密") => {
@@ -494,12 +511,7 @@ async fn update_note(
         state.record_api_log("PATCH", log_path, code.as_u16());
         return (code, Json(data)).into_response();
     }
-    match state
-        .vault
-        .write()
-        .unwrap()
-        .update_from(&id, input, None, "API")
-    {
+    match local_vault!(state, write).update_from(&id, input, None, "API") {
         Ok(note) => {
             state.record_api_log("PATCH", log_path, 200);
             state.emit_event(VaultEvent {
@@ -544,7 +556,7 @@ async fn list_trash(State(state): State<Arc<AppBackend>>, headers: HeaderMap) ->
     if let Err(err) = check_auth(&state, &headers, None) {
         return auth_err_resp(&state, "GET", "/v1/trash", err);
     }
-    match state.vault.read().unwrap().list_trash() {
+    match local_vault!(state, read).list_trash() {
         Ok(notes) => {
             state.record_api_log("GET", "/v1/trash", 200);
             (StatusCode::OK, Json(json!({ "notes": notes }))).into_response()
@@ -569,7 +581,7 @@ async fn restore_trash_note(
     if let Err(err) = check_auth(&state, &headers, None) {
         return auth_err_resp(&state, "POST", log_path, err);
     }
-    match state.vault.write().unwrap().restore_note(&id) {
+    match local_vault!(state, write).restore_note(&id) {
         Ok(note) => {
             state.record_api_log("POST", log_path, 200);
             state.emit_event(VaultEvent {
@@ -598,7 +610,7 @@ async fn list_folders(
     if let Err(err) = check_auth(&state, &headers, None) {
         return auth_err_resp(&state, "GET", "/v1/folders", err);
     }
-    match state.vault.read().unwrap().list_folders() {
+    match local_vault!(state, read).list_folders() {
         Ok(folders) => {
             state.record_api_log("GET", "/v1/folders", 200);
             (StatusCode::OK, Json(json!({ "folders": folders }))).into_response()
@@ -627,7 +639,7 @@ async fn create_folder(
     if let Err(err) = check_auth(&state, &headers, None) {
         return auth_err_resp(&state, "POST", "/v1/folders", err);
     }
-    match state.vault.write().unwrap().create_folder(&p.path) {
+    match local_vault!(state, write).create_folder(&p.path) {
         Ok(f) => {
             state.record_api_log("POST", "/v1/folders", 201);
             state.emit_event(VaultEvent {
@@ -664,12 +676,7 @@ async fn rename_folder(
     if let Err(err) = check_auth(&state, &headers, None) {
         return auth_err_resp(&state, "PATCH", "/v1/folders", err);
     }
-    match state
-        .vault
-        .write()
-        .unwrap()
-        .rename_folder(&p.old_path, &p.new_path)
-    {
+    match local_vault!(state, write).rename_folder(&p.old_path, &p.new_path) {
         Ok(new_p) => {
             state.record_api_log("PATCH", "/v1/folders", 200);
             state.emit_event(VaultEvent {
@@ -695,7 +702,7 @@ async fn list_tags(State(state): State<Arc<AppBackend>>, headers: HeaderMap) -> 
     if let Err(err) = check_auth(&state, &headers, None) {
         return auth_err_resp(&state, "GET", "/v1/tags", err);
     }
-    match state.vault.read().unwrap().list_tags() {
+    match local_vault!(state, read).list_tags() {
         Ok(tags) => {
             state.record_api_log("GET", "/v1/tags", 200);
             (StatusCode::OK, Json(json!({ "tags": tags }))).into_response()
@@ -726,12 +733,7 @@ async fn rename_tag(
     if let Err(err) = check_auth(&state, &headers, None) {
         return auth_err_resp(&state, "PATCH", "/v1/tags", err);
     }
-    match state
-        .vault
-        .write()
-        .unwrap()
-        .rename_tag(&p.old_tag, &p.new_tag)
-    {
+    match local_vault!(state, write).rename_tag(&p.old_tag, &p.new_tag) {
         Ok(updated) => {
             state.record_api_log("PATCH", "/v1/tags", 200);
             state.emit_event(VaultEvent {
@@ -799,23 +801,14 @@ async fn sse_events(
 }
 
 fn mcp_bearer(headers: &HeaderMap) -> &str {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
-            value
-                .strip_prefix("Bearer ")
-                .or_else(|| value.strip_prefix("bearer "))
-        })
-        .unwrap_or_default()
-        .trim()
+    bearer_token(headers, None).unwrap_or_default()
 }
 
 async fn mcp_delete(State(state): State<Arc<AppBackend>>, headers: HeaderMap) -> impl IntoResponse {
-    if !state.config.read().unwrap().api_enabled {
+    let vault = state.vault.read().unwrap();
+    if !state.config.read().unwrap().local_api() {
         return StatusCode::SERVICE_UNAVAILABLE;
     }
-    let vault = state.vault.read().unwrap();
     if vault.locked() {
         return StatusCode::LOCKED;
     }
@@ -830,10 +823,10 @@ async fn mcp_endpoint(
     headers: HeaderMap,
     Json(req): Json<Value>,
 ) -> impl IntoResponse {
-    if !state.config.read().unwrap().api_enabled {
+    let v = state.vault.write().unwrap();
+    if !state.config.read().unwrap().local_api() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    let v = state.vault.write().unwrap();
     if v.locked()
         || headers.get("X-MyNote-Vault").is_some_and(|expected| {
             !mynote_core::secure_vault::header(v.root())
@@ -881,6 +874,29 @@ mod lock_tests {
         AppConfig, Vault,
         key_manager::{KeyManager, VaultMode},
     };
+    #[test]
+    fn malformed_or_duplicate_authorization_never_falls_back_to_query() {
+        let mut headers = HeaderMap::new();
+        let query = Some("legacy");
+        assert_eq!(bearer_token(&headers, query), query);
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Basic token"),
+        );
+        assert_eq!(bearer_token(&headers, query), None);
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("BEARER first"),
+        );
+        assert_eq!(bearer_token(&headers, query), Some("first"));
+        headers.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer second"),
+        );
+        assert_eq!(bearer_token(&headers, query), None);
+        assert!(mcp_bearer(&headers).is_empty());
+    }
+
     #[test]
     fn only_loopback_origins_are_accepted() {
         for local in [

@@ -295,7 +295,7 @@ pub(super) struct TodoUi {
     pub busy: bool,
     undo: Option<(Instant, Job)>,
     pub stamp: Option<(u64, NaiveDate, usize, Option<NaiveDate>, String, bool)>,
-    active: bool,
+    pub(super) active: bool,
     query: String,
     restore: bool,
     reveal: Option<String>,
@@ -305,6 +305,9 @@ pub(super) struct TodoUi {
     write_generation: u64,
     show_ignored: bool,
     ticks: HashMap<Pin, motion::Tick>,
+    toggled: HashSet<Pin>,
+    sort_at: Option<Instant>,
+    reflow: Option<motion::Reflow>,
     card: card::Handle,
     #[cfg(all(test, windows))]
     pub first_text: ScrollHandle,
@@ -399,6 +402,8 @@ impl MyNoteApp {
         self.todos.stamp = None;
         // Explicit reordering replaces the frozen multi-select order, not the selected IDs.
         self.todos.ticks.clear();
+        self.todos.toggled.clear();
+        self.todos.reflow = None;
         self.todos.rows.clear();
         self.tab_ui.task_scroll.set_offset(Default::default());
     }
@@ -432,6 +437,27 @@ impl MyNoteApp {
             q.clone(),
             active,
         );
+        if !active
+            || c.reduce_motion()
+            || self.batch.enabled
+            || self.todos.stamp.as_ref().is_some_and(|old| old.4 != q)
+        {
+            self.todos.reflow = None;
+            self.todos.toggled.clear();
+        }
+        if let Some(flow) = &self.todos.reflow {
+            if flow.progress(Instant::now()) >= 1. {
+                self.todos.reflow = None;
+            } else {
+                window.request_animation_frame();
+            }
+        }
+        if !self.todos.ticks.is_empty()
+            && self.todos.sort_at.is_some_and(|end| Instant::now() >= end)
+        {
+            self.todos.ticks.clear();
+            self.todos.stamp = None;
+        }
         if self.todos.stamp.as_ref() == Some(&stamp) {
             return;
         }
@@ -451,7 +477,11 @@ impl MyNoteApp {
         let mut rows = vec![];
         let mut pending = 0;
         let mut late = 0;
-        let target = if p.filter == 5 { Some(day) } else { p.date };
+        let target = match p.filter {
+            5 => Some(day),
+            6 => p.date,
+            _ => None,
+        };
         let mut accept = |done: bool, date: Option<NaiveDate>, solo: bool, date_hit: bool| {
             if !done {
                 pending += 1;
@@ -510,9 +540,11 @@ impl MyNoteApp {
                 .to_lowercase()
                 .contains(&q);
             for t in &doc.tasks {
-                let date = core::dates(&t.text).next().or(heading);
-                let hit = target
-                    .is_some_and(|d| heading == Some(d) || core::dates(&t.text).any(|v| v == d));
+                let mut dates = core::dates(&t.text);
+                let date = dates.next().or(heading);
+                let hit = target.is_some_and(|d| {
+                    heading == Some(d) || date == Some(d) || dates.any(|v| v == d)
+                });
                 if (accept(t.checked, date, false, hit)
                     || (holding && slots.contains_key(&Pin::line(&n.id, t))))
                     && (note_hit || t.text.to_lowercase().contains(&q))
@@ -552,6 +584,29 @@ impl MyNoteApp {
                 self.batch = Default::default();
                 self.todos.menu = None;
             }
+        }
+        if !holding && !self.todos.toggled.is_empty() {
+            let changed = std::mem::take(&mut self.todos.toggled);
+            if active
+                && !c.reduce_motion()
+                && !self.batch.enabled
+                && let Some(start) = self.todos.sort_at.take()
+                && start.elapsed() < motion::REFLOW_TIME
+            {
+                self.todos.reflow =
+                    motion::Reflow::between(&self.todos.rows, &rows, &changed, start);
+                if self.todos.reflow.is_some() {
+                    window.request_animation_frame();
+                }
+            }
+        } else if self.todos.reflow.is_some()
+            && (rows.len() != self.todos.rows.len()
+                || rows
+                    .iter()
+                    .zip(&self.todos.rows)
+                    .any(|(a, b)| a.pin() != b.pin()))
+        {
+            self.todos.reflow = None;
         }
         self.todos.rows = rows;
         if self.todos.restore
@@ -799,6 +854,8 @@ impl MyNoteApp {
         self.batch = Default::default();
         self.todos.show_ignored = false;
         self.todos.ticks.clear();
+        self.todos.toggled.clear();
+        self.todos.reflow = None;
         self.workspace.todo.filter = i;
         self.workspace.todo.top.clear();
         self.workspace.todo.offset = 0.;
@@ -1058,9 +1115,13 @@ impl MyNoteApp {
                 if !c.reduce_motion() {
                     let pin = row.pin();
                     let tick = motion::Tick::new(self.todos.ticks.get(&pin).copied(), done, now);
+                    self.todos.toggled.insert(pin.clone());
                     self.todos.ticks.insert(pin, tick);
                 }
             }
+            // Use the last live ink deadline, including reversals. A hidden main
+            // window must not replay stale motion after a desktop card edit.
+            self.todos.sort_at = self.todos.ticks.values().map(|t| t.end()).max();
         }
         if editing && rows.len() == 1 {
             self.workspace.todo.selected = rows[0].key.clone()
@@ -1399,9 +1460,34 @@ impl MyNoteApp {
             probe: Some(self.todos.row_probe.clone()),
             ..Default::default()
         };
-        let rows = (start..end)
-            .map(|idx| self.todo_row(idx, &track, c))
-            .collect::<Vec<_>>();
+        let moving = self.todos.reflow.is_some();
+        let rows = if let Some(flow) = &self.todos.reflow {
+            let p = flow.progress(Instant::now());
+            flow.indices(start..end, p)
+                .into_iter()
+                .map(|(i, front)| {
+                    let selected = self.todos.rows[i].key == self.workspace.todo.selected;
+                    self.todo_row(i, &track, c)
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(flow.top(i, p)))
+                        .when(front, |row| {
+                            row.occlude()
+                                .bg(if selected {
+                                    t::list_selected()
+                                } else {
+                                    t::bg1()
+                                })
+                                .shadow_sm()
+                        })
+                        .into_any_element()
+                })
+                .collect::<Vec<_>>()
+        } else {
+            (start..end)
+                .map(|idx| self.todo_row(idx, &track, c).into_any_element())
+                .collect()
+        };
         v_flex()
             .flex_1()
             .min_h(px(0.))
@@ -1491,9 +1577,16 @@ impl MyNoteApp {
                                     .w_full()
                                     .flex_shrink_0()
                                     .child(track)
-                                    .child(div().h(px(start as f32 * ROW)).flex_shrink_0())
+                                    .when(moving, |s| s.h(px(count as f32 * ROW)))
+                                    .when(!moving, |s| {
+                                        s.child(div().h(px(start as f32 * ROW)).flex_shrink_0())
+                                    })
                                     .children(rows)
-                                    .child(div().h(px((count - end) as f32 * ROW)).flex_shrink_0()),
+                                    .when(!moving, |s| {
+                                        s.child(
+                                            div().h(px((count - end) as f32 * ROW)).flex_shrink_0(),
+                                        )
+                                    }),
                             )
                             .when(count == 0, |e| {
                                 e.child(
@@ -1579,7 +1672,7 @@ impl MyNoteApp {
         idx: usize,
         track: &helpers::ChoiceTrack,
         c: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> gpui::Stateful<gpui::Div> {
         let row = &self.todos.rows[idx];
         let picked = self.batch.ids.contains(&row.key);
         let multi = self.batch.enabled;
@@ -1595,7 +1688,20 @@ impl MyNoteApp {
         let key: SharedString = format!("todo-{}", row.key).into();
         let done = row.done;
         let ink = self.todos.ink(row);
+        let leaving = matches!((self.workspace.todo.filter, done), (3, true) | (4, false));
+        let opacity = if leaving && !c.reduce_motion() {
+            self.todos.ticks.get(&row.pin()).map_or(1., |t| {
+                (t.end()
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f32()
+                    / 0.12)
+                    .min(1.)
+            })
+        } else {
+            1.
+        };
         h_flex()
+            .opacity(opacity)
             .relative()
             .id(key)
             .w_full()
@@ -1698,7 +1804,6 @@ impl MyNoteApp {
                     }),
                 )
             })
-            .into_any_element()
     }
     pub(super) fn todo_menu(&self, w: &Window, c: &mut Context<Self>) -> Option<AnyElement> {
         let (pos, Some(row)) = self.todos.menu.as_ref()? else {
@@ -2183,6 +2288,44 @@ impl MyNoteApp {
 
 #[cfg(all(test, target_os = "windows"))]
 impl MyNoteApp {
+    pub(super) fn probe_note_motion(
+        &mut self,
+        action: usize,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        match action {
+            1 | 4 => {
+                let query = if action == 1 { "动画校验" } else { "" };
+                self.search_input
+                    .update(c, |input, c| input.set_value(query, w, c));
+                self.todos.stamp = None;
+                c.notify();
+            }
+            2 | 3 => {
+                assert_eq!(self.todos.rows.len(), 3);
+                let row = self.todos.rows[if action == 2 { 0 } else { 2 }].clone();
+                assert_eq!(row.done, action == 3);
+                self.on_tasks(
+                    if action == 2 {
+                        "完成"
+                    } else {
+                        "取消完成"
+                    },
+                    vec![row],
+                    w,
+                    c,
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+    pub(super) fn note_task_motion_state(&self) -> (bool, bool) {
+        (
+            self.todos.rows.iter().any(|r| r.done),
+            !self.todos.ticks.is_empty() || self.todos.reflow.is_some(),
+        )
+    }
     pub(super) fn probe_checked(&self) -> bool {
         assert_eq!(self.todos.rows.len(), 1);
         self.todos.rows[0].done

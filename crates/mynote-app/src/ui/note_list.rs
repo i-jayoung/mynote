@@ -37,6 +37,12 @@ const STRIDE: f32 = CARD_HEIGHT + GAP;
 #[derive(Default)]
 pub(super) struct ListFollow {
     pub(super) sort_anchor: ScrollHandle,
+    #[cfg(all(test, windows))]
+    pub(super) title_anchor: ScrollHandle,
+    #[cfg(all(test, windows))]
+    pub(super) search_anchor: ScrollHandle,
+    #[cfg(all(test, windows))]
+    pub(super) result_badge: Option<usize>,
     scroll: ScrollHandle,
     last: Option<Selection>,
     viewport: (f32, f32),
@@ -247,6 +253,133 @@ impl ListFollow {
 }
 
 impl MyNoteApp {
+    fn list_header(&self, count_label: String, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tasks = self.view == "tasks";
+        let batch = self.batch.enabled;
+        let title = if batch {
+            let unit = if tasks { "项" } else { "篇" };
+            format!("已选 {} {unit}", self.batch.ids.len())
+        } else {
+            self.view_title()
+        };
+        // Keep the same title baseline and search position for every set of actions.
+        let heading = div()
+            .min_w(px(0.))
+            .truncate()
+            .text_size(px(15.))
+            .line_height(px(24.))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(t::fg())
+            .child(title);
+        #[cfg(all(test, windows))]
+        let heading = heading
+            .id("list-title")
+            .track_scroll(&self.note_list_follow.title_anchor);
+        h_flex()
+            .w_full()
+            .h(px(24.))
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .items_center()
+                    .gap(px(8.))
+                    .child(heading)
+                    .when(!batch && !tasks && self.widths()[1] >= 300., |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(12.))
+                                .text_color(t::fg3())
+                                .child(count_label),
+                        )
+                    }),
+            )
+            .when(batch || tasks, |row| row.child(self.selection_actions(cx)))
+            .when(!batch && self.view == "api", |row| {
+                row.child(
+                    div()
+                        .id("review-proposals")
+                        .pressable()
+                        .text_size(px(12.))
+                        .text_color(t::violet())
+                        .on_click(cx.listener(|this, _, _, cx| this.open_reviews(0, cx)))
+                        .child("审阅提案"),
+                )
+            })
+            .when(!batch && self.view == "recent", |row| {
+                row.child(
+                    h_flex()
+                        .gap(px(10.))
+                        .text_size(px(11.5))
+                        .text_color(t::fg2())
+                        .child(
+                            div()
+                                .id("toggle-recent")
+                                .pressable()
+                                .hover(|hover| hover.text_color(t::amber()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.workspace.paused = !this.workspace.paused;
+                                    this.show_toast(
+                                        if this.workspace.paused {
+                                            "已暂停访问记录"
+                                        } else {
+                                            "已恢复访问记录"
+                                        },
+                                        false,
+                                        cx,
+                                    );
+                                    this.checkpoint_workspace(true, cx);
+                                    cx.notify();
+                                }))
+                                .child(if self.workspace.paused {
+                                    "恢复记录"
+                                } else {
+                                    "暂停记录"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("clear-recent")
+                                .pressable()
+                                .hover(|hover| hover.text_color(t::red()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.workspace.recent.clear();
+                                    this.show_toast("已清空最近访问", false, cx);
+                                    this.checkpoint_workspace(true, cx);
+                                    cx.notify();
+                                }))
+                                .child("清空"),
+                        ),
+                )
+            })
+            .when(
+                !batch && self.is_trash_view() && !self.trash_notes.is_empty(),
+                |s| {
+                    s.child(
+                        div()
+                            .id("btn-empty-trash")
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .bg(t::red_bg())
+                            .text_size(px(11.5))
+                            .text_color(t::red())
+                            .hover(|h| h.bg(t::red_bg_hover()))
+                            .active(|a| a.bg(t::red()).text_color(t::fg()))
+                            .pressable()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request_empty_trash(cx);
+                            }))
+                            .child("清空"),
+                    )
+                },
+            )
+    }
+
     pub(super) fn render_note_list(
         &mut self,
         window: &Window,
@@ -355,13 +488,13 @@ impl MyNoteApp {
             0..list.len().min(25)
         };
         let mut moving_card = None;
-        let items: Vec<AnyElement> = list
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| {
-                visible.contains(idx) || (frame.is_some() && Some(*idx) == active_idx)
-            })
-            .filter_map(|(idx, n)| {
+        // Only a moving card can need painting outside the virtualized range.
+        let moving = active_idx.filter(|i| frame.is_some() && !visible.contains(i));
+        let items: Vec<AnyElement> = visible
+            .clone()
+            .chain(moving)
+            .filter_map(|idx| {
+                let n = list[idx];
                 let id = n.id.clone();
                 let is_active = active_id.as_deref() == Some(n.id.as_str());
                 let selected = if self.batch.enabled {
@@ -745,8 +878,16 @@ impl MyNoteApp {
         let reduce = cx.reduce_motion();
         let list_anim_id: SharedString = format!("list-view-{}", self.view_switch_seq).into();
 
-        let query_str = self.search_input.read(cx).value().to_string();
-        let has_query = !query_str.trim().is_empty();
+        let has_query = !self.search_input.read(cx).value().trim().is_empty();
+        let result_count = if tasks {
+            self.todos.rows.len()
+        } else {
+            list_len
+        };
+        #[cfg(all(test, windows))]
+        {
+            self.note_list_follow.result_badge = has_query.then_some(result_count);
+        }
         let search_focused = self.search_focused;
         let search_anim_id: SharedString = format!("search-focus-{}", self.search_focus_seq).into();
 
@@ -764,120 +905,7 @@ impl MyNoteApp {
                     .p(px(14.))
                     .pb(px(10.))
                     .gap(px(10.))
-                    .when(self.batch.enabled || tasks, |panel| {
-                        panel.child(self.selection_header(cx))
-                    })
-                    .when(!self.batch.enabled && !tasks, |panel| {
-                        panel.child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(5.))
-                                .child(
-                                    h_flex()
-                                        .items_baseline()
-                                        .gap(px(8.))
-                                        .child(
-                                            div()
-                                                .text_size(px(15.))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(t::fg())
-                                                .child(self.view_title()),
-                                        )
-                                        .when(self.widths()[1] >= 300., |row| {
-                                            row.child(
-                                                div()
-                                                    .text_size(px(12.))
-                                                    .text_color(t::fg3())
-                                                    .child(count_label),
-                                            )
-                                        }),
-                                )
-                                .when(self.view == "api", |row| {
-                                    row.child(
-                                        div()
-                                            .id("review-proposals")
-                                            .pressable()
-                                            .text_size(px(12.))
-                                            .text_color(t::violet())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.open_reviews(0, cx)
-                                            }))
-                                            .child("审阅提案"),
-                                    )
-                                })
-                                .when(self.view == "recent", |row| {
-                                    row.child(
-                                        h_flex()
-                                            .gap(px(10.))
-                                            .text_size(px(11.5))
-                                            .text_color(t::fg2())
-                                            .child(
-                                                div()
-                                                    .id("toggle-recent")
-                                                    .pressable()
-                                                    .hover(|hover| hover.text_color(t::amber()))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.workspace.paused =
-                                                            !this.workspace.paused;
-                                                        this.show_toast(
-                                                            if this.workspace.paused {
-                                                                "已暂停访问记录"
-                                                            } else {
-                                                                "已恢复访问记录"
-                                                            },
-                                                            false,
-                                                            cx,
-                                                        );
-                                                        this.checkpoint_workspace(true, cx);
-                                                        cx.notify();
-                                                    }))
-                                                    .child(if self.workspace.paused {
-                                                        "恢复记录"
-                                                    } else {
-                                                        "暂停记录"
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("clear-recent")
-                                                    .pressable()
-                                                    .hover(|hover| hover.text_color(t::red()))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.workspace.recent.clear();
-                                                        this.show_toast(
-                                                            "已清空最近访问",
-                                                            false,
-                                                            cx,
-                                                        );
-                                                        this.checkpoint_workspace(true, cx);
-                                                        cx.notify();
-                                                    }))
-                                                    .child("清空"),
-                                            ),
-                                    )
-                                })
-                                .when(self.is_trash_view() && !self.trash_notes.is_empty(), |s| {
-                                    s.child(
-                                        div()
-                                            .id("btn-empty-trash")
-                                            .px(px(8.))
-                                            .py(px(3.))
-                                            .rounded(px(6.))
-                                            .bg(t::red_bg())
-                                            .text_size(px(11.5))
-                                            .text_color(t::red())
-                                            .hover(|h| h.bg(t::red_bg_hover()))
-                                            .active(|a| a.bg(t::red()).text_color(t::fg()))
-                                            .pressable()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.request_empty_trash(cx);
-                                            }))
-                                            .child("清空"),
-                                    )
-                                }),
-                        )
-                    })
+                    .child(self.list_header(count_label, cx))
                     .child(
                         h_flex()
                             .w_full()
@@ -886,6 +914,12 @@ impl MyNoteApp {
                             .child(
                                 h_flex()
                                     .id("note-search-box")
+                                    .map(|field| {
+                                        #[cfg(all(test, windows))]
+                                        let field = field
+                                            .track_scroll(&self.note_list_follow.search_anchor);
+                                        field
+                                    })
                                     .flex_1()
                                     .min_w(px(0.))
                                     .h(px(super::helpers::FIELD_HEIGHT))
@@ -942,7 +976,7 @@ impl MyNoteApp {
                                                 .text_size(px(10.5))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(t::amber())
-                                                .child(format!("{}", list_len)),
+                                                .child(result_count.to_string()),
                                         )
                                         .child(
                                             div()
