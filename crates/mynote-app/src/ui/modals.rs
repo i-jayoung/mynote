@@ -1046,8 +1046,8 @@ impl MyNoteApp {
                             .hover(|h| h.bg(t::amber_hover()))
                             .active(|a| a.bg(t::amber_active()))
                             .pressable()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.minimize_to_tray(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.minimize_to_tray(window, cx);
                             }))
                             .child(if cfg!(target_os = "macos") {
                                 "隐藏到菜单栏"

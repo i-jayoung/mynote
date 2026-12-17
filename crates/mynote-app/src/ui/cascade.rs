@@ -168,7 +168,7 @@ impl MyNoteApp {
             c.background_executor()
                 .timer(Duration::from_millis(160))
                 .await;
-            let _ = weak.update_in(c, |a, _, c| {
+            let _ = Self::update_owner(&weak, c, |a, _, c| {
                 if a.context_menu.as_ref().map(|m| m.seq) == Some(seq) {
                     a.cascade.hover = None;
                     a.cascade.keyboard = None;
@@ -219,7 +219,7 @@ impl MyNoteApp {
             c.background_executor()
                 .timer(Duration::from_millis(delay))
                 .await;
-            let _ = weak.update_in(c, move |a, w, c| {
+            let _ = Self::update_owner(&weak, c, move |a, w, c| {
                 if a.context_menu.as_ref().map(|m| m.seq) != Some(seq) {
                     return;
                 }

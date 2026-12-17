@@ -495,8 +495,14 @@ impl MyNoteApp {
             super::desktop_card::DesktopCardManager::protect_unsaved(&self.backend, cx);
         }
         super::desktop_card::DesktopCardManager::close_all(&self.backend, false, cx);
+        if !self.config.secure {
+            if !self.saving {
+                self.relock_all_notes(window, cx);
+            }
+            return;
+        }
         self.backend.clear_unlocked_passwords();
-        if !self.config.secure || self.guard.locked {
+        if self.guard.locked {
             return;
         }
         self.checkpoint_workspace(true, cx);

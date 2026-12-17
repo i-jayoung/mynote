@@ -214,6 +214,55 @@ impl DesktopCardManager {
         }
     }
 
+    // Card and editor share one UI thread. Publish protection changes directly
+    // instead of leaving a readable list entry until the next watcher poll.
+    fn main_ready_for_protection(id: &str, cx: &App) -> bool {
+        let Some((_, weak)) = cx.try_global::<Self>().and_then(|m| m.main_window.as_ref()) else {
+            return true;
+        };
+        let Some(view) = weak.upgrade() else {
+            return true;
+        };
+        let app = view.read(cx);
+        !app.guard.locked
+            && !app.guard.exclusive()
+            && !app.batch_busy
+            && !app.todos.busy
+            && !app.has_task_draft(id)
+            && !(app.active_note.as_ref().is_some_and(|n| n.id == id)
+                && (app.saving || app.save_inflight.is_some()))
+    }
+
+    pub(super) fn publish_protection(backend: &Arc<AppBackend>, updated: Note, cx: &mut App) {
+        Self::update_main_protection(backend, true, cx, |app, w, c| {
+            app.apply_note_protection(updated, w, c)
+        });
+    }
+
+    fn update_main_protection(
+        backend: &Arc<AppBackend>,
+        immediate_sync: bool,
+        cx: &mut App,
+        apply: impl FnOnce(&mut super::MyNoteApp, &mut Window, &mut Context<super::MyNoteApp>),
+    ) {
+        let target = cx.try_global::<Self>().and_then(|m| m.main_window.clone());
+        if let Some((win, weak)) = target
+            && let Ok(Ok(())) = win.update(cx, |_, w, c| {
+                weak.update(c, |app, c| {
+                    if Arc::ptr_eq(backend, &app.backend) && !app.guard.locked {
+                        apply(app, w, c);
+                    }
+                })
+            })
+        {
+            return;
+        }
+        let _ = backend.card_action_tx.send(CardToMainAction::VaultMutated {
+            updated: None,
+            immediate_sync,
+        });
+    }
+
     fn notify_main_registry_changed(cx: &mut App, message: Option<&'static str>) {
         let target = cx.try_global::<Self>().and_then(|m| m.main_window.clone());
         if let Some((win, weak_app)) = target {
@@ -2593,6 +2642,11 @@ impl DesktopCardView {
             return;
         };
 
+        if !DesktopCardManager::main_ready_for_protection(&nid, cx) {
+            self.crypto_error = Some("请先完成主窗口的编辑与保存".into());
+            cx.notify();
+            return;
+        }
         self.backend.mark_internal_write();
         let res = self.backend.vault.read().unwrap().encrypt_note(&nid, &p1);
         match res {
@@ -2613,16 +2667,10 @@ impl DesktopCardView {
                 self.backend.emit_event(VaultEvent {
                     kind: "updated".into(),
                     note_id: Some(nid.clone()),
-                    title: Some(updated.title),
+                    title: Some(updated.title.clone()),
                     source: Some("user".into()),
                 });
-                let _ = self
-                    .backend
-                    .card_action_tx
-                    .send(CardToMainAction::VaultMutated {
-                        updated: None,
-                        immediate_sync: true,
-                    });
+                DesktopCardManager::publish_protection(&self.backend, updated, cx);
                 cx.notify();
             }
             Err(e) => {
@@ -2675,13 +2723,25 @@ impl DesktopCardView {
                 });
                 self.suppress_input_events = false;
                 self.status_text = "已解锁 · 加密保存".into();
-                let _ = self
-                    .backend
-                    .card_action_tx
-                    .send(CardToMainAction::VaultMutated {
-                        updated: None,
-                        immediate_sync: false,
-                    });
+                // The shared password makes the editor editable immediately.
+                // Replace its locked placeholder in this same event.
+                DesktopCardManager::update_main_protection(
+                    &self.backend,
+                    false,
+                    cx,
+                    |app, w, c| {
+                        if app
+                            .active_note
+                            .as_ref()
+                            .is_some_and(|n| n.id == nid && n.encrypted)
+                            && !app.saving
+                            && app.save_inflight.is_none()
+                        {
+                            app.display_note(Some(decrypted), w, c);
+                        }
+                        c.notify();
+                    },
+                );
                 self.focus_body_at_end(window, cx);
                 cx.notify();
             }
@@ -2709,6 +2769,11 @@ impl DesktopCardView {
         if self.dirty {
             return;
         }
+        if !DesktopCardManager::main_ready_for_protection(&nid, cx) {
+            self.crypto_error = Some("请先完成主窗口的编辑与保存".into());
+            cx.notify();
+            return;
+        }
         self.backend.remove_unlocked_password(&nid);
         self.edit_base = None;
         self.crypto_panel = CardCryptoPanel::None;
@@ -2719,13 +2784,9 @@ impl DesktopCardView {
         self.suppress_input_events = false;
         self.status_text = "已锁定".into();
         self.focus_password(window, cx);
-        let _ = self
-            .backend
-            .card_action_tx
-            .send(CardToMainAction::VaultMutated {
-                updated: None,
-                immediate_sync: false,
-            });
+        DesktopCardManager::update_main_protection(&self.backend, false, cx, |app, w, c| {
+            app.relock_note_views(&nid, w, c)
+        });
         cx.notify();
     }
 
@@ -2758,6 +2819,11 @@ impl DesktopCardView {
                 return;
             }
         }
+        if !DesktopCardManager::main_ready_for_protection(&nid, cx) {
+            self.crypto_error = Some("请先完成主窗口的编辑与保存".into());
+            cx.notify();
+            return;
+        }
         self.backend.mark_internal_write();
         let res = self
             .backend
@@ -2788,16 +2854,10 @@ impl DesktopCardView {
                 self.backend.emit_event(VaultEvent {
                     kind: "updated".into(),
                     note_id: Some(nid.clone()),
-                    title: Some(plain.title),
+                    title: Some(plain.title.clone()),
                     source: Some("user".into()),
                 });
-                let _ = self
-                    .backend
-                    .card_action_tx
-                    .send(CardToMainAction::VaultMutated {
-                        updated: None,
-                        immediate_sync: true,
-                    });
+                DesktopCardManager::publish_protection(&self.backend, plain, cx);
                 self.focus_body_at_end(window, cx);
                 cx.notify();
             }

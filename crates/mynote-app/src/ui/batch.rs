@@ -163,7 +163,7 @@ impl MyNoteApp {
                     completed
                 })
                 .await;
-            let _ = weak.update_in(cx, |this, window, cx| {
+            let _ = Self::update_owner(&weak, cx, |this, window, cx| {
                 this.batch_busy = false;
                 if this.guard.locked || !Arc::ptr_eq(&this.backend, &backend_check) {
                     return;

@@ -12,6 +12,14 @@ pub(super) struct Review {
     preview: Option<(Note, Note)>,
 }
 
+impl Review {
+    pub(super) fn references(&self, id: &str) -> bool {
+        self.preview
+            .as_ref()
+            .is_some_and(|(before, after)| before.id == id || after.id == id)
+    }
+}
+
 fn describe(note: &Note, names: super::folder_names::FolderNames) -> String {
     format!(
         "{} / {}   ·   {}   ·   {}",

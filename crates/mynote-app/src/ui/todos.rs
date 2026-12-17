@@ -686,7 +686,7 @@ impl MyNoteApp {
                 .background_executor()
                 .spawn(async move { job.write(backend, root) })
                 .await;
-            let _ = weak.update_in(cx, |a, w, c| {
+            let _ = Self::update_owner(&weak, cx, |a, w, c| {
                 if !Arc::ptr_eq(&a.session, &session) {
                     return;
                 }
@@ -867,6 +867,47 @@ impl MyNoteApp {
     pub(super) fn new_todo(&mut self, text: String, w: &mut Window, c: &mut Context<Self>) {
         self.todo_form(Dialog::Edit, vec![], text, w, c)
     }
+    pub(super) fn has_task_draft(&self, id: &str) -> bool {
+        let refers = |row: &Row| row.line.as_ref().is_some_and(|(key, _)| key == id);
+        (self.overlay == ActiveOverlay::Todo && self.todos.form.rows.iter().any(refers))
+            || self
+                .todos
+                .retry
+                .as_ref()
+                .is_some_and(|(rows, _, _)| rows.iter().any(refers))
+    }
+
+    pub(super) fn hide_note_tasks(&mut self, id: &str, c: &mut Context<Self>) {
+        let refers = |row: &Row| row.line.as_ref().is_some_and(|(key, _)| key == id);
+        let t = &mut self.todos;
+        t.stamp = None;
+        t.rows.retain(|r| !refers(r));
+        if t.menu
+            .as_ref()
+            .is_some_and(|(_, row)| row.as_ref().is_some_and(refers))
+        {
+            t.menu = None;
+        }
+        if t.jump.as_ref().is_some_and(|(key, _, _)| key == id) {
+            t.jump = None;
+        }
+        if t.undo
+            .as_ref()
+            .is_some_and(|(_, job)| job.notes.iter().any(|n| n.base.id == id))
+        {
+            t.undo = None;
+        }
+        if t.form.rows.iter().any(refers) {
+            t.form = Form::default();
+            if self.overlay == ActiveOverlay::Todo {
+                self.close_overlay(c);
+            }
+            if self.closing_overlay == Some(ActiveOverlay::Todo) {
+                self.closing_overlay = None;
+            }
+        }
+    }
+
     pub(super) fn release_todo_form(&mut self) {
         self.todos.form = Form::default();
     }

@@ -1072,6 +1072,45 @@ fn run_window(
                             });
                             check_mode_frames(&view, handle.into(), cx).await;
                             check_folder_hover(&view, handle.into(), cx).await;
+                            cx.update(|c| {
+                                c.update_window(handle.into(), |_, w, c| {
+                                    view.update(c, |a, c| check_note_protection(a, w, c));
+                                }).unwrap();
+                                let app = view.read(c);
+                                let backend = app.backend.clone();
+                                let id = app.active_note.as_ref().unwrap().id.clone();
+                                let encrypted = backend.vault.read().unwrap().encrypt_note(&id, "card-test").unwrap();
+                                desktop_card::DesktopCardManager::publish_protection(&backend, encrypted, c);
+                                let app = view.read(c);
+                                assert!(app.is_active_note_locked());
+                                assert!(app.notes.iter().any(|n| n.id == id && n.encrypted));
+                                assert!(app.search.cached(&id).is_none());
+                                println!("native card protection notification passed");
+                            });
+                            // Let the real refresh and accessibility focus notifications
+                            // finish while the native HWND still exists.
+                            for _ in 0..200 {
+                                cx.background_executor().timer(Duration::from_millis(50)).await;
+                                if cx.update(|c| {
+                                    let a = view.read(c);
+                                    !a.pending_refresh && a.refresh_job.is_none() && a.catalog_job.is_none()
+                                }) { break; }
+                            }
+                            cx.update(|c| {
+                                let a = view.read(c);
+                                assert!(!a.pending_refresh && a.refresh_job.is_none() && a.catalog_job.is_none());
+                                let note = a.active_note.as_ref().unwrap();
+                                assert!(a.is_active_note_locked() && note.body.is_empty());
+                                assert!(a.notes.iter().any(|n| n.id == note.id && n.encrypted));
+                                assert!(a.search.cached(&note.id).is_none());
+                                assert!(!a.search.matches(&note.id, "synthetic-body-47291"));
+                            });
+                            // Closing the desktop task card must not stop the main poller
+                            // responsible for security, sync and watcher notifications.
+                            let before = cx.update(|c| view.read(c).guard.tick);
+                            cx.background_executor().timer(Duration::from_millis(400)).await;
+                            assert!(cx.update(|c| view.read(c).guard.tick > before));
+                            println!("post-lock refresh and main window polling passed");
                         }
                         reached.store(samples + 10, Ordering::Release);
                         times.sort();
@@ -1091,6 +1130,108 @@ fn run_window(
         if stress { 2010 } else { 50 }
     );
     Ok(())
+}
+
+fn check_note_protection(a: &mut MyNoteApp, w: &mut Window, c: &mut Context<MyNoteApp>) {
+    const MARKER: &str = "synthetic-body-47291";
+    let note = a
+        .backend
+        .vault
+        .read()
+        .unwrap()
+        .create_note(CreateNoteInput {
+            title: Some("加密回归测试".into()),
+            body: Some(format!("{MARKER}\n- [ ] {MARKER}")),
+            ..Default::default()
+        })
+        .unwrap();
+    let id = &note.id;
+    a.update_catalog_note(&note);
+    a.select_note(Some(id.clone()), w, c);
+    assert!(a.search.matches(id, MARKER));
+    assert_eq!(a.search.knowledge[id].tasks.len(), 1);
+
+    // Keep a catalog scan in flight and inspect the very same UI turn.
+    a.refresh_vault_async(true, w, c);
+    a.open_crypto_dialog(
+        CryptoDialogMode::Encrypt {
+            note_id: id.clone(),
+            title: note.title.clone(),
+        },
+        w,
+        c,
+    );
+    for input in [&a.crypto_pass_input, &a.crypto_confirm_input] {
+        input.update(c, |s, c| s.set_value("test-only", w, c));
+    }
+    a.confirm_crypto_dialog(w, c);
+    assert!(a.is_active_note_locked());
+    assert!(a.body_input.read(c).value().is_empty());
+    let row = a.notes.iter().find(|n| n.id == *id).unwrap();
+    assert!(
+        row.encrypted && !row.snippet.contains(MARKER),
+        "locked note retained plaintext list row"
+    );
+    assert!(a.catalog_edits.contains(id));
+    let persisted = a.backend.vault.read().unwrap().get_note(id).unwrap();
+    assert!(persisted.encrypted && !persisted.body.contains(MARKER));
+    // Simulate the completion of an older scan after the lock.
+    let mut stale = vec![NoteSummary::from(&note)];
+    let mut index = search::Index::default();
+    index.update(&note);
+    a.merge_catalog_edits(&mut stale, &mut index, false);
+    assert!(
+        stale
+            .iter()
+            .any(|n| n.id == *id && n.encrypted && !n.snippet.contains(MARKER))
+    );
+    a.search = index;
+    assert!(a.search.cached(id).is_none());
+    assert!(!a.search.matches(id, MARKER));
+    assert!(a.search.knowledge[id].tasks.is_empty());
+
+    // A history modal may already contain plaintext when another surface locks the note.
+    for tray in [false, true] {
+        a.unlock_input
+            .update(c, |s, c| s.set_value("test-only", w, c));
+        a.unlock_active_note(w, c);
+        assert!(a.active_note.as_ref().unwrap().body.contains(MARKER));
+        assert!(!a.search.matches(id, MARKER));
+        a.history = Some(history::History::new(
+            a.active_note.clone().unwrap(),
+            vec![],
+        ));
+        a.open_overlay(ActiveOverlay::History, c);
+        if tray {
+            a.relock_all_notes(w, c);
+        } else {
+            a.lock_note(id, w, c);
+        }
+        assert!(a.is_active_note_locked());
+        assert!(a.history.is_none() && a.overlay == ActiveOverlay::None);
+        assert!(a.body_input.read(c).value().is_empty());
+        assert!(a.active_note.as_ref().unwrap().body.is_empty());
+        assert!(a.active_note_base.as_ref().unwrap().body.is_empty());
+        assert!(a.cached_outline.is_empty());
+        assert_eq!(a.cached_words, 0);
+    }
+
+    a.open_crypto_dialog(
+        CryptoDialogMode::DecryptRemove {
+            note_id: id.clone(),
+            title: note.title.clone(),
+        },
+        w,
+        c,
+    );
+    a.crypto_pass_input
+        .update(c, |s, c| s.set_value("test-only", w, c));
+    a.confirm_crypto_dialog(w, c);
+    let row = a.notes.iter().find(|n| n.id == *id).unwrap();
+    assert!(!row.encrypted && row.snippet.contains(MARKER));
+    assert!(a.search.matches(id, MARKER));
+    assert_eq!(a.search.knowledge[id].tasks.len(), 1);
+    println!("native note protection passed");
 }
 
 // Win32 schedules HWND destruction on the foreground executor. Drop the

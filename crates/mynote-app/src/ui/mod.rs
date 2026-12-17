@@ -291,6 +291,17 @@ impl Focusable for MyNoteApp {
 }
 
 impl MyNoteApp {
+    // Rendering the desktop task card also tracks this entity. Closing that
+    // card can clear GPUI's current-window mapping. Always target the window
+    // captured by spawn_in, including while the main window is hidden.
+    fn update_owner<R>(
+        weak: &gpui::WeakEntity<Self>,
+        cx: &mut gpui::AsyncWindowContext,
+        update: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> R,
+    ) -> anyhow::Result<R> {
+        cx.update(|window, app| weak.update(app, |this, cx| update(this, window, cx)))?
+    }
+
     pub fn new(backend: Arc<AppBackend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::with_catalog(backend, StartupCatalog::default(), window, cx)
     }
@@ -720,7 +731,7 @@ impl MyNoteApp {
                 }
 
                 {
-                    let ok = weak.update_in(cx, |this, window, cx| {
+                    let ok = Self::update_owner(&weak, cx, |this, window, cx| {
                         this.poll_updates(cx);
                         this.poll_backup(window, cx);
                         if this.poll_security(window, cx) {
@@ -739,13 +750,7 @@ impl MyNoteApp {
                             }
                             return;
                         }
-                        if this.pending_refresh
-                            && this.catalog_job.is_none()
-                            && this.refresh_job.is_none()
-                        {
-                            this.pending_refresh = false;
-                            this.refresh_vault_async(true, window, cx);
-                        }
+                        this.drain_pending_refresh(window, cx);
                         this.todo_tick(window, cx);
                         let viewport_changed = if this.view == "tasks" {
                             let scroll = &this.tab_ui.task_scroll;
@@ -822,6 +827,8 @@ impl MyNoteApp {
                                         && let Some(entry) =
                                             this.notes.iter_mut().find(|n| n.id == note.id)
                                         && !note.encrypted
+                                        // A card save queued before encryption cannot restore plaintext.
+                                        && !entry.encrypted
                                         && entry.file_path == note.file_path
                                         && entry.folder == note.folder
                                         && entry.tags == note.tags
@@ -1126,20 +1133,19 @@ impl MyNoteApp {
         }
         self.catalog_job = Some(cx.spawn_in(window, async move |weak, cx| {
             while let Some(stage) = rx.recv().await {
-                if weak
-                    .update_in(cx, |this, w, c| {
-                        if this.guard.locked
-                            || this.config.vault_path != root
-                            || this.apply_stage(stage, w, c)
-                        {
-                            this.catalog_job = None;
-                            c.notify();
-                            true
-                        } else {
-                            false
-                        }
-                    })
-                    .unwrap_or(true)
+                if Self::update_owner(&weak, cx, |this, w, c| {
+                    if this.guard.locked
+                        || this.config.vault_path != root
+                        || this.apply_stage(stage, w, c)
+                    {
+                        this.catalog_job = None;
+                        c.notify();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(true)
                 {
                     return;
                 }
@@ -1259,12 +1265,14 @@ impl MyNoteApp {
             self.pending_refresh = true;
             return;
         }
+        self.pending_refresh = false;
         self.load_todos(cx);
         let active_id = if reload_active && !self.saving && self.save_inflight.is_none() {
             self.active_note.as_ref().map(|n| n.id.clone())
         } else {
             None
         };
+        let active_sequence = self.note_switch_seq;
         let check_active_id = active_id.clone();
         let in_trash = self.is_trash_view();
 
@@ -1342,7 +1350,7 @@ impl MyNoteApp {
                 })
                 .await;
 
-            let _ = weak.update_in(cx, |this, window, cx| {
+            let _ = Self::update_owner(&weak, cx, |this, window, cx| {
                 this.refresh_job = None;
 
                 if this.guard.locked || this.config.vault_path != root {
@@ -1382,6 +1390,7 @@ impl MyNoteApp {
 
                 if reload_active
                     && !active_changed
+                    && this.note_switch_seq == active_sequence
                     && !this.saving
                     && this.save_inflight.is_none()
                     && in_trash == this.is_trash_view()
@@ -1389,9 +1398,13 @@ impl MyNoteApp {
                     && this.active_note.as_ref().map(|n| n.id.as_str()) == Some(aid.as_str())
                 {
                     match fetched {
-                        Ok((fresh, unlock_revoked)) => {
+                        Ok((mut fresh, unlock_revoked)) => {
                             if unlock_revoked {
                                 this.backend.remove_unlocked_password(&aid);
+                            }
+                            let locked = fresh.encrypted && !this.backend.is_note_unlocked(&aid);
+                            if locked {
+                                fresh.body = String::new();
                             }
                             let changed = this
                                 .active_note
@@ -1408,20 +1421,18 @@ impl MyNoteApp {
                                         || cur.encrypted != fresh.encrypted
                                 })
                                 .unwrap_or(true);
-                            if changed {
-                                let body_for_ui =
-                                    if fresh.encrypted && !this.backend.is_note_unlocked(&aid) {
-                                        String::new()
-                                    } else {
-                                        if fresh.encrypted {
-                                            this.backend.cache_decrypted_body(
-                                                &aid,
-                                                fresh.updated,
-                                                fresh.body.clone(),
-                                            );
-                                        }
-                                        fresh.body.clone()
-                                    };
+                            if changed && locked {
+                                this.discard_protected_views(&aid, cx);
+                                this.display_note(Some(fresh), window, cx);
+                            } else if changed {
+                                if fresh.encrypted {
+                                    this.backend.cache_decrypted_body(
+                                        &aid,
+                                        fresh.updated,
+                                        fresh.body.clone(),
+                                    );
+                                }
+                                let body_for_ui = fresh.body.clone();
                                 let new_hash = compute_content_hash(&fresh.id, &body_for_ui);
                                 this.suppress_editor_events = true;
                                 this.title_input.update(cx, |s, cx| {
@@ -1456,13 +1467,27 @@ impl MyNoteApp {
                 {
                     this.passive_select(Some(first_id), window, cx);
                 }
+                this.drain_pending_refresh(window, cx);
                 cx.notify();
             });
         }));
     }
 
-    /// Coalesce invalidations. The poller starts one background refresh after any
-    /// in-flight catalog has finished. Never walk the vault on the window thread.
+    // Drain invalidations at scan completion as well as on the periodic tick.
+    // Multiple writes during one scan need only one follow-up read.
+    fn drain_pending_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_refresh
+            && self.catalog_job.is_none()
+            && self.refresh_job.is_none()
+            && !self.guard.locked
+            && !self.guard.exclusive()
+            && self.guard.quitting.is_none()
+        {
+            self.refresh_vault_async(true, window, cx);
+        }
+    }
+
+    /// Coalesce invalidations without walking the vault on the window thread.
     pub(super) fn refresh_vault_data(&mut self, cx: &mut Context<Self>) {
         self.pending_refresh = true;
         if let Ok(config) = self.backend.config.try_read() {
@@ -1878,8 +1903,8 @@ impl MyNoteApp {
             self.active_outline_idx = Some(0);
         }
 
-        // In Edit-only mode, never pay Markdown AST / syntect cost until user switches to Split/Preview!
-        if self.mode == EditorMode::Edit && !force_preview {
+        // Drop a protected preview even in edit-only mode.
+        if self.mode == EditorMode::Edit && !force_preview && !locked {
             return;
         }
         if h == self.preview_synced_hash && !force_preview {
@@ -2508,7 +2533,7 @@ impl MyNoteApp {
                             .flatten()
                     })
                     .await;
-                let _ = weak.update_in(cx, |a, w, c| {
+                let _ = Self::update_owner(&weak, cx, |a, w, c| {
                     if !Arc::ptr_eq(&a.session, &session)
                         || a.open_request != request
                         || a.guard.locked
@@ -2518,7 +2543,15 @@ impl MyNoteApp {
                         return;
                     }
                     if let Some(n) = loaded {
-                        a.update_catalog_note(&n);
+                        // A slow startup read can predate a later protection change.
+                        if !a.catalog_edits.contains(&n.id)
+                            && !a
+                                .notes
+                                .iter()
+                                .any(|row| row.id == n.id && row.encrypted && !n.encrypted)
+                        {
+                            a.update_catalog_note(&n);
+                        }
                         if passive {
                             a.passive_select(Some(n.id), w, c)
                         } else {
@@ -2581,6 +2614,12 @@ impl MyNoteApp {
             self.show_toast("无法打开笔记，已保留当前内容", false, cx);
             return;
         }
+        self.display_note(loaded, window, cx);
+    }
+
+    fn display_note(&mut self, loaded: Option<Note>, window: &mut Window, cx: &mut Context<Self>) {
+        let old_id = self.active_note.as_ref().map(|n| n.id.clone());
+        let in_trash = self.is_trash_view();
         self.tab_ui.suggestions = None;
         self.tab_ui.repair = None;
         self.tab_ui.typing.reset();
@@ -2588,7 +2627,7 @@ impl MyNoteApp {
             self.tab_ui.knowledge_scroll.set_offset(Default::default());
         }
         self.active_note = loaded;
-        if !in_trash && !requested && self.workspace.id().is_some() {
+        if !in_trash && self.active_note.is_none() && self.workspace.id().is_some() {
             self.workspace.home();
         }
         if !in_trash && let Some(note) = &self.active_note {
@@ -2607,6 +2646,11 @@ impl MyNoteApp {
             self.note_list_follow.reveal(&note.id);
         } else if in_trash && let Some(note) = &self.active_note {
             self.note_list_follow.reveal(&note.id);
+        }
+        if self.is_active_note_locked()
+            && let Some(note) = self.active_note.as_mut()
+        {
+            note.body = String::new();
         }
         self.active_note_base = self.active_note.clone();
         self.backend
@@ -2867,6 +2911,85 @@ impl MyNoteApp {
         }
     }
 
+    fn clear_protected_preview(&mut self) {
+        self.preview_cache.clear();
+        self.stats_cache.clear();
+        self.preview_synced_hash = 0;
+        self.body_input_synced_hash = 0;
+    }
+
+    fn discard_protected_views(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.clear_protected_preview();
+        self.hide_note_tasks(id, cx);
+        if (self.active_note.as_ref().is_some_and(|n| n.id == id)
+            && matches!(self.overlay, ActiveOverlay::History | ActiveOverlay::Table))
+            || (self.overlay == ActiveOverlay::Reviews
+                && self.review.as_ref().is_some_and(|r| r.references(id)))
+        {
+            self.close_overlay(cx);
+        }
+    }
+
+    // The caller has saved the editor and revoked its password. Revoke all
+    // visible copies synchronously even when a disk read would fail.
+    fn relock_note_views(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.discard_protected_views(id, cx);
+        if self
+            .active_note
+            .as_ref()
+            .is_some_and(|n| n.id == id && n.encrypted)
+        {
+            self.open_request = self.open_request.wrapping_add(1);
+            let current = self.active_note.as_mut().map(|n| {
+                n.body = String::new();
+                n.clone()
+            });
+            self.display_note(current, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn relock_all_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.backend.clear_unlocked_passwords();
+        if let Some(id) = self
+            .active_note
+            .as_ref()
+            .filter(|n| n.encrypted)
+            .map(|n| n.id.clone())
+        {
+            self.relock_note_views(&id, window, cx);
+        } else {
+            self.clear_protected_preview();
+        }
+    }
+
+    // Publish the committed note before the next paint. This also fences older
+    // catalog scans, which could otherwise restore a plaintext summary and index.
+    fn apply_note_protection(
+        &mut self,
+        updated: Note,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.backend.remove_unlocked_password(&updated.id);
+        self.update_catalog_note(&updated);
+        self.todos.stamp = None;
+        if updated.encrypted {
+            self.discard_protected_views(&updated.id, cx);
+        }
+        if self
+            .active_note
+            .as_ref()
+            .is_some_and(|n| n.id == updated.id)
+        {
+            self.open_request = self.open_request.wrapping_add(1);
+            self.capture_position(cx);
+            self.display_note(Some(updated), window, cx);
+        }
+        self.guard.local_change(&self.config, true);
+        self.refresh_vault_data(cx);
+    }
+
     pub(super) fn lock_note(&mut self, note_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_note.as_ref().map(|n| n.id.as_str()) == Some(note_id) {
             self.flush_save_sync(cx);
@@ -2878,17 +3001,8 @@ impl MyNoteApp {
             return;
         }
         self.backend.remove_unlocked_password(note_id);
-        self.preview_cache.clear();
-        self.stats_cache.clear();
-        self.preview_synced_hash = 0;
-        self.body_input_synced_hash = 0;
+        self.relock_note_views(note_id, window, cx);
         desktop_card::DesktopCardManager::sync_note(note_id, cx);
-        if self.active_note.as_ref().map(|n| n.id.as_str()) == Some(note_id) {
-            let id_owned = note_id.to_string();
-            self.select_note(Some(id_owned), window, cx);
-        } else {
-            cx.notify();
-        }
         self.show_toast("笔记已锁定", false, cx);
     }
 
@@ -2964,12 +3078,23 @@ impl MyNoteApp {
             ActiveOverlay::CryptoDialog { mode } => mode.clone(),
             _ => return,
         };
+        if self.batch_busy || self.todos.busy || self.saving || self.save_inflight.is_some() {
+            self.show_toast("笔记正在保存，请稍后再试", false, cx);
+            return;
+        }
+        if !self.flush_desktop_cards(cx) {
+            return;
+        }
         let v1 = self.crypto_pass_input.read(cx).value().to_string();
         let v2 = self.crypto_confirm_input.read(cx).value().to_string();
         let v3 = self.crypto_confirm2_input.read(cx).value().to_string();
 
         match mode {
             CryptoDialogMode::Encrypt { note_id, .. } => {
+                if self.has_task_draft(&note_id) {
+                    self.show_toast("请先处理该笔记中未保存的待办输入", false, cx);
+                    return;
+                }
                 if v1.is_empty() {
                     self.show_toast("密码不能为空", false, cx);
                     return;
@@ -2986,17 +3111,10 @@ impl MyNoteApp {
                     .unwrap()
                     .encrypt_note(&note_id, &v1);
                 match res {
-                    Ok(_) => {
-                        self.backend.remove_unlocked_password(&note_id);
+                    Ok(updated) => {
                         self.close_overlay(cx);
-                        self.guard.local_change(&self.config, true);
-                        self.refresh_vault_data(cx);
+                        self.apply_note_protection(updated, window, cx);
                         desktop_card::DesktopCardManager::sync_note(&note_id, cx);
-                        if self.active_note.as_ref().map(|n| n.id.as_str())
-                            == Some(note_id.as_str())
-                        {
-                            self.select_note(Some(note_id), window, cx);
-                        }
                         self.show_toast("笔记已加密并锁定", false, cx);
                     }
                     Err(e) => self.show_toast(format!("加密失败：{}", e), false, cx),
@@ -3024,18 +3142,11 @@ impl MyNoteApp {
                     .unwrap()
                     .remove_note_encryption(&note_id, &v1);
                 match res {
-                    Ok(_) => {
+                    Ok(updated) => {
                         self.backend.auth_limiter.record_success(&rate_scope);
-                        self.backend.remove_unlocked_password(&note_id);
                         self.close_overlay(cx);
-                        self.guard.local_change(&self.config, true);
-                        self.refresh_vault_data(cx);
+                        self.apply_note_protection(updated, window, cx);
                         desktop_card::DesktopCardManager::sync_note(&note_id, cx);
-                        if self.active_note.as_ref().map(|n| n.id.as_str())
-                            == Some(note_id.as_str())
-                        {
-                            self.select_note(Some(note_id), window, cx);
-                        }
                         self.show_toast("已取消该笔记的加密保护", false, cx);
                     }
                     Err(e) => {
@@ -3083,6 +3194,7 @@ impl MyNoteApp {
                 match res {
                     Ok(updated) => {
                         self.backend.auth_limiter.record_success(&rate_scope);
+                        self.update_catalog_note(&updated);
                         if self.backend.is_note_unlocked(&note_id) {
                             self.backend.set_unlocked_password(note_id.clone(), v2);
                         }
@@ -4105,14 +4217,14 @@ impl MyNoteApp {
         }
     }
 
-    pub(super) fn minimize_to_tray(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn minimize_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_save_sync(cx);
         if self.saving || !self.flush_desktop_cards(cx) {
             return;
         }
         self.close_backup(false, cx);
         self.guard.pending = self.config.secure && self.config.local_path.is_none();
-        self.backend.clear_unlocked_passwords();
+        self.relock_all_notes(window, cx);
         desktop_card::DesktopCardManager::sync_from_vault_event(
             &mynote_core::VaultEvent {
                 kind: "updated".into(),
@@ -4676,7 +4788,7 @@ impl Render for MyNoteApp {
                             cx.stop_propagation();
                         }
                         ActiveOverlay::ConfirmClose => {
-                            this.minimize_to_tray(cx);
+                            this.minimize_to_tray(window, cx);
                             window.prevent_default();
                             cx.stop_propagation();
                         }
