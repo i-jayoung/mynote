@@ -916,7 +916,10 @@ impl AppConfig {
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = config_file_path();
+        self.save_to(&config_file_path())
+    }
+
+    pub fn save_to(&self, path: &std::path::Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -931,7 +934,7 @@ impl AppConfig {
         }
         redacted.secrets(true)?;
         let raw = serde_json::to_string_pretty(&redacted)?;
-        crate::secure_vault::atomic(&path, raw.as_bytes())?;
+        crate::secure_vault::atomic(path, raw.as_bytes())?;
         Ok(())
     }
 }

@@ -118,6 +118,7 @@ enum DragKind {
 
 struct ManagedCard {
     card_id: u64,
+    root: std::path::PathBuf,
     note_id: Option<String>,
     window: AnyWindowHandle,
     view: WeakEntity<DesktopCardView>,
@@ -131,8 +132,9 @@ struct ManagedCard {
 #[derive(Default)]
 pub struct DesktopCardManager {
     next_id: u64,
+    restore_epoch: u64,
     cards: HashMap<u64, ManagedCard>,
-    opening_cards: HashMap<u64, Option<String>>,
+    opening_cards: HashMap<u64, (std::path::PathBuf, Option<String>)>,
     main_window: Option<(AnyWindowHandle, WeakEntity<super::MyNoteApp>)>,
     // When a forced lock coincides with a failed write, keep only ciphertext
     // until this vault is unlocked. Never write an older draft over a live note.
@@ -196,6 +198,16 @@ impl DesktopCardManager {
     ) {
         Self::init(cx);
         cx.global_mut::<Self>().main_window = Some((window, app));
+    }
+
+    pub fn request_quit(cx: &mut App) {
+        let main = cx.try_global::<Self>().and_then(|m| m.main_window.clone());
+        if let Some((_, app)) = main
+            && app.update(cx, |a, c| a.quit_app(c)).is_ok()
+        {
+            return;
+        }
+        cx.quit();
     }
 
     pub fn open_note_in_main(note_id: String, force_reload: bool, cx: &mut App) {
@@ -291,7 +303,7 @@ impl DesktopCardManager {
                     .any(|c| c.note_id.as_deref() == Some(note_id))
                     || m.opening_cards
                         .values()
-                        .any(|id| id.as_deref() == Some(note_id))
+                        .any(|(_, id)| id.as_deref() == Some(note_id))
             })
             .unwrap_or(false)
     }
@@ -310,7 +322,20 @@ impl DesktopCardManager {
             let _ = win.update(cx, |_, window, _| {
                 window.remove_window();
             });
-            Self::unregister_card(card_id, &backend, true, cx);
+            Self::unregister_card(card_id, &backend, cx);
+            return false;
+        }
+        let pending = cx
+            .global::<Self>()
+            .opening_cards
+            .iter()
+            .find(|(_, (_, id))| id.as_ref() == Some(&note_id))
+            .map(|(key, _)| *key);
+        if let Some(key) = pending
+            && let Some((root, _)) = cx.global_mut::<Self>().opening_cards.remove(&key)
+        {
+            backend.save_desktop_card(&root, &note_id, None);
+            Self::sync_open_ids(&backend, cx);
             return false;
         }
         Self::open_or_focus_note(backend, Some(note_id), None, true, cx);
@@ -328,7 +353,7 @@ impl DesktopCardManager {
     pub fn summon_from_hotkey(backend: Arc<AppBackend>, cx: &mut App) {
         Self::init(cx);
         let mgr = cx.global::<Self>();
-        if mgr.opening_cards.values().any(|id| id.is_none()) {
+        if mgr.opening_cards.values().any(|(_, id)| id.is_none()) {
             return;
         }
         let existing_draft = mgr
@@ -347,15 +372,31 @@ impl DesktopCardManager {
         Self::open_or_focus_note(backend, None, None, false, cx);
     }
 
+    pub(super) fn defer_restore(backend: Arc<AppBackend>, cx: &mut App) {
+        let epoch = cx.global::<Self>().restore_epoch;
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(140))
+                .await;
+            cx.update(|cx| {
+                if cx.global::<Self>().restore_epoch == epoch {
+                    Self::restore_persisted(backend, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Restores persisted desktop cards from `AppConfig` on startup (or after vault unlock).
     /// Validates note IDs off the UI thread so startup and unlock never block rendering.
     pub fn restore_persisted(backend: Arc<AppBackend>, cx: &mut App) {
         Self::init(cx);
-        let Ok(vault_locked) = backend.vault.try_read().map(|v| v.locked()) else {
-            return;
-        };
-        if vault_locked {
-            return;
+        match backend.vault.try_read() {
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Self::defer_restore(backend.clone(), cx);
+            }
+            Ok(v) if !v.locked() => (),
+            _ => return,
         }
         Self::retry_drafts(&backend, cx);
         let (root, saved) = {
@@ -365,9 +406,9 @@ impl DesktopCardManager {
         if saved.is_empty() {
             return;
         }
+        let epoch = cx.global::<Self>().restore_epoch;
         let check_backend = backend.clone();
         let check_root = root.clone();
-        let check_saved = saved.clone();
         cx.spawn(async move |cx| {
             let valid_ids = cx
                 .background_executor()
@@ -379,7 +420,7 @@ impl DesktopCardManager {
                     if vault.root() != check_root || vault.locked() {
                         return ids;
                     }
-                    for st in &check_saved {
+                    for st in &saved {
                         if vault.get_note(&st.note_id).is_ok() {
                             ids.insert(st.note_id.clone());
                         }
@@ -388,15 +429,25 @@ impl DesktopCardManager {
                 })
                 .await;
             cx.update(|cx| {
-                let still_same_root = backend
-                    .vault
-                    .try_read()
-                    .ok()
-                    .is_some_and(|v| v.root() == root && !v.locked());
-                if !still_same_root {
+                if cx.global::<Self>().restore_epoch != epoch {
                     return;
                 }
-                for st in saved {
+                match backend.vault.try_read() {
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        return Self::defer_restore(backend.clone(), cx);
+                    }
+                    Ok(v) if v.root() == root && !v.locked() => (),
+                    _ => return,
+                }
+                // A close during validation takes precedence over the startup snapshot.
+                let current = {
+                    let cfg = backend.config.read().unwrap();
+                    if cfg.vault_path != root {
+                        return;
+                    }
+                    cfg.desktop_cards.clone()
+                };
+                for st in current {
                     if !valid_ids.contains(&st.note_id) {
                         continue;
                     }
@@ -411,7 +462,6 @@ impl DesktopCardManager {
                         cx,
                     );
                 }
-                Self::persist_all(&backend, cx);
             });
         })
         .detach();
@@ -491,12 +541,13 @@ impl DesktopCardManager {
     }
 
     /// Closes all floating desktop cards (e.g. when locking secure vault or switching vaults).
-    pub fn close_all(backend: &Arc<AppBackend>, clear_persisted: bool, cx: &mut App) {
+    pub fn close_all(backend: &Arc<AppBackend>, cx: &mut App) {
         if !cx.has_global::<Self>() {
             return;
         }
         let handles: Vec<AnyWindowHandle> = {
             let mgr = cx.global_mut::<Self>();
+            mgr.restore_epoch = mgr.restore_epoch.wrapping_add(1);
             mgr.opening_cards.clear();
             mgr.cards.drain().map(|(_, c)| c.window).collect()
         };
@@ -507,9 +558,6 @@ impl DesktopCardManager {
         }
         if let Ok(mut g) = backend.open_card_note_ids.write() {
             g.clear();
-        }
-        if clear_persisted {
-            backend.save_desktop_cards_config(Vec::new());
         }
         let _ = backend
             .card_action_tx
@@ -576,7 +624,7 @@ impl DesktopCardManager {
             if mgr
                 .opening_cards
                 .values()
-                .any(|id| id.as_deref() == Some(nid.as_str()))
+                .any(|(_, id)| id.as_deref() == Some(nid.as_str()))
             {
                 return;
             }
@@ -606,11 +654,13 @@ impl DesktopCardManager {
         }
 
         let work = active_work_area();
+        let root = backend.config.read().unwrap().vault_path.clone();
         let (card_id, card_count, occupied_slots) = {
             let mgr = cx.global_mut::<Self>();
             mgr.next_id += 1;
             let cid = mgr.next_id;
-            mgr.opening_cards.insert(cid, note_id.clone());
+            mgr.opening_cards
+                .insert(cid, (root.clone(), note_id.clone()));
             let slots: Vec<(f32, f32)> = mgr.cards.values().map(|c| (c.dock_y, c.dock_h)).collect();
             (
                 cid,
@@ -621,6 +671,9 @@ impl DesktopCardManager {
 
         let initial_note: Option<Note> = note_id.as_deref().and_then(|nid| {
             let vault = backend.vault.read().unwrap();
+            if vault.root() != root || vault.locked() {
+                return None;
+            }
             let mut raw = vault.get_note(nid).ok()?;
             if raw.encrypted {
                 if let Some(cached) = backend.cached_decrypted_body(nid, raw.updated) {
@@ -672,6 +725,22 @@ impl DesktopCardManager {
             (rect, dy, false, false)
         };
 
+        if focus_on_open && let Some(id) = &note_id {
+            backend.save_desktop_card(
+                &root,
+                id,
+                Some(DesktopCardState {
+                    note_id: id.clone(),
+                    x: expanded_rect.x,
+                    y: expanded_rect.y,
+                    width: expanded_rect.w,
+                    height: expanded_rect.h,
+                    dock_y,
+                    pinned,
+                    docked: start_docked,
+                }),
+            );
+        }
         let init_frame = if start_docked {
             DesktopRect::new(work.right() - DOCK_W, dock_y, DOCK_W, dock_h)
         } else {
@@ -704,7 +773,8 @@ impl DesktopCardManager {
                 .global_mut::<DesktopCardManager>()
                 .opening_cards
                 .remove(&card_id)
-                .is_none();
+                .is_none()
+                || backend_for_open.config.read().unwrap().vault_path != root;
             let occupied = DesktopCardManager::other_dock_slots(card_id, cx);
             let dock_y = fit_dock_y(work, dock_y, dock_h, &occupied);
             let view = cx.new(|cx| {
@@ -735,6 +805,7 @@ impl DesktopCardManager {
                     card_id,
                     ManagedCard {
                         card_id,
+                        root,
                         note_id: note_id_for_reg,
                         window: win_handle,
                         view: weak_view,
@@ -746,7 +817,7 @@ impl DesktopCardManager {
                     },
                 );
             }
-            DesktopCardManager::persist_all(&backend_for_open, cx);
+            DesktopCardManager::persist_card(card_id, &backend_for_open, cx);
             if focus_on_open {
                 Self::notify_main_registry_changed(cx, Some("已钉到桌面"));
             }
@@ -760,13 +831,15 @@ impl DesktopCardManager {
                 eprintln!("[MyNote] Failed to open desktop card window: {err:?}");
                 cx.update(|cx| {
                     if cx.has_global::<DesktopCardManager>()
-                        && cx
+                        && let Some((root, id)) = cx
                             .global_mut::<DesktopCardManager>()
                             .opening_cards
                             .remove(&card_id)
-                            .is_some()
                         && focus_on_open
                     {
+                        if let Some(id) = id {
+                            backend.save_desktop_card(&root, &id, None);
+                        }
                         Self::notify_main_registry_changed(cx, Some("打开桌面卡片失败"));
                     }
                 });
@@ -775,16 +848,17 @@ impl DesktopCardManager {
         .detach();
     }
 
-    fn unregister_card(card_id: u64, backend: &Arc<AppBackend>, persist: bool, cx: &mut App) {
+    fn unregister_card(card_id: u64, backend: &Arc<AppBackend>, cx: &mut App) {
         if !cx.has_global::<Self>() {
             return;
         }
-        cx.global_mut::<Self>().cards.remove(&card_id);
-        if persist {
-            Self::persist_all(backend, cx);
-        } else {
-            Self::sync_open_ids(backend, cx);
+        let Some(card) = cx.global_mut::<Self>().cards.remove(&card_id) else {
+            return;
+        };
+        if let Some(id) = card.note_id {
+            backend.save_desktop_card(&card.root, &id, None);
         }
+        Self::sync_open_ids(backend, cx);
     }
 
     fn sync_open_ids(backend: &Arc<AppBackend>, cx: &mut App) {
@@ -806,34 +880,27 @@ impl DesktopCardManager {
         Self::notify_main_registry_changed(cx, None);
     }
 
-    fn persist_all(backend: &Arc<AppBackend>, cx: &mut App) {
-        if !cx.has_global::<Self>() {
+    fn persist_card(card_id: u64, backend: &Arc<AppBackend>, cx: &mut App) {
+        let Some(c) = cx.global::<Self>().cards.get(&card_id) else {
             return;
-        }
-        let states: Vec<DesktopCardState> = {
-            let mgr = cx.global::<Self>();
-            let mut s: Vec<DesktopCardState> = mgr
-                .cards
-                .values()
-                .filter_map(|c| {
-                    let nid = c.note_id.as_ref()?;
-                    Some(DesktopCardState {
-                        note_id: nid.clone(),
-                        x: c.expanded_rect.x,
-                        y: c.expanded_rect.y,
-                        width: c.expanded_rect.w,
-                        height: c.expanded_rect.h,
-                        dock_y: c.dock_y,
-                        pinned: c.pinned,
-                        docked: c.docked,
-                    })
-                })
-                .collect();
-            s.sort_by(|a, b| a.note_id.cmp(&b.note_id));
-            s
         };
+        if let Some(nid) = &c.note_id {
+            backend.save_desktop_card(
+                &c.root,
+                nid,
+                Some(DesktopCardState {
+                    note_id: nid.clone(),
+                    x: c.expanded_rect.x,
+                    y: c.expanded_rect.y,
+                    width: c.expanded_rect.w,
+                    height: c.expanded_rect.h,
+                    dock_y: c.dock_y,
+                    pinned: c.pinned,
+                    docked: c.docked,
+                }),
+            );
+        }
         Self::sync_open_ids(backend, cx);
-        backend.save_desktop_cards_config(states);
     }
 
     fn other_dock_slots(exclude_card_id: u64, cx: &App) -> Vec<(f32, f32)> {
@@ -1211,7 +1278,7 @@ impl DesktopCardView {
             {
                 return false;
             }
-            DesktopCardManager::unregister_card(card_id, &backend_close, true, cx);
+            DesktopCardManager::unregister_card(card_id, &backend_close, cx);
             true
         });
 
@@ -1282,11 +1349,23 @@ impl DesktopCardView {
         if let Some(n) = native {
             let target = init_target;
             cx.spawn_in(window, async move |this, cx| {
+                if !this
+                    .read_with(cx, |card, c| {
+                        c.global::<DesktopCardManager>()
+                            .cards
+                            .contains_key(&card.card_id)
+                    })
+                    .unwrap_or(false)
+                {
+                    return;
+                }
                 n.configure_floating();
                 if let Some(rect) = target {
                     n.set_frame(rect);
                 }
-                n.show_window(focus_immediately && !start_docked);
+                if !cfg!(test) {
+                    n.show_window(focus_immediately && !start_docked);
+                }
                 n.invalidate_shadow();
                 let _ = this.update_in(cx, |card, window, cx| {
                     window.refresh();
@@ -1302,7 +1381,7 @@ impl DesktopCardView {
                     cx.notify();
                 });
 
-                if focus_immediately && !start_docked {
+                if !cfg!(test) && focus_immediately && !start_docked {
                     cx.background_executor()
                         .timer(Duration::from_millis(35))
                         .await;
@@ -1418,6 +1497,11 @@ impl DesktopCardView {
             .cards
             .get_mut(&self.card_id)
         {
+            if entry.note_id != self.note_id
+                && let Some(old) = &entry.note_id
+            {
+                self.backend.save_desktop_card(&entry.root, old, None);
+            }
             entry.note_id.clone_from(&self.note_id);
             entry.expanded_rect = self.expanded_rect;
             entry.dock_y = self.dock_y;
@@ -1425,7 +1509,7 @@ impl DesktopCardView {
             entry.pinned = self.pinned;
             entry.docked = self.mode == CardMode::DockedRight;
         }
-        DesktopCardManager::persist_all(&self.backend, cx);
+        DesktopCardManager::persist_card(self.card_id, &self.backend, cx);
     }
 
     fn on_window_blurred(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1554,7 +1638,10 @@ impl DesktopCardView {
         };
         self.anim_gen = self.anim_gen.wrapping_add(1);
         let seq = self.anim_gen;
-        self.begin_transition(CardTransition::DockingOut);
+        let reduced = cx.reduce_motion();
+        if !reduced {
+            self.begin_transition(CardTransition::DockingOut);
+        }
         cx.notify();
 
         let glide_end_x = (from_rect.x + 110.0).min(work.right() - from_rect.w * 0.45);
@@ -1562,33 +1649,39 @@ impl DesktopCardView {
 
         cx.spawn_in(window, async move |this, cx| {
             // Phase 1: Silky X-axis glide toward right edge while fading opacity 1 -> 0 (0 ResizeBuffers!)
-            let out_start = std::time::Instant::now();
-            loop {
-                let p = (out_start.elapsed().as_secs_f32() * 1000.0 / DOCK_OUT_MS).clamp(0.0, 1.0);
-                let still_valid = this
-                    .read_with(cx, |card, _| card.anim_gen == seq)
-                    .unwrap_or(false);
-                if !still_valid {
-                    return;
+            if !reduced {
+                let out_start = std::time::Instant::now();
+                loop {
+                    let p =
+                        (out_start.elapsed().as_secs_f32() * 1000.0 / DOCK_OUT_MS).clamp(0.0, 1.0);
+                    let still_valid = this
+                        .read_with(cx, |card, _| card.anim_gen == seq)
+                        .unwrap_or(false);
+                    if !still_valid {
+                        return;
+                    }
+                    let x = from_rect.x + (glide_end_x - from_rect.x) * ease_in_cubic(p);
+                    native.set_position(x, from_rect.y);
+                    if p >= 1.0 {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(ANIM_FRAME_MS))
+                        .await;
                 }
-                let x = from_rect.x + (glide_end_x - from_rect.x) * ease_in_cubic(p);
-                native.set_position(x, from_rect.y);
-                if p >= 1.0 {
-                    break;
-                }
-                cx.background_executor()
-                    .timer(Duration::from_millis(ANIM_FRAME_MS))
-                    .await;
             }
-
-            // Phase 2: Single native resize while opacity == 0.0 -> 100% invisible swap, zero visual pop!
+            // Change window size only between the two fade phases.
             let switched = this
                 .update_in(cx, |card, window, cx| {
                     if card.anim_gen != seq {
                         return false;
                     }
                     card.mode = CardMode::DockedRight;
-                    card.begin_transition(CardTransition::DockingIn);
+                    card.begin_transition(if reduced {
+                        CardTransition::Idle
+                    } else {
+                        CardTransition::DockingIn
+                    });
                     card.crypto_panel = CardCryptoPanel::None;
                     card.clear_crypto_inputs(window, cx);
                     card.sync_manager_meta(cx);
@@ -1597,6 +1690,11 @@ impl DesktopCardView {
                 })
                 .unwrap_or(false);
             if !switched {
+                return;
+            }
+            if reduced {
+                native.set_frame(dock_target);
+                native.invalidate_shadow();
                 return;
             }
             native.set_frame(DesktopRect::new(
@@ -1657,7 +1755,8 @@ impl DesktopCardView {
             let dh = self.current_dock_height(cx);
             DesktopRect::new(work.right() - DOCK_W, self.dock_y, DOCK_W, dh)
         });
-        let was_docked = self.mode == CardMode::DockedRight;
+        let reduced = cx.reduce_motion();
+        let was_docked = self.mode == CardMode::DockedRight && !reduced;
         if was_docked {
             self.begin_transition(CardTransition::ExpandingOut);
             cx.notify();
@@ -1701,7 +1800,11 @@ impl DesktopCardView {
                         return false;
                     }
                     card.mode = CardMode::Expanded;
-                    card.begin_transition(CardTransition::ExpandingIn);
+                    card.begin_transition(if reduced {
+                        CardTransition::Idle
+                    } else {
+                        CardTransition::ExpandingIn
+                    });
                     card.dock_hovered = false;
                     card.hover_watch_gen = card.hover_watch_gen.wrapping_add(1);
                     card.sync_manager_meta(cx);
@@ -1713,8 +1816,14 @@ impl DesktopCardView {
                 return;
             }
 
-            native.set_frame(DesktopRect::new(start_x, target.y, target.w, target.h));
-            native.bring_to_front_and_focus();
+            native.set_frame(if reduced {
+                target
+            } else {
+                DesktopRect::new(start_x, target.y, target.w, target.h)
+            });
+            if !cfg!(test) {
+                native.bring_to_front_and_focus();
+            }
             let _ = this.update_in(cx, |card, window, cx| {
                 if card.anim_gen != seq || card.mode != CardMode::Expanded {
                     return;
@@ -1730,6 +1839,10 @@ impl DesktopCardView {
                 cx.notify();
             });
 
+            if reduced {
+                native.invalidate_shadow();
+                return;
+            }
             // Phase 3: Silky X-axis glide into remembered position with synchronized opacity 0 -> 1
             let in_start = std::time::Instant::now();
             loop {
@@ -1838,12 +1951,11 @@ impl DesktopCardView {
         cx.notify();
     }
 
-    fn toggle_pin(&mut self, cx: &mut Context<Self>) {
+    fn toggle_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pinned = !self.pinned;
         self.blur_gen = self.blur_gen.wrapping_add(1);
-        if self.pinned {
-            self.anim_gen = self.anim_gen.wrapping_add(1);
-            self.transition = CardTransition::Idle;
+        if self.pinned && self.transition == CardTransition::DockingOut {
+            self.expand_and_focus(window, cx);
         }
         self.sync_manager_meta(cx);
         cx.notify();
@@ -1854,7 +1966,7 @@ impl DesktopCardView {
         if self.dirty {
             return;
         }
-        DesktopCardManager::unregister_card(self.card_id, &self.backend, true, cx);
+        DesktopCardManager::unregister_card(self.card_id, &self.backend, cx);
         window.remove_window();
     }
 
@@ -2477,7 +2589,7 @@ impl DesktopCardView {
         let Ok(mut raw) = vault.get_note(nid) else {
             // Note was deleted or moved to trash -> close its desktop card cleanly
             drop(vault);
-            DesktopCardManager::unregister_card(self.card_id, &self.backend, true, cx);
+            DesktopCardManager::unregister_card(self.card_id, &self.backend, cx);
             window.remove_window();
             return;
         };
@@ -3681,8 +3793,8 @@ impl DesktopCardView {
                                             t::bg3()
                                         })
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_pin(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_pin(window, cx);
                                     }))
                                     .child(
                                         Icon::new(if self.pinned {
@@ -3909,9 +4021,10 @@ impl DesktopCardView {
 
 impl Render for DesktopCardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self
-            .panel_start
-            .is_some_and(|t| t.elapsed() >= Duration::from_millis(165))
+        if cx.reduce_motion()
+            || self
+                .panel_start
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(165))
         {
             self.panel_start = None;
         }
@@ -3923,6 +4036,99 @@ impl Render for DesktopCardView {
             CardMode::Expanded => self.render_expanded_card(window, cx),
         }
     }
+}
+
+#[cfg(all(test, windows))]
+pub(super) async fn check_restore(
+    backend: Arc<AppBackend>,
+    ids: &[String],
+    cx: &mut gpui::AsyncApp,
+) {
+    use DesktopCardManager as Manager;
+    let background = cx.background_executor().clone();
+    let wait = |ms| background.timer(Duration::from_millis(ms));
+    let saved = || {
+        backend.flush_desktop_cards_config().unwrap();
+        let data = std::fs::read(backend.card_config_dir.path().join("config.json")).unwrap();
+        let cfg: mynote_core::AppConfig = serde_json::from_slice(&data).unwrap();
+        assert_eq!(
+            cfg.desktop_cards,
+            backend.config.read().unwrap().desktop_cards
+        );
+        cfg.desktop_cards
+            .iter()
+            .map(|s| s.note_id.clone())
+            .collect::<HashSet<_>>()
+    };
+    let with_card =
+        |cx: &mut gpui::AsyncApp,
+         id: &str,
+         f: fn(&mut DesktopCardView, &mut Window, &mut Context<DesktopCardView>)| {
+            cx.update(|c| {
+                let entry = c
+                    .global::<Manager>()
+                    .cards
+                    .values()
+                    .find(|card| card.note_id.as_deref() == Some(id))
+                    .expect("live note card");
+                let (win, view) = (entry.window, entry.view.clone());
+                win.update(c, |_, w, c| {
+                    w.draw(c).clear(c);
+                    view.update(c, |card, c| f(card, w, c)).unwrap();
+                })
+                .unwrap();
+            });
+        };
+    cx.update(|c| {
+        assert!(Manager::toggle_note(backend.clone(), ids[0].clone(), c));
+        assert!(!Manager::toggle_note(backend.clone(), ids[0].clone(), c));
+        assert!(
+            saved().is_empty(),
+            "cancelling a pending window must unpin it"
+        );
+        for id in ids {
+            assert!(Manager::toggle_note(backend.clone(), id.clone(), c));
+        }
+        assert_eq!(saved(), ids.iter().cloned().collect());
+        Manager::close_all(&backend, c);
+        let _busy = backend.vault.write().unwrap();
+        Manager::restore_persisted(backend.clone(), c);
+    });
+    for _ in 0..100 {
+        wait(20).await;
+        if cx.update(|c| c.global::<Manager>().cards.len() == 2) {
+            break;
+        }
+    }
+    assert_eq!(saved(), ids.iter().cloned().collect());
+    with_card(cx, &ids[1], DesktopCardView::dock_to_right);
+    wait(520).await;
+    with_card(cx, &ids[1], |card, w, c| {
+        assert_eq!(card.transition, CardTransition::Idle);
+        assert_eq!(card.mode, CardMode::DockedRight);
+        card.expand_and_focus(w, c);
+    });
+    wait(500).await;
+    with_card(cx, &ids[1], |card, _, _| {
+        assert_eq!(card.transition, CardTransition::Idle);
+        assert_eq!(card.mode, CardMode::Expanded);
+    });
+    cx.update(|c| Manager::restore_persisted(backend.clone(), c));
+    with_card(cx, &ids[0], DesktopCardView::close_card);
+    assert_eq!(saved(), HashSet::from([ids[1].clone()]));
+    cx.update(|c| {
+        Manager::close_all(&backend, c);
+        Manager::restore_persisted(backend.clone(), c);
+    });
+    wait(420).await;
+    assert!(!cx.update(|c| Manager::is_note_open(&ids[0], c)));
+    with_card(cx, &ids[1], DesktopCardView::close_card);
+    assert!(saved().is_empty());
+    assert!(
+        ids.iter()
+            .all(|id| backend.vault.read().unwrap().get_note(id).is_ok())
+    );
+    eprintln!("desktop note restore, dock, expand, individual close and restart passed");
 }
 
 #[cfg(test)]

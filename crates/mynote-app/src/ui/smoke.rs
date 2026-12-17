@@ -415,6 +415,8 @@ fn run_window(
                                 }
                                 if step == 5 {
                                     check_task_card(&view,handle.into(),cx).await;
+                                    let backend = cx.update(|c| view.read(c).backend.clone());
+                                    desktop_card::check_restore(backend, &ids[..2], cx).await;
                                 }
                                 if step==12{
                                     check_note_task_motion(&view,handle.into(),cx).await;
@@ -1968,6 +1970,41 @@ async fn check_task_card(
     wait(380).await;
     let initial = frame(cx, None);
     assert_eq!((initial.0, initial.3), (218., 2));
+    let saved =
+        |cx: &mut gpui::AsyncApp| cx.update(|c| view.update(c, |a, c| a.probe_saved_card(c)));
+    assert_eq!(saved(cx), (2, false), "normal quit retains both pins");
+    // Force an atomic replacement failure in the temporary vault. A successful
+    // retry must not require restarting or discarding the in-memory workspace.
+    cx.update(|c| {
+        view.update(c, |a, c| {
+            let path = workspace::Workspace::path(&a.backend.vault.read().unwrap()).unwrap();
+            let previous = path.with_extension("probe-backup");
+            std::fs::rename(&path, &previous).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            let paused = a.workspace.paused;
+            a.workspace.paused = !paused;
+            a.checkpoint_workspace(true, c);
+            assert!(a.tab_ui.write_failed);
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(previous, &path).unwrap();
+            a.checkpoint_workspace(true, c);
+            assert!(!a.tab_ui.write_failed);
+            a.workspace.paused = paused;
+        })
+    });
+    assert_eq!(saved(cx), (2, false));
+    let restart = |cx: &mut gpui::AsyncApp| {
+        cx.update(|c| {
+            handle
+                .update(c, |_, w, c| {
+                    view.update(c, |a, c| a.probe_restore_card(w, c))
+                })
+                .unwrap();
+        })
+    };
+    restart(cx);
+    wait(380).await;
+    assert_eq!(frame(cx, None).3, 2, "normal restart restores both tasks");
     assert!(frame(cx, Some((120., 84.))).4, "card-local selection");
     for index in 0..2 {
         let original = cx.update(|c| view.read(c).probe_card(index).unwrap().1);
@@ -2099,8 +2136,16 @@ async fn check_task_card(
     frame(cx, Some((290., 28.)));
     wait(185).await;
     frame(cx, Some((245., 100.)));
+    assert_eq!(saved(cx), (2, true), "hide is durable before the fade ends");
     wait(350).await;
     assert_eq!(status(cx), (2, true, false), "hide retains both pins");
+    restart(cx);
+    wait(100).await;
+    assert_eq!(
+        status(cx),
+        (2, true, false),
+        "hidden stays hidden across restart"
+    );
     cx.update(|c| {
         handle
             .update(c, |_, w, c| view.update(c, |a, c| a.show_todo_card(w, c)))
@@ -2134,6 +2179,14 @@ async fn check_task_card(
         wait(300).await;
         assert_eq!(frame(cx, None).0, 163.);
     }
+    assert_eq!(saved(cx), (0, false));
+    restart(cx);
+    wait(380).await;
+    assert_eq!(
+        status(cx),
+        (0, false, true),
+        "a deliberately open empty card is restored"
+    );
     pin(cx);
     wait(90).await;
     frame(cx, Some((258., 28.)));
@@ -2142,9 +2195,31 @@ async fn check_task_card(
     wait(300).await;
     assert_eq!(frame(cx, None).0, 58.);
     frame(cx, Some((322., 28.)));
+    assert_eq!(
+        saved(cx),
+        (0, true),
+        "quit during fade must not restore pins"
+    );
+    pin(cx);
+    wait(380).await;
+    assert_eq!(
+        status(cx),
+        (2, false, true),
+        "an old fade cannot close a reopened card"
+    );
+    assert_eq!(frame(cx, None).3, 2);
+    frame(cx, Some((322., 28.)));
+    assert_eq!(saved(cx), (0, true));
     for _ in 0..60 {
         wait(20).await;
         if status(cx) == (0, true, false) {
+            restart(cx);
+            wait(180).await;
+            assert_eq!(
+                status(cx),
+                (0, true, false),
+                "closed stays closed after restart"
+            );
             eprintln!(
                 "desktop task card selection, checks, progress, fold, menu, clear while open and close with unpin passed"
             );

@@ -43,6 +43,8 @@ impl Row {
 pub(super) struct Desktop {
     pub(super) pins: Vec<Pin>,
     hidden: bool,
+    // Distinguish an explicitly open empty card from a never-used desktop.
+    open_empty: bool,
     hide_done: bool,
     collapsed: bool,
     origin: Option<(f32, f32)>,
@@ -105,6 +107,9 @@ pub(super) struct Handle {
     window: Option<AnyWindowHandle>,
     opening: bool,
     attempted: bool,
+    // Only pin identities survive the fade. Re-resolve rows so locked notes stay private.
+    exit: Option<(Instant, Vec<Pin>)>,
+    pub(super) pin_epoch: u64,
     #[cfg(all(test, windows))]
     frame: std::cell::Cell<(f32, f32, bool, usize, bool)>,
 }
@@ -114,6 +119,22 @@ fn available(a: &MyNoteApp) -> bool {
 }
 
 impl MyNoteApp {
+    pub(in crate::ui) fn merge_startup_card(&self, saved: &mut Position) {
+        // A user can open or dismiss the popup while the old session is loading.
+        let live = &self.workspace.todo.desktop;
+        if live.hidden || live.open_empty {
+            let mut current = live.clone();
+            if self.todos.card.pin_epoch == 0 {
+                for pin in &saved.desktop.pins {
+                    if !current.pins.contains(pin) {
+                        current.pins.push(pin.clone());
+                    }
+                }
+            }
+            saved.desktop = current;
+        }
+    }
+
     fn handle_card_action(&mut self, action: Action, w: &mut Window, c: &mut Context<Self>) {
         if matches!(action, Action::Check(..) | Action::New) {
             if self.overlay != ActiveOverlay::None || self.batch.enabled {
@@ -128,18 +149,16 @@ impl MyNoteApp {
         }
         let d = &mut self.workspace.todo.desktop;
         match action {
-            Action::Close | Action::Hide => {
-                if matches!(action, Action::Close) {
-                    d.pins.clear();
-                }
-                d.hidden = true;
-                self.close_todo_card(c)
-            }
+            Action::Close | Action::Hide => unreachable!("dismissal is committed on click"),
             Action::Move(x, y) => d.origin = Some((x, y)),
             Action::Fold => d.collapsed = !d.collapsed,
             Action::Filter => d.hide_done = !d.hide_done,
             Action::Remove(pin) => d.pins.retain(|p| *p != pin),
-            Action::Clear => d.pins.clear(),
+            Action::Clear => {
+                d.pins.clear();
+                self.todos.card.pin_epoch = self.todos.card.pin_epoch.wrapping_add(1);
+                self.todos.form.pin_new = false;
+            }
             Action::Check(pin, expected) => {
                 if let Some(row) = self
                     .desktop_rows()
@@ -166,7 +185,10 @@ impl MyNoteApp {
     }
 
     fn desktop_rows(&self) -> Vec<Row> {
-        let pins = &self.workspace.todo.desktop.pins;
+        self.desktop_rows_for(&self.workspace.todo.desktop.pins)
+    }
+
+    fn desktop_rows_for(&self, pins: &[Pin]) -> Vec<Row> {
         if pins.is_empty() {
             return vec![];
         }
@@ -266,6 +288,9 @@ impl MyNoteApp {
     }
 
     pub(in crate::ui) fn close_todo_card(&mut self, c: &mut Context<Self>) {
+        // Window teardown on quit/lock must never change the user's saved pins.
+        self.todos.card.opening = false;
+        self.todos.card.exit = None;
         if let Some(handle) = self.todos.card.window.take() {
             let _ = handle.update(c, |_, window, _| window.remove_window());
         }
@@ -273,7 +298,9 @@ impl MyNoteApp {
     }
 
     pub(in crate::ui) fn show_todo_card(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.todos.card.exit = None;
         self.workspace.todo.desktop.hidden = false;
+        self.workspace.todo.desktop.open_empty = true;
         self.workspace.todo.desktop.collapsed = false;
         if let Some(handle) = self.todos.card.window {
             if handle
@@ -299,7 +326,7 @@ impl MyNoteApp {
     pub(super) fn sync_todo_card(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let desktop = &self.workspace.todo.desktop;
         if !desktop.hidden
-            && !desktop.pins.is_empty()
+            && (desktop.open_empty || !desktop.pins.is_empty())
             && !self.todos.card.attempted
             && self.todos.loaded
             && !self.tab_ui.awaiting_workspace
@@ -344,14 +371,16 @@ impl MyNoteApp {
             let handle = w.window_handle();
             let valid = owner
                 .update(c, |a, _| {
-                    if !Arc::ptr_eq(&session, &a.session) {
+                    if !Arc::ptr_eq(&session, &a.session) || !a.todos.card.opening {
                         return false;
                     }
                     a.todos.card.opening = false;
-                    if !available(a) {
+                    if !available(a) || a.workspace.todo.desktop.hidden {
+                        a.todos.card.attempted = false;
                         return false;
                     }
                     a.todos.card.window = Some(handle);
+                    a.workspace.todo.desktop.open_empty = true;
                     true
                 })
                 .unwrap_or(false);
@@ -367,7 +396,6 @@ impl MyNoteApp {
                     _observe: observe,
                     more: false,
                     selection: None,
-                    closing: None,
                     motion: Default::default(),
                     height: 0.,
                     scroll: Default::default(),
@@ -443,7 +471,6 @@ struct Card {
     _observe: Option<Subscription>,
     more: bool,
     selection: Option<Pin>,
-    closing: Option<Instant>,
     motion: CardMotion,
     height: f32,
     scroll: ScrollHandle,
@@ -467,39 +494,68 @@ impl Card {
         (Arc::ptr_eq(&self.session, &a.session) && !a.guard.locked).then_some(a)
     }
     fn send(&mut self, action: Action, c: &mut Context<Self>) {
-        if self.closing.is_some() {
+        let Some(app) = self.live(c) else { return };
+        if app.todos.card.exit.is_some() || !available(app) {
             return;
         }
-        let closing = matches!(action, Action::Hide | Action::Close);
-        let fade = closing && !c.reduce_motion();
-        if fade {
-            self.closing = Some(Instant::now())
+        let owner = self.owner.clone();
+        let session = self.session.clone();
+        if matches!(action, Action::Hide | Action::Close) {
+            let at = Instant::now();
+            let fade = !c.reduce_motion();
+            self.motion
+                .entrance
+                .value(0., 1., EXIT_MS as f32, at, !fade);
+            self.more = false;
+            self.drag_seq = self.drag_seq.wrapping_add(1);
+            // Quit may run before the next frame. Only native teardown can wait.
+            let _ = owner.update(c, |a, c| {
+                let d = &mut a.workspace.todo.desktop;
+                d.hidden = true;
+                d.open_empty = false;
+                let outgoing = if matches!(action, Action::Close) {
+                    a.todos.form.pin_new = false;
+                    a.todos.card.pin_epoch = a.todos.card.pin_epoch.wrapping_add(1);
+                    std::mem::take(&mut d.pins)
+                } else {
+                    d.pins.clone()
+                };
+                a.todos.card.exit = Some((at, outgoing));
+                a.todos.stamp = None;
+                a.checkpoint_card_change(c);
+                c.notify();
+            });
+            c.spawn(async move |_, c| {
+                if fade {
+                    c.background_executor()
+                        .timer(Duration::from_millis(EXIT_MS))
+                        .await;
+                }
+                let _ = owner.update(c, |a, c| {
+                    if Arc::ptr_eq(&a.session, &session)
+                        && a.todos.card.exit.as_ref().is_some_and(|e| e.0 == at)
+                    {
+                        a.close_todo_card(c);
+                        c.notify();
+                    }
+                });
+            })
+            .detach();
+            c.notify();
+            return;
         }
         if !matches!(action, Action::Move(..) | Action::Expand) {
             self.more = false;
         }
-        let owner = self.owner.clone();
-        let session = self.session.clone();
         let main = self.main;
-        c.spawn(async move |weak, c| {
-            if fade {
-                c.background_executor()
-                    .timer(Duration::from_millis(EXIT_MS))
-                    .await;
-                if weak
-                    .update(c, |v, c| {
-                        v.closing = None;
-                        c.notify()
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-            }
+        c.spawn(async move |_, c| {
             c.update(|c| {
                 let _ = main.update(c, |_, w, c| {
                     let _ = owner.update(c, |a, c| {
-                        if !Arc::ptr_eq(&a.session, &session) || !available(a) {
+                        if !Arc::ptr_eq(&a.session, &session)
+                            || !available(a)
+                            || a.todos.card.exit.is_some()
+                        {
                             return;
                         }
                         a.handle_card_action(action, w, c);
@@ -648,7 +704,7 @@ impl Card {
             .when(selected, |r| r.child(track.mark()))
             .list_feedback(selected)
             .on_click(c.listener(move |v, _, _, c| {
-                if v.closing.is_none() {
+                if v.live(c).is_some_and(|a| a.todos.card.exit.is_none()) {
                     v.selection = Some(select.clone());
                     c.notify()
                 }
@@ -700,13 +756,15 @@ impl Render for Card {
             return div().size_full().bg(t::bg1()).into_any_element();
         }
         let d = &a.workspace.todo.desktop;
-        let rows = a.desktop_rows();
+        let exit = a.todos.card.exit.as_ref();
+        let pins = exit.map_or(&d.pins, |e| &e.1);
+        let rows = a.desktop_rows_for(pins);
         let total = rows.len();
         let done = rows.iter().filter(|r| r.done).count();
         let folded = d.collapsed && !self.more;
         let hide_done = d.hide_done;
-        let count = d.pins.len();
-        if self.selection.as_ref().is_some_and(|p| !d.pins.contains(p)) {
+        let count = pins.len();
+        if self.selection.as_ref().is_some_and(|p| !pins.contains(p)) {
             self.selection = None;
         }
         let visible: Vec<_> = rows
@@ -723,12 +781,10 @@ impl Render for Card {
         let menu_alpha = motion.menu.value(menu_target, 0., 140., now, reduced);
         let open = u8::from(!folded) as f32;
         let arrow = motion.arrow.value(open, open, 220., now, reduced);
-        let entrance = motion.entrance.value(1., 0., 180., now, reduced);
-        let alpha = self.closing.map_or(entrance, |at| {
-            let p =
-                (now.saturating_duration_since(at).as_secs_f32() * 1000. / EXIT_MS as f32).min(1.);
-            entrance * (1. - p * p)
-        });
+        let opacity_target = u8::from(exit.is_none()) as f32;
+        let alpha = motion
+            .entrance
+            .value(opacity_target, 0., 180., now, reduced);
         // A folded popover must restore the actual list, not just allocate blank space.
         let expanded = 108. + CARD_ROW * n.clamp(1, 7) as f32;
         // The menu fits the minimum expanded card, including its bottom margin.
@@ -745,7 +801,7 @@ impl Render for Card {
             || fraction != goal
             || arrow != open
             || menu_alpha != menu_target
-            || alpha != 1.
+            || alpha != opacity_target
         {
             w.request_animation_frame();
         }
@@ -1092,6 +1148,27 @@ impl MyNoteApp {
     pub(in crate::ui) fn probe_card_status(&self) -> (usize, bool, bool) {
         let d = &self.workspace.todo.desktop;
         (d.pins.len(), d.hidden, self.todos.card.window.is_some())
+    }
+    pub(in crate::ui) fn probe_restore_card(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        self.close_todo_card(c);
+        self.todos.card = Default::default();
+        self.workspace.todo.desktop =
+            crate::ui::workspace::Workspace::load(&self.backend.vault.read().unwrap())
+                .unwrap()
+                .unwrap()
+                .todo
+                .desktop;
+        self.sync_todo_card(w, c);
+        c.notify();
+    }
+    pub(in crate::ui) fn probe_saved_card(&mut self, c: &mut Context<Self>) -> (usize, bool) {
+        self.checkpoint_workspace(true, c);
+        let saved = crate::ui::workspace::Workspace::load(&self.backend.vault.read().unwrap())
+            .unwrap()
+            .expect("saved workspace")
+            .todo
+            .desktop;
+        (saved.pins.len(), saved.hidden)
     }
 }
 #[cfg(test)]

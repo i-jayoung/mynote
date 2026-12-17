@@ -680,6 +680,7 @@ impl MyNoteApp {
         let recover = job.recover.is_some();
         let retry = job.draft.take();
         let pin_new = job.pin_new.take();
+        let pin_epoch = self.todos.card.pin_epoch;
         let changes = self.workspace.todo.desktop.changed_pins(&job);
         c.spawn_in(w, async move |weak, cx| {
             let result = cx
@@ -700,6 +701,7 @@ impl MyNoteApp {
                     ..Default::default()
                 });
                 if out.store.is_some()
+                    && a.todos.card.pin_epoch == pin_epoch
                     && let Some(id) = pin_new
                 {
                     let pins = &mut a.workspace.todo.desktop.pins;

@@ -163,7 +163,7 @@ fn main() {
                 cx.hide();
             }
         });
-        cx.on_action(|_: &AppQuit, cx| cx.quit());
+        cx.on_action(|_: &AppQuit, cx| ui::desktop_card::DesktopCardManager::request_quit(cx));
         cx.set_menus(vec![Menu {
             name: "MyNote".into(),
             items: vec![

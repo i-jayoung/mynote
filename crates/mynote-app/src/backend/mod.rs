@@ -21,7 +21,7 @@ use mynote_core::{
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -158,6 +158,7 @@ pub enum CardToMainAction {
         immediate_sync: bool,
     },
     CardRegistryChanged,
+    CardSettingsChanged(PathBuf),
 }
 
 const SKILL_TEMPLATE: &str = include_str!("../../../../skills/mynote/SKILL.md");
@@ -197,6 +198,10 @@ pub struct AppBackend {
     pub unlocked_passwords: RwLock<HashMap<String, Zeroizing<String>>>,
     pub unlocked_plaintexts: RwLock<HashMap<String, (i64, Zeroizing<String>)>>,
     pub open_card_note_ids: RwLock<HashSet<String>>,
+    card_config_dirty: AtomicBool,
+    card_config_writer: Mutex<()>,
+    #[cfg(test)]
+    pub(crate) card_config_dir: tempfile::TempDir,
     pub active_note_dir: RwLock<Option<PathBuf>>,
     pub last_internal_write_ms: AtomicI64,
     pub auth_limiter: AuthRateLimiter,
@@ -264,6 +269,10 @@ impl AppBackend {
             unlocked_passwords: RwLock::new(HashMap::new()),
             unlocked_plaintexts: RwLock::new(HashMap::new()),
             open_card_note_ids: RwLock::new(HashSet::new()),
+            card_config_dirty: AtomicBool::new(false),
+            card_config_writer: Mutex::new(()),
+            #[cfg(test)]
+            card_config_dir: tempfile::tempdir().unwrap(),
             active_note_dir: RwLock::new(None),
             last_internal_write_ms: AtomicI64::new(0),
             auth_limiter: AuthRateLimiter::default(),
@@ -352,34 +361,54 @@ impl AppBackend {
             .unwrap_or_default()
     }
 
-    pub fn save_desktop_cards_config(self: &Arc<Self>, cards: Vec<DesktopCardState>) {
-        use std::sync::atomic::AtomicU64;
-        static SAVE_GEN: AtomicU64 = AtomicU64::new(0);
-        static SAVE_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
-
+    // Patch one card. Other saved cards may still be waiting for native windows.
+    pub fn save_desktop_card(
+        self: &Arc<Self>,
+        root: &std::path::Path,
+        id: &str,
+        state: Option<DesktopCardState>,
+    ) {
         {
-            let Ok(mut cfg) = self.config.write() else {
-                return;
-            };
-            if cfg.desktop_cards == cards {
+            let mut cfg = self.config.write().unwrap();
+            if cfg.vault_path != root {
                 return;
             }
-            cfg.desktop_cards = cards;
+            let cards = &mut cfg.desktop_cards;
+            if cards.iter().find(|s| s.note_id == id) == state.as_ref() {
+                return;
+            }
+            cards.retain(|s| s.note_id != id);
+            if let Some(state) = state {
+                cards.push(state);
+                cards.sort_by(|a, b| a.note_id.cmp(&b.note_id));
+            }
+            self.card_config_dirty.store(true, Ordering::Release);
+            if cfg.local_path.is_some() {
+                let _ = self
+                    .card_action_tx
+                    .send(CardToMainAction::CardSettingsChanged(root.to_owned()));
+            }
         }
         let backend = self.clone();
-        let seq = SAVE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-        // Persist config.json off the UI thread so pin/dock/drag interactions never stall rendering.
         std::thread::spawn(move || {
-            let lock = SAVE_LOCK.get_or_init(|| Mutex::new(()));
-            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            // Serialize with settings changes and read the latest config, otherwise
-            // a delayed drag event can revert a token rotation or an account switch.
-            if SAVE_GEN.load(Ordering::Acquire) == seq
-                && let Ok(cfg) = backend.config.read()
-            {
-                let _ = cfg.save();
+            if backend.flush_desktop_cards_config().is_err() {
+                eprintln!("[MyNote] Could not save desktop card state");
             }
         });
+    }
+
+    pub fn flush_desktop_cards_config(&self) -> anyhow::Result<()> {
+        let _writer = self.card_config_writer.lock().unwrap();
+        if self.card_config_dirty.load(Ordering::Acquire) {
+            let cfg = self.config.read().unwrap();
+            // Native smoke tests must never overwrite the installed app's config.
+            #[cfg(not(test))]
+            cfg.save()?;
+            #[cfg(test)]
+            cfg.save_to(&self.card_config_dir.path().join("config.json"))?;
+            self.card_config_dirty.store(false, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// Marks an internal write initiated by MyNote so the filesystem watcher

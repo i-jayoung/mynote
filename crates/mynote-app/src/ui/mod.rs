@@ -899,6 +899,13 @@ impl MyNoteApp {
                                 CardToMainAction::CardRegistryChanged => {
                                     cx.notify();
                                 }
+                                CardToMainAction::CardSettingsChanged(path) => {
+                                    if this.config.vault_path == path
+                                        && this.config.local_path.is_some()
+                                    {
+                                        this.guard.local_change(&this.config, false);
+                                    }
+                                }
                             }
                         }
                         let mut need_async_refresh = false;
@@ -1080,16 +1087,7 @@ impl MyNoteApp {
             cx,
         );
         if !app.guard.locked {
-            let backend_restore = app.backend.clone();
-            cx.spawn(async move |_, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(140))
-                    .await;
-                cx.update(|cx| {
-                    desktop_card::DesktopCardManager::restore_persisted(backend_restore, cx);
-                });
-            })
-            .detach();
+            desktop_card::DesktopCardManager::defer_restore(app.backend.clone(), cx);
         }
         app
     }
@@ -1167,6 +1165,7 @@ impl MyNoteApp {
                 self.tab_ui.awaiting_workspace = false;
                 match *workspace {
                     Ok(Some(mut ws)) => {
+                        self.merge_startup_card(&mut ws.todo);
                         ws.merge_startup(std::mem::take(&mut self.workspace));
                         self.folder_tree.collapsed.clone_from(&ws.collapsed);
                         self.workspace = ws;
@@ -4262,8 +4261,16 @@ impl MyNoteApp {
             return;
         }
         self.checkpoint_workspace(true, cx);
+        if self.tab_ui.write_failed && !self.guard.locked {
+            self.show_toast("工作区保存失败，请检查写入权限后重试退出", false, cx);
+            return;
+        }
+        if self.backend.flush_desktop_cards_config().is_err() {
+            self.show_toast("桌面卡片配置保存失败，请检查写入权限后重试退出", false, cx);
+            return;
+        }
         self.close_todo_card(cx);
-        desktop_card::DesktopCardManager::close_all(&self.backend, false, cx);
+        desktop_card::DesktopCardManager::close_all(&self.backend, cx);
         self.folder_dropdown = None;
         self.backend.updates.lock().unwrap().restart = restart;
         self.start_exit_sync(cx);

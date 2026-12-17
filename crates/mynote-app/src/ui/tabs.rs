@@ -32,8 +32,10 @@ pub(super) struct TabUi {
     pub bounds: Option<[f32; 4]>,
     last_sync: Option<Instant>,
     fingerprint: Option<u64>,
-    saving_fingerprint: Option<u64>,
+    // One background writer per workspace. A final save cancels or joins it.
+    pending_save: Option<Arc<std::sync::Mutex<bool>>>,
     pub(super) blocked: bool,
+    pub(super) write_failed: bool,
     pub(super) awaiting_workspace: bool,
 }
 
@@ -193,10 +195,15 @@ impl MyNoteApp {
             .set_offset(gpui::point(px(0.), px(position.preview)));
     }
 
+    pub(super) fn checkpoint_card_change(&mut self, cx: &mut Context<Self>) {
+        self.tab_ui.last_sync = None;
+        self.checkpoint_workspace(false, cx);
+    }
+
     pub(super) fn checkpoint_workspace(&mut self, force: bool, cx: &mut Context<Self>) {
         if self.guard.locked
             || self.tab_ui.awaiting_workspace
-            || (!force && self.catalog_job.is_some())
+            || (!force && (self.catalog_job.is_some() || self.tab_ui.pending_save.is_some()))
             || self.tab_ui.blocked
             || (!force
                 && self
@@ -217,12 +224,17 @@ impl MyNoteApp {
         let mut hasher = DefaultHasher::new();
         bytes.hash(&mut hasher);
         let hash = hasher.finish();
-        if self.tab_ui.fingerprint == Some(hash)
-            || (!force && self.tab_ui.saving_fingerprint == Some(hash))
-        {
+        if self.tab_ui.pending_save.is_none() && self.tab_ui.fingerprint == Some(hash) {
+            self.tab_ui.write_failed = false;
             return;
         }
         if force {
+            if let Some(pending) = self.tab_ui.pending_save.take() {
+                // The previous write could already have replaced the file, even
+                // when the new state matches the last acknowledged fingerprint.
+                *pending.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                self.tab_ui.fingerprint = None;
+            }
             let result = {
                 let vault = self.backend.vault.read().unwrap();
                 if vault.root() != self.config.vault_path || vault.locked() {
@@ -235,16 +247,18 @@ impl MyNoteApp {
                     self.guard.schedule_sync(Instant::now());
                 }
                 self.tab_ui.fingerprint = Some(hash);
-                self.tab_ui.saving_fingerprint = None;
+                self.tab_ui.write_failed = false;
             } else {
-                self.tab_ui.blocked = true;
-                self.show_toast("无法保存工作区，本次仅保存在内存中", false, cx);
+                self.tab_ui.write_failed = true;
+                self.show_toast("暂时无法保存工作区，将自动重试", false, cx);
             }
             return;
         }
         // Periodic checkpoints run asynchronously with `try_read()` so a background cloud sync
         // holding `vault.write()` can NEVER stall the UI thread or trigger "Not Responding".
-        self.tab_ui.saving_fingerprint = Some(hash);
+        let pending = Arc::new(std::sync::Mutex::new(false));
+        self.tab_ui.pending_save = Some(pending.clone());
+        let writer = pending.clone();
         let backend = self.backend.clone();
         let root = self.config.vault_path.clone();
         let data = zeroize::Zeroizing::new(bytes);
@@ -252,6 +266,10 @@ impl MyNoteApp {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
+                    let cancelled = writer.lock().unwrap_or_else(|e| e.into_inner());
+                    if *cancelled {
+                        return Ok(false);
+                    }
                     let Ok(vault) = backend.vault.try_read() else {
                         return Ok(false);
                     };
@@ -262,9 +280,15 @@ impl MyNoteApp {
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if this.tab_ui.saving_fingerprint == Some(hash) {
-                    this.tab_ui.saving_fingerprint = None;
+                if !this
+                    .tab_ui
+                    .pending_save
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &pending))
+                {
+                    return;
                 }
+                this.tab_ui.pending_save = None;
                 match outcome {
                     Ok(true) => {
                         if this.config.local_path.is_some() {
@@ -272,11 +296,14 @@ impl MyNoteApp {
                                 .schedule_sync(Instant::now() + Duration::from_secs(2));
                         }
                         this.tab_ui.fingerprint = Some(hash);
+                        this.tab_ui.write_failed = false;
                     }
                     Ok(false) => {}
                     Err(_) => {
-                        this.tab_ui.blocked = true;
-                        this.show_toast("无法保存工作区，本次仅保存在内存中", false, cx);
+                        if !this.tab_ui.write_failed {
+                            this.show_toast("暂时无法保存工作区，将自动重试", false, cx);
+                        }
+                        this.tab_ui.write_failed = true;
                     }
                 }
             });

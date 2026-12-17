@@ -112,6 +112,7 @@ pub(super) struct Guard {
     active: bool,
     failures: u32,
     dirty_during_sync: bool,
+    exit_resync: bool,
     attempt: Option<SyncAttempt>,
     realtime: Option<RealtimeHandle>,
     inputs: HashMap<&'static str, Entity<InputState>>,
@@ -198,6 +199,7 @@ impl Guard {
             menu: "",
             failures: 0,
             dirty_during_sync: false,
+            exit_resync: false,
             attempt: None,
             realtime: None,
             quitting: None,
@@ -451,6 +453,13 @@ impl MyNoteApp {
         cx.notify()
     }
     pub fn start_exit_sync(&mut self, cx: &mut Context<Self>) {
+        // An in-flight cloud upload may have taken its profile snapshot before
+        // the final workspace checkpoint. Allow one follow-up within the same deadline.
+        self.guard.exit_resync = self.config.local_path.is_some()
+            && matches!(
+                self.guard.running.as_ref(),
+                Some((Cmd::Sync(_) | Cmd::RotateWriter | Cmd::Acknowledge, _))
+            );
         let has_pending = self.config.local_path.is_some()
             || self.guard.dirty_during_sync
             || self.guard.next.is_some()
@@ -472,9 +481,10 @@ impl MyNoteApp {
             });
         }
         if self.guard.running.is_some() {
-            self.guard.quitting = Some(Instant::now());
+            self.guard.quitting.get_or_insert_with(Instant::now);
             cx.notify();
         } else {
+            self.guard.quitting = None;
             self.close_backup(true, cx);
         }
     }
@@ -494,7 +504,7 @@ impl MyNoteApp {
         if !self.flush_desktop_cards(cx) {
             super::desktop_card::DesktopCardManager::protect_unsaved(&self.backend, cx);
         }
-        super::desktop_card::DesktopCardManager::close_all(&self.backend, false, cx);
+        super::desktop_card::DesktopCardManager::close_all(&self.backend, cx);
         if !self.config.secure {
             if !self.saving {
                 self.relock_all_notes(window, cx);
@@ -649,11 +659,7 @@ impl MyNoteApp {
                                     );
                                 }
                             }
-                            super::desktop_card::DesktopCardManager::close_all(
-                                &self.backend,
-                                false,
-                                cx,
-                            );
+                            super::desktop_card::DesktopCardManager::close_all(&self.backend, cx);
                             let quitting = self.guard.quitting.take();
                             self.close_todo_card(cx);
                             *self = Self::new(self.backend.clone(), window, cx);
@@ -854,7 +860,14 @@ impl MyNoteApp {
             }
         }
         if let Some(start) = self.guard.quitting {
-            if self.guard.running.is_none() || start.elapsed().as_secs() >= 10 {
+            if self.guard.running.is_none()
+                && self.guard.exit_resync
+                && !self.guard.locked
+                && self.guard.failures == 0
+                && start.elapsed().as_secs() < 10
+            {
+                self.start_exit_sync(cx);
+            } else if self.guard.running.is_none() || start.elapsed().as_secs() >= 10 {
                 self.guard.quitting = None;
                 self.close_backup(true, cx);
             }
