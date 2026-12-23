@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 // A tab keeps its visual identity when a preview is reused or reordered.
 // Session-local keys also distinguish multiple empty home tabs.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct TabKey(pub usize);
 
 impl Default for TabKey {
@@ -17,7 +17,7 @@ impl Default for TabKey {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub(super) struct Tab {
     #[serde(skip)]
     pub key: TabKey,

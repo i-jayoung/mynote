@@ -66,7 +66,14 @@ impl Coordinator {
         ok(json!({"id":n,"status":if previous["done"]==true {"merged"}else{"queued"}}))
     }
 
-    pub(super) fn desktop(&self, v: &str, action: &str, method: Method, b: &V) -> Res<Response> {
+    pub(super) fn desktop(
+        &self,
+        v: &str,
+        action: &str,
+        method: Method,
+        b: &V,
+        device: &str,
+    ) -> Res<Response> {
         let key = format!("desktop:{v}");
         let mut head = self.get(&key)?;
         match (action, method) {
@@ -95,6 +102,8 @@ impl Coordinator {
                 }
                 let next = json!({"epoch":b["epoch"],"verifier":b["verifier"],"profile":b["profile"],"revision":token()});
                 self.put(&key, next.clone(), 3153600000)?;
+                // A layout-only write has no note operation to wake other devices.
+                self.notify_vault_change(v, device, 0);
                 ok(next)
             }
             ("quarantine", Method::Post) => {

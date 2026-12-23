@@ -39,6 +39,19 @@ test("four native installers and four portable ZIPs must all verify before rollo
   }
 });
 
+test("0.6.4 signs both formats for two targets and preserves the previous downloads",()=>{
+  const store = memoryStore();
+  const previous = make("0.6.3");
+  publish(store, previous, key);
+  const release = make("0.6.4");
+  const files = JSON.parse(JSON.parse(release.envelope).payload).files;
+  assert.deepEqual(Object.keys(files).sort(), ["macos-arm64","macos-arm64-portable","windows-x64","windows-x64-portable"]);
+  publish(store, release, key);
+  verifyLive("0.6.4",publicKey(key),path=>store.get("desktop/"+path));
+  for (const [path, bytes] of previous.packages) assert.deepEqual(store.get(path), bytes);
+  assert.equal(make("0.6.5").packages.size, 8);
+});
+
 function memoryStore() {
   const objects=new Map();
   return {

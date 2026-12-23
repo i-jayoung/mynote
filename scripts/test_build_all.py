@@ -84,6 +84,11 @@ class PackagingTests(unittest.TestCase):
             for key in names:
                 self.assertIn(kit.stem + '/MyNote-0.4.4-' + key + '-portable.zip', package.namelist())
 
+    def test_limited_release_is_version_specific(self):
+        self.assertEqual(set(build_all.platforms('0.6.4')), {'windows-x64', 'macos-arm64'})
+        for version in ('0.6.3', '0.6.5'):
+            self.assertEqual(build_all.platforms(version), build_all.PLATFORMS)
+
     def test_wrong_machine_rejected(self):
         for platform in build_all.PLATFORMS:
             path = self.root / 'invalid.zip'

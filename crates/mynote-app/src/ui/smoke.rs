@@ -1115,6 +1115,7 @@ fn run_window(
                             println!("post-lock refresh and main window polling passed");
                             cx.update(|c| {
                                 c.update_window(handle.into(), |_, w, c| {
+                                    view.update(c, check_workspace_pull);
                                     super::app_lock::check_native_lock(&view, w, c);
                                 }).unwrap();
                             });
@@ -1137,6 +1138,33 @@ fn run_window(
         if stress { 2010 } else { 50 }
     );
     Ok(())
+}
+
+fn check_workspace_pull(a: &mut MyNoteApp, c: &mut Context<MyNoteApp>) {
+    let selected = a.active_note.as_ref().unwrap().id.clone();
+    let before = serde_json::to_value(&a.workspace).unwrap();
+    let mut other = a.workspace.clone();
+    other.widths = Some([222., 333.]);
+    other.collapsed.insert("remote-folder".into());
+    other
+        .list_sorts
+        .insert("f:remote-folder".into(), super::list_sort::ListSort::Title);
+    other.home();
+    let next = serde_json::to_value(other).unwrap();
+    a.receive_workspace(before, next, c);
+    assert_eq!(a.active_note.as_ref().unwrap().id, selected);
+    assert!(a.folder_tree.collapsed.contains("remote-folder"));
+    assert_eq!(a.workspace.widths, Some([222., 333.]));
+    assert_eq!(
+        a.workspace.list_sorts.get("f:remote-folder"),
+        Some(&super::list_sort::ListSort::Title)
+    );
+    let saved = super::workspace::Workspace::load(&a.backend.vault.read().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(saved.id().is_none());
+    assert!(saved.collapsed.contains("remote-folder"));
+    println!("incoming workspace applied without switching the active editor");
 }
 
 fn check_note_protection(a: &mut MyNoteApp, w: &mut Window, c: &mut Context<MyNoteApp>) {

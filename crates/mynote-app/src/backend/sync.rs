@@ -2,6 +2,7 @@ mod desktop;
 use super::AppBackend;
 use anyhow::{Context, Result, ensure};
 use desktop::Desktop;
+pub(crate) use desktop::merge::{canonical_workspace, workspace as merge_workspace};
 use mynote_core::credentials;
 use mynote_core::{
     AppConfig, Vault, VaultEvent, config_file_path,
@@ -126,16 +127,18 @@ pub struct Outcome {
     pub devices: Option<(String, Vec<serde_json::Value>, Vec<Header>)>,
 }
 impl AppBackend {
+    pub(super) fn save_config(&self, c: &AppConfig) -> Result<()> {
+        #[cfg(test)]
+        return c.save_to(&self.card_config_dir.path().join("config.json"));
+        #[cfg(not(test))]
+        c.save()
+    }
+
     pub fn update_settings(&self, f: impl FnOnce(&mut AppConfig)) -> Result<()> {
         let mut guard = self.config.write().unwrap();
         let mut c = guard.clone();
         f(&mut c);
-        #[cfg(test)]
-        if !c.server.starts_with("http://127.0.0.1:") {
-            c.save()?;
-        }
-        #[cfg(not(test))]
-        c.save()?;
+        self.save_config(&c)?;
         *guard = c;
         Ok(())
     }
@@ -821,6 +824,7 @@ fn desktop_switch() -> Result<()> {
     assert!(!backend.config.read().unwrap().local_api());
     assert!(backend.set_api_enabled(true).is_err());
     assert!(backend.get_mcp_info().stdio_config_json.contains("--cloud"));
+    desktop::check_two_devices(&backend, url, user, pw)?;
     backend.update_settings(|c| {
         assert_eq!(c.lock_minutes, 5);
         assert!(c.folder_order.is_empty());

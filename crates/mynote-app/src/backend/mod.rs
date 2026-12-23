@@ -158,6 +158,8 @@ pub enum CardToMainAction {
     },
     CardRegistryChanged,
     CardSettingsChanged(PathBuf),
+    RemoteCardsChanged(PathBuf, Vec<mynote_core::config::DesktopCardState>),
+    WorkspaceChanged(PathBuf, Box<(serde_json::Value, serde_json::Value)>),
 }
 
 const SKILL_TEMPLATE: &str = include_str!("../../../../skills/mynote/SKILL.md");
@@ -547,22 +549,34 @@ impl AppBackend {
         Ok(next)
     }
 
-    pub fn set_folder_order(&self, order: Vec<String>) -> anyhow::Result<AppConfig> {
+    fn edit_preferences(
+        &self,
+        root: &std::path::Path,
+        edit: impl FnOnce(&mut AppConfig),
+    ) -> anyhow::Result<AppConfig> {
         let mut cfg = self.config.write().unwrap();
-        cfg.folder_order = order;
-        cfg.save()?;
-        Ok(cfg.clone())
+        anyhow::ensure!(cfg.vault_path == root, "空间已切换");
+        let mut updated = cfg.clone();
+        edit(&mut updated);
+        self.save_config(&updated)?;
+        *cfg = updated.clone();
+        Ok(updated)
     }
 
-    pub fn update_shortcuts(&self, shortcuts: ShortcutConfig) -> anyhow::Result<AppConfig> {
-        let cfg_clone = {
-            let mut cfg = self.config.write().unwrap();
-            let mut updated = cfg.clone();
-            updated.shortcuts = shortcuts;
-            updated.save()?;
-            *cfg = updated.clone();
-            updated
-        };
+    pub fn set_folder_order(
+        &self,
+        root: &std::path::Path,
+        order: Vec<String>,
+    ) -> anyhow::Result<AppConfig> {
+        self.edit_preferences(root, |c| c.folder_order = order)
+    }
+
+    pub fn update_shortcuts(
+        &self,
+        root: &std::path::Path,
+        shortcuts: ShortcutConfig,
+    ) -> anyhow::Result<AppConfig> {
+        let cfg_clone = self.edit_preferences(root, |c| c.shortcuts = shortcuts)?;
         self.reload_hotkeys(&cfg_clone);
         Ok(cfg_clone)
     }

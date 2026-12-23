@@ -41,6 +41,10 @@ mod workspace;
 pub(crate) use search::StartupCatalog;
 pub(crate) use tabs::initial_bounds;
 
+pub(crate) fn default_workspace_json() -> serde_json::Value {
+    serde_json::to_value(workspace::Workspace::default()).expect("serialize default workspace")
+}
+
 fn show_local_storage(config: &mynote_core::AppConfig) -> bool {
     config.local_path.is_none() && config.username.is_empty()
 }
@@ -824,6 +828,16 @@ impl MyNoteApp {
                         }
                         this.drain_pending_refresh(window, cx);
                         if !locked {
+                            if this.guard.running.is_none()
+                                && let Some(previous) = this.guard.previous_cards.take()
+                                && this.flush_desktop_cards(cx)
+                            {
+                                desktop_card::DesktopCardManager::apply_synced_cards(
+                                    this.backend.clone(),
+                                    &previous,
+                                    cx,
+                                );
+                            }
                             this.todo_tick(window, cx);
                         }
                         let viewport_changed = if this.view == "tasks" {
@@ -977,6 +991,21 @@ impl MyNoteApp {
                                 }
                                 CardToMainAction::CardRegistryChanged => {
                                     cx.notify();
+                                }
+                                CardToMainAction::RemoteCardsChanged(root, previous) => {
+                                    if this.config.local_path.is_some()
+                                        && this.config.vault_path == root
+                                    {
+                                        this.guard.previous_cards.get_or_insert(previous);
+                                    }
+                                }
+                                CardToMainAction::WorkspaceChanged(root, change) => {
+                                    if this.config.local_path.is_some()
+                                        && this.config.vault_path == root
+                                    {
+                                        let (before, after) = *change;
+                                        this.receive_workspace(before, after, cx);
+                                    }
                                 }
                                 CardToMainAction::CardSettingsChanged(path) => {
                                     if this.config.vault_path == path
@@ -2405,9 +2434,20 @@ impl MyNoteApp {
             next.push(dragged_path.to_string());
         }
 
-        if let Ok(cfg) = self.backend.set_folder_order(next) {
-            self.config = cfg;
-            cx.notify();
+        self.save_folder_order(next, cx);
+    }
+
+    fn save_folder_order(&mut self, next: Vec<String>, cx: &mut Context<Self>) {
+        if next == self.config.folder_order {
+            return;
+        }
+        match self.backend.set_folder_order(&self.config.vault_path, next) {
+            Ok(cfg) => {
+                self.config.folder_order = cfg.folder_order;
+                self.guard.local_change(&self.config, true);
+                cx.notify();
+            }
+            Err(error) => self.show_toast(format!("保存文件夹顺序失败：{error}"), false, cx),
         }
     }
 
@@ -4014,6 +4054,7 @@ impl MyNoteApp {
                 match res {
                     Ok(new_p) => {
                         self.close_overlay(cx);
+                        self.remap_folder_settings(&old, Some(&new_p), cx);
                         let old_prefix = format!("f:{}/", old);
                         if self.view == format!("f:{}", old) {
                             self.view = format!("f:{}", new_p);
@@ -4125,6 +4166,7 @@ impl MyNoteApp {
         if let Err(e) = res {
             self.show_toast(format!("删除文件夹失败：{e}"), false, cx);
         } else {
+            self.remap_folder_settings(path, None, cx);
             let prefix = format!("{path}/");
             for note in &self.notes {
                 if note.folder == path || note.folder.starts_with(&prefix) {
@@ -4296,9 +4338,13 @@ impl MyNoteApp {
             ShortcutField::Workspace(index) => next.workspace[index] = norm.clone(),
         }
         self.recording_shortcut = None;
-        match self.backend.update_shortcuts(next.clone()) {
+        match self
+            .backend
+            .update_shortcuts(&self.config.vault_path, next.clone())
+        {
             Ok(cfg) => {
-                self.config = cfg;
+                self.config.shortcuts = cfg.shortcuts;
+                self.guard.local_change(&self.config, true);
                 bind_app_shortcuts(Some(&prev), &next, cx);
                 let message = if norm.is_empty() {
                     format!("已清除「{}」的快捷键", field.label())
@@ -4319,8 +4365,12 @@ impl MyNoteApp {
     pub(super) fn reset_shortcuts(&mut self, cx: &mut Context<Self>) {
         let prev = self.config.shortcuts.clone();
         let defaults = ShortcutConfig::default();
-        if let Ok(cfg) = self.backend.update_shortcuts(defaults.clone()) {
-            self.config = cfg;
+        if let Ok(cfg) = self
+            .backend
+            .update_shortcuts(&self.config.vault_path, defaults.clone())
+        {
+            self.config.shortcuts = cfg.shortcuts;
+            self.guard.local_change(&self.config, true);
             bind_app_shortcuts(Some(&prev), &defaults, cx);
             self.show_toast("已恢复全部默认快捷键", false, cx);
             cx.notify();

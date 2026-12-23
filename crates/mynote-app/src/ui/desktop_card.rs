@@ -389,6 +389,42 @@ impl DesktopCardManager {
 
     /// Restores persisted desktop cards from `AppConfig` on startup (or after vault unlock).
     /// Validates note IDs off the UI thread so startup and unlock never block rendering.
+    pub(super) fn apply_synced_cards(
+        backend: Arc<AppBackend>,
+        previous: &[DesktopCardState],
+        cx: &mut App,
+    ) {
+        Self::init(cx);
+        let (root, current) = {
+            let cfg = backend.config.read().unwrap();
+            (cfg.vault_path.clone(), cfg.desktop_cards.clone())
+        };
+        // Reopen only changed cards. Leave new, unsaved and unrelated windows alone.
+        let changed = |id: &str| {
+            previous
+                .iter()
+                .any(|old| old.note_id == id && !current.contains(old))
+        };
+        let mgr = cx.global_mut::<Self>();
+        mgr.restore_epoch = mgr.restore_epoch.wrapping_add(1);
+        mgr.opening_cards
+            .retain(|_, (path, id)| path != &root || !id.as_deref().is_some_and(changed));
+        let mut windows = Vec::new();
+        mgr.cards.retain(|_, card| {
+            if card.root == root && card.note_id.as_deref().is_some_and(changed) {
+                windows.push(card.window);
+                false
+            } else {
+                true
+            }
+        });
+        for handle in windows {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        Self::sync_open_ids(&backend, cx);
+        Self::restore_persisted(backend, cx);
+    }
+
     pub fn restore_persisted(backend: Arc<AppBackend>, cx: &mut App) {
         Self::init(cx);
         match backend.vault.try_read() {

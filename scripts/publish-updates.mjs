@@ -17,7 +17,14 @@ const suffixes = {
   ...installers,
   ...Object.fromEntries(Object.keys(installers).map(platform => [platform+"-portable", platform+"-portable.zip"])),
 };
-const packagesFor = version => rank(version) < rank("0.4.4") ? legacy : suffixes;
+const limited = JSON.parse(readFileSync(new URL("./release-targets.json", import.meta.url), "utf8"));
+function packagesFor(version) {
+  if (rank(version) < rank("0.4.4")) return legacy;
+  if (!Object.hasOwn(limited, version)) return suffixes;
+  const targets = limited[version];
+  assert(targets.length > 0 && targets.every(p => Object.hasOwn(installers, p)));
+  return Object.fromEntries(targets.flatMap(p => [p, p + "-portable"]).map(p => [p, suffixes[p]]));
+}
 const latest = "desktop/latest.json";
 const rank = v => {
   assert.equal(typeof v, "string");

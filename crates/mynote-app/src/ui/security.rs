@@ -105,6 +105,7 @@ impl SyncAttempt {
 pub(super) struct Guard {
     pub locked: bool,
     pub pending: bool,
+    pub previous_cards: Option<Vec<mynote_core::config::DesktopCardState>>,
     pub next: Option<Instant>,
     pub activity: Instant,
     pub status: String,
@@ -180,6 +181,7 @@ impl Guard {
             carets,
             locked: c.secure,
             pending: false,
+            previous_cards: None,
             next: Some(now),
             activity: now,
             tick: now,
@@ -369,7 +371,9 @@ impl MyNoteApp {
             if matches!(
                 cmd,
                 Cmd::Switch | Cmd::RestoreCopy(_) | Cmd::Login | Cmd::Logout
-            ) {
+            ) || (!automatic
+                && matches!(cmd, Cmd::Sync(_) | Cmd::Acknowledge | Cmd::RotateWriter))
+            {
                 self.checkpoint_workspace(true, cx);
             }
             if matches!(
@@ -633,6 +637,10 @@ impl MyNoteApp {
                 self.guard.last_transition_stage.clear();
                 let prev = self.config.shortcuts.clone();
                 self.config = self.backend.config.read().unwrap().clone();
+                if sync && self.config.shortcuts != prev {
+                    super::bind_app_shortcuts(Some(&prev), &self.config.shortcuts, cx);
+                    self.backend.reload_hotkeys(&self.config);
+                }
                 match res {
                     Ok(mut result) => {
                         if close_menu {
@@ -883,6 +891,7 @@ impl MyNoteApp {
             return replaced;
         }
         if self.guard.next.is_some_and(|t| now >= t)
+            && !self.tab_ui.awaiting_workspace
             && !self.todos.busy
             && !self.batch_busy
             && self.guard.running.is_none()

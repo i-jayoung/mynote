@@ -291,6 +291,11 @@ impl MyNoteApp {
         c.notify()
     }
 
+    pub(in crate::ui) fn reset_synced_todo_card(&mut self, c: &mut Context<Self>) {
+        self.close_todo_card(c);
+        self.todos.card.attempted = false;
+    }
+
     pub(in crate::ui) fn close_todo_card(&mut self, c: &mut Context<Self>) {
         // Window teardown on quit/lock must never change the user's saved pins.
         self.todos.card.opening = false;

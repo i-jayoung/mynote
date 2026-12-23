@@ -12,6 +12,8 @@ $tag = "v$Version"
 $platforms = @('windows-x64','macos-arm64','macos-x86_64')
 $modern = [version]$Version -ge [version]'0.4.4'
 if ($modern) { $platforms += 'windows-arm64' }
+$limited = Get-Content -LiteralPath "$PSScriptRoot/release-targets.json" -Raw | ConvertFrom-Json -AsHashtable
+if ($limited.ContainsKey($Version)) { $platforms = $limited[$Version] }
 $suffixes = foreach ($platform in $platforms) {
     if ($platform.StartsWith('windows-')) { "$platform-Setup.exe" } else { "$platform.pkg" }
     if ($modern) { "$platform-portable.zip" }

@@ -91,6 +91,56 @@ pub(super) fn upload(
     Ok(records)
 }
 
+/// A currently open vault may have written another draft while the download
+/// was running. Never replace a record that differs from our upload snapshot.
+pub(super) fn pull(
+    backend: &AppBackend,
+    c: &AppConfig,
+    remote: &CloudVault,
+    local: &Records,
+    records: &Records,
+) -> Result<()> {
+    for (name, (hash, object)) in records {
+        if local.get(name).is_some_and(|(h, _)| h == hash) {
+            continue;
+        }
+        let data = remote.fetch(object)?;
+        // Draft writers also use vault.read(). Exclude them through the
+        // entire digest check and atomic replacement.
+        #[expect(clippy::readonly_write_lock)]
+        let v = backend.vault.write().unwrap();
+        ensure!(v.root() == c.vault_path && !v.locked(), "空间已切换");
+        let path = record_path(&v.data_dir()?, name)?;
+        let parent = path.parent().unwrap();
+        fs::create_dir_all(parent)?;
+        ensure!(parent.symlink_metadata()?.is_dir(), "历史目录异常");
+        if path.try_exists()? {
+            ensure!(path.symlink_metadata()?.is_file(), "历史文件异常");
+            let current = digest(&fs::read(&path)?);
+            if local.get(name).is_none_or(|(old, _)| old != &current) {
+                continue;
+            }
+        }
+        write_record(&v, name, hash, object, &data, &path)?;
+        CACHE.lock().unwrap().remove(&path);
+    }
+    Ok(())
+}
+
+fn write_record(
+    v: &Vault,
+    name: &str,
+    hash: &str,
+    object: &str,
+    data: &[u8],
+    path: &Path,
+) -> Result<()> {
+    ensure!(digest(data) == object, "云端记录校验失败");
+    let bytes = v.with_keys(|k| k.open("desktop-record", name, data))?;
+    ensure!(digest(&bytes) == hash, "历史内容校验失败");
+    secure_vault::atomic(path, &bytes)
+}
+
 pub(super) fn restore(v: &Vault, remote: &CloudVault, records: &Records) -> Result<()> {
     let dir = v.data_dir()?;
     for (name, (hash, object)) in records {
@@ -105,10 +155,8 @@ pub(super) fn restore(v: &Vault, remote: &CloudVault, records: &Records) -> Resu
             }
         }
         let data = remote.fetch(object)?;
-        ensure!(digest(&data) == *object, "云端记录校验失败");
-        let bytes = v.with_keys(|k| k.open("desktop-record", name, &data))?;
-        ensure!(digest(&bytes) == *hash, "历史内容校验失败");
-        secure_vault::atomic(&path, &bytes)?;
+        write_record(v, name, hash, object, &data, &path)?;
+        CACHE.lock().unwrap().remove(&path);
     }
     Ok(())
 }

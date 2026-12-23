@@ -1,7 +1,14 @@
-use super::workspace::{Position, Workspace};
+use super::workspace::{Position, Tab, Workspace};
 use super::*;
 use gpui::{Pixels, Point};
 use std::time::Instant;
+
+// Persist the other device's tab session for the next launch without moving
+// focus, discarding undo history or closing a note that is being edited.
+struct RemoteSession {
+    current: (Vec<Tab>, usize),
+    incoming: (Vec<Tab>, usize),
+}
 
 #[derive(Default)]
 pub(super) struct TabUi {
@@ -34,13 +41,14 @@ pub(super) struct TabUi {
 
     pub resizing: Option<usize>,
     pub bounds: Option<[f32; 4]>,
-    last_sync: Option<Instant>,
+    pub(super) last_sync: Option<Instant>,
     fingerprint: Option<u64>,
     // One background writer per workspace. A final save cancels or joins it.
     pending_save: Option<Arc<std::sync::Mutex<bool>>>,
     pub(super) blocked: bool,
     pub(super) write_failed: bool,
     pub(super) awaiting_workspace: bool,
+    remote_session: Option<RemoteSession>,
 }
 
 pub(crate) fn initial_bounds(
@@ -106,15 +114,34 @@ impl MyNoteApp {
                 self.tab_ui.bounds = Some(rect);
                 let seq = WINDOW_SAVE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
                 let path = self.config.window_path();
-                cx.background_executor()
-                    .spawn(async move {
-                        let lock = WINDOW_SAVE_LOCK.get_or_init(|| std::sync::Mutex::new(()));
-                        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if WINDOW_SAVE_GEN.load(Ordering::Acquire) == seq {
-                            let _ = mynote_core::secure_vault::atomic(&path, &data);
-                        }
-                    })
-                    .detach();
+                let root = self.config.vault_path.clone();
+                cx.spawn(async move |weak, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let lock = WINDOW_SAVE_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+                            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if WINDOW_SAVE_GEN.load(Ordering::Acquire) == seq {
+                                return Some(mynote_core::secure_vault::atomic(&path, &data));
+                            }
+                            None
+                        })
+                        .await;
+                    if let Some(saved) = result {
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.config.vault_path != root || this.tab_ui.bounds != Some(rect) {
+                                return;
+                            }
+                            if saved.is_err() {
+                                this.tab_ui.bounds = None;
+                            } else if this.config.local_path.is_some() {
+                                this.guard.local_change(&this.config, false);
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .detach();
             }
         }
     }
@@ -207,6 +234,73 @@ impl MyNoteApp {
         self.checkpoint_workspace(false, cx);
     }
 
+    fn checkpoint_snapshot(&mut self) -> std::borrow::Cow<'_, Workspace> {
+        if let Some(session) = &self.tab_ui.remote_session {
+            if self.workspace.tabs == session.current.0
+                && self.workspace.active == session.current.1
+            {
+                let mut saved = self.workspace.clone();
+                saved.tabs.clone_from(&session.incoming.0);
+                saved.active = session.incoming.1;
+                return std::borrow::Cow::Owned(saved);
+            }
+            self.tab_ui.remote_session = None;
+        }
+        std::borrow::Cow::Borrowed(&self.workspace)
+    }
+
+    pub(super) fn receive_workspace(
+        &mut self,
+        before: serde_json::Value,
+        after: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tab_ui.blocked || self.tab_ui.awaiting_workspace {
+            return;
+        }
+        self.workspace
+            .collapsed
+            .clone_from(&self.folder_tree.collapsed);
+        let Ok(mut live) = serde_json::to_value(self.checkpoint_snapshot().as_ref()) else {
+            return;
+        };
+        crate::backend::sync::canonical_workspace(&mut live);
+        let merged = crate::backend::sync::merge_workspace(&before, &live, &after);
+        let tabs_changed = merged["tabs"] != live["tabs"] || merged["active"] != live["active"];
+        let card_changed = merged["todo"]["desktop"] != live["todo"]["desktop"];
+        let Ok(mut ws) = serde_json::from_value::<Workspace>(merged) else {
+            self.show_toast("无法应用云端工作区，请检查客户端版本", false, cx);
+            return;
+        };
+        if tabs_changed {
+            self.tab_ui.remote_session = Some(RemoteSession {
+                current: (self.workspace.tabs.clone(), self.workspace.active),
+                incoming: (std::mem::take(&mut ws.tabs), ws.active),
+            });
+        }
+        ws.tabs = std::mem::take(&mut self.workspace.tabs);
+        ws.active = self.workspace.active;
+        let sort = self.list_sort();
+        self.folder_tree.collapsed.clone_from(&ws.collapsed);
+        self.workspace = ws;
+        self.todos.stamp = None;
+        if sort != self.list_sort() {
+            self.prev_selected_idx = None;
+            self.view_switch_seq = self.view_switch_seq.wrapping_add(1);
+            if self.view == "tasks" {
+                self.reset_task_order();
+            } else {
+                self.note_list_follow.reset_order(self.view_switch_seq);
+            }
+        }
+        if card_changed {
+            self.reset_synced_todo_card(cx);
+        }
+        self.tab_ui.fingerprint = None;
+        self.checkpoint_workspace(true, cx);
+        cx.notify();
+    }
+
     pub(super) fn checkpoint_workspace(&mut self, force: bool, cx: &mut Context<Self>) {
         if self.guard.locked
             || self.tab_ui.awaiting_workspace
@@ -225,7 +319,7 @@ impl MyNoteApp {
         self.workspace
             .collapsed
             .clone_from(&self.folder_tree.collapsed);
-        let Ok(bytes) = serde_json::to_vec(&self.workspace) else {
+        let Ok(bytes) = serde_json::to_vec(self.checkpoint_snapshot().as_ref()) else {
             return;
         };
         let mut hasher = DefaultHasher::new();

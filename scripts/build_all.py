@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = 'i-jayoung/mynote'
 WORKFLOW = 'build-desktop.yml'
 DAILY_WORKFLOW = 'build-daily.yml'
+LIMITED_RELEASES = json.loads((ROOT / 'scripts/release-targets.json').read_text('utf-8'))
 PLATFORMS = {
     'windows-x64': ('windows-x64-Setup.exe', '@WINDOWS@'),
     'windows-arm64': ('windows-arm64-Setup.exe', '@WINARM@'),
@@ -43,6 +44,8 @@ def api(endpoint, *args):
 
 
 def platforms(version):
+    if version in LIMITED_RELEASES:
+        return {key: PLATFORMS[key] for key in LIMITED_RELEASES[version]}
     if tuple(map(int, version.split('.'))) < (0, 4, 4):
         return {key: value for key, value in PLATFORMS.items() if key != 'windows-arm64'}
     return PLATFORMS
@@ -195,7 +198,7 @@ def verify_portable(path, platform, version):
 
 
 def bundle(version, sha, run_id, archives, dist, daily=False):
-    kind = 'Daily' if daily else 'All'
+    kind = 'Daily' if daily else 'Desktop' if version in LIMITED_RELEASES else 'All'
     label = f'MyNote-{version}-{kind}-{sha[:8]}-{run_id}'
     dist.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dist) as temp:
@@ -204,12 +207,12 @@ def bundle(version, sha, run_id, archives, dist, daily=False):
         folder.mkdir()
         replacements = {'@VERSION@': version}
         targets = platforms(version)
-        modern = 'windows-arm64' in targets
+        modern = tuple(map(int, version.split('.'))) >= (0, 4, 4)
         if daily:
             if not modern:
                 raise ValueError('日常构建需要 v0.4.4 或更新版本')
             targets = {key: targets[key] for key in ('windows-x64', 'macos-arm64')}
-            replacements['@INTEL@'] = ''
+        replacements['@INTEL@'] = ''
         replacements['@WINARM@'] = ''
         for platform, (suffix, token) in targets.items():
             name = f'MyNote-{version}-{suffix}'
@@ -229,7 +232,7 @@ def bundle(version, sha, run_id, archives, dist, daily=False):
         (folder / '安装说明.txt').write_text(
             f'MyNote {version}（含桌面应用与 MCP）\n请先完整解压，保存笔记并退出旧版。\n'
             '安装版：双击 Install-Windows.cmd 或 Install-Mac.command，自动选择架构。\n'
-            + ('仅适用于 Windows x64 和 Mac Apple Silicon。\n' if daily else '')
+            + ('仅适用于 Windows x64 和 Mac Apple Silicon。\n' if len(targets) == 2 else '')
             + ('免安装：解压对应的 portable.zip，保留整个目录，直接运行 mynote.exe 或 MyNote.app。配置保存在用户目录。\n' if modern else '') +
             '也可直接选择对应的 Setup.exe 或 .pkg。校验值用于检查完整性，不代表操作系统签名或公证。\n'
             f'提交：{sha}\n构建：https://github.com/{REPO}/actions/runs/{run_id}\n', encoding='utf-8-sig')
@@ -269,7 +272,7 @@ def publish(version, sha, kit, powershell):
                '-Version', version, '-Notes', str(note_file), '-PackageDir', str(folder)]
     subprocess.run(command, cwd=ROOT, check=True)
     assets = [kit, kit.with_suffix('.zip.sha256')]
-    for platform, (installer, _) in PLATFORMS.items():
+    for platform, (installer, _) in platforms(version).items():
         for suffix in (installer, platform + '-portable.zip'):
             path = folder / f'MyNote-{version}-{suffix}'
             assets.extend([path, path.with_suffix(path.suffix + '.sha256')])

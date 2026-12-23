@@ -745,7 +745,7 @@ impl Coordinator {
             if home != v || !rest.is_empty() {
                 return reject(403);
             }
-            return self.desktop(v, action, method, &b);
+            return self.desktop(v, action, method, &b, &device);
         }
         if *action == "events" && method == Method::Get {
             let is_ws = req

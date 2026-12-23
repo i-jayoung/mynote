@@ -1,6 +1,6 @@
 //! The UI may call an existing default directory by its new name. Only paths
 //! typed into folder dialogs need reverse mapping. Persisted paths stay intact.
-use super::{FolderInfo, MyNoteApp};
+use super::{Context, FolderInfo, MyNoteApp};
 use mynote_core::vault::{DEFAULT_FOLDER, LEGACY_DEFAULT_FOLDER, normalize_folder};
 
 #[derive(Clone, Copy, Default)]
@@ -54,7 +54,53 @@ impl FolderNames {
     }
 }
 
+fn remap_path(path: String, old: &str, new: Option<&str>) -> Option<String> {
+    if let Some(rest) = path.strip_prefix(old)
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return new.map(|target| format!("{target}{rest}"));
+    }
+    Some(path)
+}
+
 impl MyNoteApp {
+    pub(super) fn remap_folder_settings(
+        &mut self,
+        old: &str,
+        new: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let remap = |s| remap_path(s, old, new);
+        let order = self
+            .config
+            .folder_order
+            .iter()
+            .cloned()
+            .filter_map(remap)
+            .collect();
+        self.save_folder_order(order, cx);
+        self.folder_tree.collapsed = self
+            .folder_tree
+            .collapsed
+            .drain()
+            .filter_map(remap)
+            .collect();
+        self.workspace.list_sorts = self
+            .workspace
+            .list_sorts
+            .drain()
+            .filter_map(|(view, sort)| {
+                let key = if let Some(path) = view.strip_prefix("f:") {
+                    format!("f:{}", remap(path.to_owned())?)
+                } else {
+                    view
+                };
+                Some((key, sort))
+            })
+            .collect();
+        self.tab_ui.last_sync = None;
+    }
+
     pub(super) fn set_folders(&mut self, mut folders: Vec<FolderInfo>) {
         self.folder_names = FolderNames::prepare(&mut folders);
         self.folders = folders;
@@ -74,6 +120,19 @@ impl MyNoteApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn folder_preferences_follow_the_subtree_only() {
+        assert_eq!(
+            remap_path("每日/12".into(), "每日", Some("日志")).as_deref(),
+            Some("日志/12")
+        );
+        assert_eq!(remap_path("每日".into(), "每日", None), None);
+        assert_eq!(remap_path("每日/12".into(), "每日", None), None);
+        assert_eq!(
+            remap_path("每日计划".into(), "每日", None).as_deref(),
+            Some("每日计划")
+        );
+    }
     fn folder(name: &str) -> FolderInfo {
         FolderInfo {
             path: name.into(),
