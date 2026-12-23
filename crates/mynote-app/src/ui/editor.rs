@@ -659,6 +659,16 @@ impl MyNoteApp {
                         .child(fmt_btn("fmt-hr", "分割线", "\n---\n", cx))
                         .child(fmt_btn("fmt-link", "链接", "[链接文字](https://)", cx))
                         .child(
+                            div().id("fmt-attachment")
+                                .px(px(8.)).py(px(3.)).rounded(px(5.))
+                                .text_size(px(12.)).text_color(t::fg2())
+                                .hover(|s| s.bg(t::bg3()).text_color(t::amber()))
+                                .active(|s| s.bg(t::bg4()).text_color(t::amber()))
+                                .pressable()
+                                .on_click(cx.listener(|a, _, w, c| a.attach_files(None, false, w, c)))
+                                .child("附件"),
+                        )
+                        .child(
                             div()
                                 .id("fmt-wiki-link")
                                 .px(px(8.))
@@ -1101,33 +1111,7 @@ impl MyNoteApp {
                                                                 let menu=gpui_component::input::default_context_menu(menu,input.context_menu_capabilities());
                                                                 if task_allowed&&!input.selected_range().is_empty(){menu.separator().menu("添加到待办",Box::new(super::TodoFromSelection))}else{menu}
                                                             })
-                                                            .on_paste(move |item,window,cx|{
-                                                                let Some(image)=item.entries().iter().find_map(|entry|match entry{
-                                                                    gpui::ClipboardEntry::Image(image)=>Some(image.clone()),
-                                                                    _=>None,
-                                                                }) else {return false};
-                                                                let target=paste_target.clone();
-                                                                window.defer(cx,move|window,cx|{
-                                                                    let _=target.update(cx,|this,cx|{
-                                                                        if this.note_switch_seq!=note_seq || this.guard.locked || this.is_trash_view() || this.active_note.is_none(){return}
-                                                                        if this.active_note.as_ref().is_some_and(|note|note.encrypted) {
-                                                                            this.show_toast("单篇加密不保护独立附件，已取消粘贴图片",false,cx);
-                                                                            return;
-                                                                        }
-                                                                        if image.bytes().len()>32*1024*1024 {
-                                                                            this.show_toast("图片超过 32 MB，无法粘贴",false,cx);
-                                                                            return;
-                                                                        }
-                                                                        let name=format!("image.{}",image.format().extension());
-                                                                        let saved=this.backend.vault.read().unwrap().save_asset(&name,image.bytes());
-                                                                        match saved{
-                                                                            Ok(path)=>this.insert_markdown_snippet(&format!("![图片]({path})"),window,cx),
-                                                                            Err(_)=>this.show_toast("保存图片失败",false,cx)
-                                                                        }
-                                                                    });
-                                                                });
-                                                                true
-                                                            })
+                                                            .on_paste(super::attachments::paste_handler(paste_target, note_seq, false, self.body_input.clone()))
                                                             .appearance(false)
                                                             .bordered(false)
                                                             .pl(px(32.))
@@ -1174,21 +1158,17 @@ impl MyNoteApp {
                                     let list_refinement = StyleRefinement::default()
                                         .text_color(t::amber());
 
-                                    let vault_root = self.config.vault_path.clone();
-                                    let note_dir = PathBuf::from(&n.file_path)
-                                        .parent()
-                                        .map(|p| p.to_path_buf())
-                                        .unwrap_or_else(|| vault_root.clone());
                                     let scroll_for_reveal = self.preview_scroll.clone();
 
                                     let is_full_preview = self.mode == EditorMode::Preview;
-                                    let secure_images=self.config.secure.then(||self.backend.clone());
                                     let owner=cx.weak_entity();
                                     let md_view = TextView::new(&self.preview_state)
                                         .on_link_click(move |url,ev,_,cx|{
                                             if matches!(ev,gpui::ClickEvent::Mouse(e) if !matches!(e.up.button,MouseButton::Left|MouseButton::Middle))
                                                 ||matches!(ev,gpui::ClickEvent::Touch(e) if e.long_press){return}
-                                            if let Some(fragment)=url.strip_prefix('#'){
+                                            if url.starts_with("assets/") || url.starts_with("./assets/"){
+                                                let _=owner.update(cx,|a,c|a.export_attachment(url,false,c));
+                                            }else if let Some(fragment)=url.strip_prefix('#'){
                                                 let _=owner.update(cx,|a,c|{
                                                     if fragment.is_empty(){a.preview_scroll.set_offset(Default::default());c.notify();return}
                                                     if let Some(ix)=anchor_index(&a.cached_outline,fragment){
@@ -1206,50 +1186,7 @@ impl MyNoteApp {
                                         )
                                         .selectable(true)
                                         .stream_fade(false)
-                                        .image_source(move |uri| {
-                                            let raw = uri.as_ref();
-                                            if raw.starts_with("http://")
-                                                || raw.starts_with("https://")
-                                                || raw.starts_with("//")
-                                                || raw.starts_with("data:")
-                                                || raw.starts_with("file://")
-                                            {
-                                                return ImageSource::from(uri.clone());
-                                            }
-                                            let raw_decoded = raw.replace("%20", " ");
-                                            let rel = raw_decoded.trim_start_matches("./");
-                                            if std::path::Path::new(rel).is_absolute()
-                                                || std::path::Path::new(rel)
-                                                    .components()
-                                                    .any(|c| matches!(c, std::path::Component::ParentDir))
-                                            {
-                                                return ImageSource::from(uri.clone());
-                                            }
-                                            if let Some(backend)=&secure_images && rel.starts_with("assets/") {
-                                                let vault=backend.vault.read().unwrap();
-                                                if vault.root()==vault_root && vault.secure() && !vault.locked()
-                                                    && let Some(ext)=std::path::Path::new(rel).extension().and_then(|value|value.to_str())
-                                                    && let Some(format)=gpui::ImageFormat::from_mime_type(&format!("image/{ext}"))
-                                                    && let Ok(bytes)=vault.bytes(rel)
-                                                    && bytes.len()<=32*1024*1024 {
-                                                    return ImageSource::from(std::sync::Arc::new(gpui::Image::from_bytes(format,bytes)));
-                                                }
-                                                return ImageSource::from(SharedString::from("data:,"));
-                                            }
-                                            let from_note = note_dir.join(rel);
-                                            if from_note.starts_with(&vault_root) && from_note.exists() {
-                                                return ImageSource::from(from_note);
-                                            }
-                                            let from_vault = vault_root.join(rel);
-                                            if from_vault.starts_with(&vault_root) && from_vault.exists() {
-                                                return ImageSource::from(from_vault);
-                                            }
-                                            let from_assets = vault_root.join("assets").join(rel);
-                                            if from_assets.starts_with(&vault_root) && from_assets.exists() {
-                                                return ImageSource::from(from_assets);
-                                            }
-                                            ImageSource::from(uri.clone())
-                                        })
+                                        .image_source(self.note_image_source(&n.file_path))
                                         .code_block_actions(|block, window, cx| {
                                             let lang_label = block
                                                 .lang()
@@ -2111,6 +2048,73 @@ impl Render for SmoothCaretOverlay {
             )
             .size_full(),
         )
+    }
+}
+
+impl MyNoteApp {
+    pub(super) fn note_image_source(
+        &self,
+        file_path: &str,
+    ) -> impl Fn(&gpui::SharedUri) -> ImageSource + Send + Sync + 'static + use<> {
+        let vault_root = self.config.vault_path.clone();
+        let note_dir = PathBuf::from(file_path)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| vault_root.clone());
+        let secure_images = self.config.secure.then(|| self.backend.clone());
+        move |uri| {
+            let raw = uri.as_ref();
+            if raw.starts_with("http://")
+                || raw.starts_with("https://")
+                || raw.starts_with("//")
+                || raw.starts_with("data:")
+                || raw.starts_with("file://")
+            {
+                return ImageSource::from(uri.clone());
+            }
+            let raw_decoded = raw.replace("%20", " ");
+            let rel = raw_decoded.trim_start_matches("./");
+            if std::path::Path::new(rel).is_absolute()
+                || std::path::Path::new(rel)
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return ImageSource::from(uri.clone());
+            }
+            if let Some(backend) = &secure_images
+                && rel.starts_with("assets/")
+            {
+                let vault = backend.vault.read().unwrap();
+                if vault.root() == vault_root
+                    && vault.secure()
+                    && !vault.locked()
+                    && let Some(ext) = std::path::Path::new(rel)
+                        .extension()
+                        .and_then(|value| value.to_str())
+                    && let Some(format) = gpui::ImageFormat::from_mime_type(&format!("image/{ext}"))
+                    && let Ok(bytes) = vault.bytes(rel)
+                    && bytes.len() <= 32 * 1024 * 1024
+                {
+                    return ImageSource::from(std::sync::Arc::new(gpui::Image::from_bytes(
+                        format, bytes,
+                    )));
+                }
+                return ImageSource::from(SharedString::from("data:,"));
+            }
+            let from_note = note_dir.join(rel);
+            if from_note.starts_with(&vault_root) && from_note.exists() {
+                return ImageSource::from(from_note);
+            }
+            let from_vault = vault_root.join(rel);
+            if from_vault.starts_with(&vault_root) && from_vault.exists() {
+                return ImageSource::from(from_vault);
+            }
+            let from_assets = vault_root.join("assets").join(rel);
+            if from_assets.starts_with(&vault_root) && from_assets.exists() {
+                return ImageSource::from(from_assets);
+            }
+            ImageSource::from(uri.clone())
+        }
     }
 }
 

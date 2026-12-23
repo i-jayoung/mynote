@@ -19,7 +19,6 @@ pub enum ActiveOverlay {
     Table,
     Assets,
     Todo,
-    QuickCapture,
     FolderDialog { mode: FolderDialogMode },
     TagDialog { mode: TagDialogMode },
     CryptoDialog { mode: CryptoDialogMode },
@@ -33,6 +32,7 @@ pub enum ActiveOverlay {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutField {
     QuickCapture,
+    CaptureSelection,
     DesktopCard,
     ToggleWindow,
     NewNote,
@@ -73,6 +73,7 @@ impl ShortcutField {
     pub fn label(&self) -> &'static str {
         match self {
             Self::QuickCapture => "快速记录",
+            Self::CaptureSelection => "收录外部选中文字",
             Self::DesktopCard => "桌面悬浮卡片",
             Self::ToggleWindow => "显示 / 唤醒主窗口",
             Self::NewNote => "新建笔记",
@@ -113,16 +114,18 @@ impl ShortcutField {
             self,
             Self::NewNote
                 | Self::QuickCapture
+                | Self::CaptureSelection
                 | Self::DesktopCard
                 | Self::ToggleWindow
                 | Self::OpenPalette
         )
     }
 
-    pub fn all() -> [ShortcutField; 31] {
+    pub fn all() -> [ShortcutField; 32] {
         [
             Self::NewNote,
             Self::QuickCapture,
+            Self::CaptureSelection,
             Self::DesktopCard,
             Self::ToggleWindow,
             Self::OpenPalette,
@@ -198,6 +201,7 @@ pub enum SettingsTab {
 
 #[derive(Debug, Clone)]
 pub enum ContextMenuKind {
+    SplitDivider,
     Batch,
     Move,
     Labels,

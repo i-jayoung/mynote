@@ -5,6 +5,7 @@ use super::helpers::Pressable as _;
 use super::helpers::{ease_out_cubic, fmt_rel_time};
 use super::state::ContextMenuKind;
 use crate::theme as t;
+use gpui::AppContext as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, InteractiveElement, IntoElement, MouseButton,
@@ -146,6 +147,15 @@ fn reveal_scroll_target(
 }
 
 impl ListFollow {
+    #[cfg(all(test, windows))]
+    pub(super) fn card_center(&self, index: usize) -> gpui::Point<gpui::Pixels> {
+        let bounds = self.scroll.bounds();
+        gpui::point(
+            bounds.center().x,
+            bounds.top() + self.scroll.offset().y + px(index as f32 * STRIDE + CARD_HEIGHT / 2.),
+        )
+    }
+
     pub(super) fn viewport_changed(&self) -> bool {
         self.viewport
             != (
@@ -530,6 +540,22 @@ impl MyNoteApp {
                     .rounded(px(8.))
                     .overflow_hidden()
                     .list_feedback(selected)
+                    .when(
+                        !self.batch.enabled && !self.is_trash_view() && self.split_eligible(n),
+                        |card| {
+                            let title = if n.title.trim().is_empty() {
+                                "无标题".to_owned()
+                            } else {
+                                n.title.clone()
+                            };
+                            card.on_drag(
+                                super::split::ListDrag(n.id.clone()),
+                                move |_, offset, _, cx| {
+                                    cx.new(|_| super::split::DragLabel(offset, title.clone()))
+                                },
+                            )
+                        },
+                    )
                     .when(recent && is_active && !self.batch.enabled, |row| {
                         row.relative().bg(t::list_selected()).child(
                             active_bar()

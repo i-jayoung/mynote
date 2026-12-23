@@ -354,6 +354,12 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
     }
 
     pub fn get_note(&self, id_or_title: &str) -> Result<Note> {
+        self.find_note(id_or_title)?
+            .ok_or_else(|| anyhow!("Note not found: {}", id_or_title.trim()))
+    }
+
+    /// Distinguish a missing document from a read failure during conflict recovery.
+    pub fn find_note(&self, id_or_title: &str) -> Result<Option<Note>> {
         let key = id_or_title.trim();
         if key.is_empty() {
             return Err(anyhow!("Note ID or title cannot be empty"));
@@ -366,7 +372,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
                 let raw = String::from_utf8(self.bytes(&self.vpath(&path)?)?)?;
                 let note = self.decode_note(&path, &raw, 0, 0)?;
                 if note.id == key {
-                    return Ok(note);
+                    return Ok(Some(note));
                 }
             }
         } else {
@@ -375,7 +381,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
                 match self.read_note_file(&path) {
                     Ok(note) if note.id == key => {
                         self.locations.lock().unwrap().insert(note.id.clone(), path);
-                        return Ok(note);
+                        return Ok(Some(note));
                     }
                     Ok(_) => (),
                     Err(error) if !path.try_exists()? => drop(error),
@@ -385,12 +391,11 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         }
         let notes = self.scan_all_notes()?;
         if let Some(exact) = notes.iter().position(|n| n.id == key) {
-            return Ok(notes.into_iter().nth(exact).unwrap());
+            return Ok(notes.into_iter().nth(exact));
         }
-        notes
+        Ok(notes
             .into_iter()
-            .find(|n| !n.title.is_empty() && n.title.eq_ignore_ascii_case(key))
-            .ok_or_else(|| anyhow!("Note not found: {}", key))
+            .find(|n| !n.title.is_empty() && n.title.eq_ignore_ascii_case(key)))
     }
 
     pub fn create_note(&self, input: CreateNoteInput) -> Result<Note> {
@@ -1409,8 +1414,52 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
     }
 
     pub fn save_asset(&self, filename: &str, bytes: &[u8]) -> Result<String> {
-        use sha2::{Digest, Sha256};
         let _guard = self.write_guard()?;
+        self.save_asset_locked(filename, bytes)
+    }
+
+    pub fn append_asset_links(&self, text: &str, files: &[(&str, &[u8], bool)]) -> Result<String> {
+        let _guard = self.write_guard()?;
+        self.append_asset_links_locked(text, files)
+    }
+
+    pub(crate) fn append_asset_links_locked(
+        &self,
+        text: &str,
+        files: &[(&str, &[u8], bool)],
+    ) -> Result<String> {
+        let mut body = text.to_owned();
+        for &(filename, bytes, image) in files {
+            let name = filename.replace(['\n', '\r'], "_");
+            let file_name = if name.contains('.') {
+                name.clone()
+            } else {
+                format!("{name}.bin")
+            };
+            let path = self.save_asset_locked(&file_name, bytes)?;
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            if image {
+                body.push('!');
+            }
+            let mut label = String::new();
+            for ch in name.chars() {
+                if matches!(
+                    ch,
+                    '[' | ']' | '\\' | '*' | '_' | '`' | '<' | '>' | '&' | '~' | '|'
+                ) {
+                    label.push('\\');
+                }
+                label.push(ch);
+            }
+            body.push_str(&format!("[{label}]({path})"));
+        }
+        Ok(body)
+    }
+
+    fn save_asset_locked(&self, filename: &str, bytes: &[u8]) -> Result<String> {
+        use sha2::{Digest, Sha256};
         let assets_dir = self.root.join("assets");
         self.mkdir(&assets_dir)?;
         let ext_raw: String = Path::new(filename)

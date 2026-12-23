@@ -2,10 +2,14 @@
 
 mod app_lock;
 mod assets;
+mod attachments;
 mod backup;
 mod batch;
 mod todos;
+#[cfg(windows)]
+mod windows_motion;
 const SCROLL_GUTTER: f32 = 16.;
+mod capture;
 mod cascade;
 mod context_menu;
 pub mod desktop_card;
@@ -28,6 +32,7 @@ mod settings;
 mod sidebar;
 #[cfg(all(test, windows))]
 mod smoke;
+mod split;
 pub mod state;
 mod tab_view;
 mod table;
@@ -192,6 +197,7 @@ pub struct MyNoteApp {
     folder_tree: sidebar::FolderTree,
     workspace: workspace::Workspace,
     tab_ui: tabs::TabUi,
+    side_editor: Option<split::Editor>,
     search: search::Index,
     todos: todos::TodoUi,
     list_focus: FocusHandle,
@@ -274,7 +280,7 @@ pub struct MyNoteApp {
     pub(super) tag_input: Entity<InputState>,
     pub(super) palette_input: Entity<InputState>,
     pub(super) link_picker_input: Entity<InputState>,
-    pub(super) capture_input: Entity<TextareaState>,
+    capture: capture::State,
     pub(super) folder_input: Entity<InputState>,
     pub(super) tag_modal_input: Entity<InputState>,
     pub(super) unlock_input: Entity<InputState>,
@@ -325,6 +331,8 @@ impl MyNoteApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(windows)]
+        let mut motion = windows_motion::Session::init(cx);
         let focus_handle = cx.focus_handle();
 
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("筛选当前列表..."));
@@ -339,11 +347,6 @@ impl MyNoteApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索笔记，或输入命令..."));
         let link_picker_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索要关联的笔记标题、路径或标签...")
-        });
-        let capture_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("第一行将作为标题，支持 Markdown...")
-                .soft_wrap(true)
         });
         let folder_input = cx.new(|cx| InputState::new(window, cx).placeholder("例如：工作/项目A"));
         let tag_modal_input =
@@ -397,7 +400,8 @@ impl MyNoteApp {
                 cx.new(|cx| editor::SmoothCaretOverlay::for_input(entity, t::bg2(), cx)),
             );
         }
-        for entity in [&body_input, &capture_input] {
+        {
+            let entity = &body_input;
             carets.insert(
                 entity.entity_id(),
                 cx.new(|cx| editor::SmoothCaretOverlay::for_textarea(entity, t::bg2(), cx)),
@@ -440,6 +444,8 @@ impl MyNoteApp {
                     return;
                 } else if state::shortcut_matches(&ev, "escape") {
                     this.dismiss_or_home(window, cx);
+                } else if this.tab_list_key(&ev, window, cx) {
+                    // Keep list navigation out of the underlying editor.
                 } else if this.overlay == ActiveOverlay::None
                     && state::shortcut_matches(&ev, &this.config.shortcuts.cycle_mode)
                 {
@@ -480,8 +486,8 @@ impl MyNoteApp {
             },
         ));
 
-        for textarea in [&body_input, &capture_input] {
-            subs.push(cx.observe(textarea, |_, entity, cx| {
+        {
+            subs.push(cx.observe(&body_input, |_, entity, cx| {
                 let input = entity.read(cx);
                 let composing = input.is_composing();
                 if composing || !input.decorations().is_empty() {
@@ -577,7 +583,7 @@ impl MyNoteApp {
                     if let Some(first) = matches.first() {
                         let id = first.id.clone();
                         this.open_search_result(id, false, window, cx);
-                    } else if !q.is_empty() {
+                    } else if !q.is_empty() && !this.tab_ui.pick_side {
                         this.create_new_note(Some(q), None, None, window, cx);
                     }
                     cx.notify();
@@ -600,22 +606,6 @@ impl MyNoteApp {
                     cx.notify();
                 }
                 _ => {}
-            },
-        ));
-
-        subs.push(cx.subscribe_in(
-            &capture_input,
-            window,
-            |this, _, ev: &InputEvent, window, cx| {
-                if matches!(
-                    ev,
-                    InputEvent::PressEnter {
-                        secondary: true,
-                        ..
-                    }
-                ) {
-                    this.save_quick_capture(window, cx);
-                }
             },
         ));
 
@@ -735,6 +725,7 @@ impl MyNoteApp {
                     .await;
 
                 let mut got_capture = false;
+                let mut got_selection = false;
                 let mut got_new = false;
                 let mut got_palette = false;
                 let mut got_desktop_card = false;
@@ -749,6 +740,7 @@ impl MyNoteApp {
                             HotkeySignal::NewNote => got_new = true,
                             HotkeySignal::OpenPalette => got_palette = true,
                             HotkeySignal::QuickCapture => got_capture = true,
+                            HotkeySignal::CaptureSelection => got_selection = true,
                             HotkeySignal::DesktopCard => got_desktop_card = true,
                             HotkeySignal::ToggleWindow => got_toggle = true,
                         }
@@ -795,6 +787,8 @@ impl MyNoteApp {
 
                 {
                     let ok = Self::update_owner(&weak, cx, |this, window, cx| {
+                        #[cfg(windows)]
+                        motion.refresh(cx);
                         this.poll_updates(cx);
                         this.poll_backup(window, cx);
                         if this.poll_security(window, cx) {
@@ -804,6 +798,7 @@ impl MyNoteApp {
                             return;
                         }
                         let wake = got_show
+                            || got_selection
                             || got_new
                             || got_palette
                             || got_capture
@@ -883,6 +878,7 @@ impl MyNoteApp {
                             if (got_new
                                 || got_palette
                                 || got_capture
+                                || got_selection
                                 || got_desktop_card
                                 || got_toggle)
                                 && this.recording_shortcut.take().is_some()
@@ -893,9 +889,13 @@ impl MyNoteApp {
                                     this.backend.clone(),
                                     cx,
                                 );
+                            } else if got_selection {
+                                this.capture_selection(window, cx);
                             } else if got_new || got_palette || got_capture {
-                                show_current_process_window();
-                                window.activate_window();
+                                if got_new || got_palette {
+                                    show_current_process_window();
+                                    window.activate_window();
+                                }
                                 this.open_from_shortcut(got_new, got_palette, window, cx);
                             } else if got_toggle {
                                 if toggle_current_process_window() {
@@ -1084,6 +1084,7 @@ impl MyNoteApp {
             active_note_base: None,
             workspace: Default::default(),
             tab_ui: Default::default(),
+            side_editor: None,
             search: Default::default(),
             catalog_started: std::time::Instant::now(),
             pending_refresh: false,
@@ -1132,7 +1133,7 @@ impl MyNoteApp {
             pin_anim_seq: 0,
             last_added_tag: None,
             toast_seq: 0,
-            workspace_reveal_seq: 0,
+            workspace_reveal_seq: 1,
             last_created_id: None,
             modal_focus_pending: false,
             suppress_editor_events: false,
@@ -1169,7 +1170,7 @@ impl MyNoteApp {
             tag_input,
             palette_input,
             link_picker_input,
-            capture_input,
+            capture: Default::default(),
             folder_input,
             tag_modal_input,
             unlock_input,
@@ -1494,6 +1495,15 @@ impl MyNoteApp {
                 this.todos.stamp = None;
                 this.trash_notes = trash;
                 this.set_folders(folders);
+                if let Some(side) = &mut this.side_editor {
+                    side.recheck = true;
+                }
+                if let Some((id, _)) = this.workspace.side()
+                    && this.side_pending(id)
+                    && !this.notes.iter().any(|n| n.id == id)
+                {
+                    this.flush_side(cx);
+                }
                 this.workspace
                     .retain(&this.notes.iter().map(|note| note.id.as_str()).collect());
                 this.tags = tags;
@@ -1763,6 +1773,10 @@ impl MyNoteApp {
     }
 
     fn cycle_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.split_visible() {
+            self.switch_pane_mode(self.side_focused(window, cx), window, cx);
+            return;
+        }
         let next = match self.mode {
             EditorMode::Edit => EditorMode::Split,
             EditorMode::Split => EditorMode::Preview,
@@ -2373,7 +2387,7 @@ impl MyNoteApp {
         if !self.focus_mode {
             // Enter focus mode: animate panels collapsing smoothly to 0px
             self.focus_mode = true;
-            self.focus_collapsing = true;
+            self.focus_collapsing = !cx.reduce_motion();
             if show_hint {
                 let sc = mynote_core::format_shortcut_display(&self.config.shortcuts.toggle_focus);
                 let hint = if sc.is_empty() {
@@ -2382,6 +2396,10 @@ impl MyNoteApp {
                     format!("专注模式，按 Esc 或 {sc} 退出")
                 };
                 self.show_toast(hint, false, cx);
+            }
+            if !self.focus_collapsing {
+                cx.notify();
+                return;
             }
             self.focus_anim_task = Some(cx.spawn(async move |weak, cx| {
                 cx.background_executor()
@@ -2524,6 +2542,10 @@ impl MyNoteApp {
         let mut matches = self
             .notes
             .iter()
+            .filter(|note| {
+                !self.tab_ui.pick_side
+                    || (self.workspace.id() != Some(note.id.as_str()) && self.split_eligible(note))
+            })
             .filter(|note| self.search_note(note, &query))
             .collect::<Vec<_>>();
         if !query.is_empty() {
@@ -2795,6 +2817,13 @@ impl MyNoteApp {
     fn display_note(&mut self, loaded: Option<Note>, window: &mut Window, cx: &mut Context<Self>) {
         let old_id = self.active_note.as_ref().map(|n| n.id.clone());
         let in_trash = self.is_trash_view();
+        if !in_trash {
+            self.change_split_active(
+                old_id.as_deref(),
+                loaded.as_ref().map(|n| n.id.as_str()),
+                cx,
+            );
+        }
         self.tab_ui.suggestions = None;
         self.tab_ui.repair = None;
         self.tab_ui.typing.reset();
@@ -2906,6 +2935,11 @@ impl MyNoteApp {
     }
 
     pub(super) fn flush_save_sync(&mut self, cx: &mut Context<Self>) {
+        if !self.flush_side(cx) {
+            self.saving = true;
+            self.save_failed = true;
+            return;
+        }
         self.draft_task = None;
         if let Some(cancelled) = self.save_inflight.take() {
             cancelled.store(true, Ordering::Release);
@@ -3095,6 +3129,7 @@ impl MyNoteApp {
     }
 
     fn discard_protected_views(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.clear_protected_side(Some(id));
         self.clear_protected_preview();
         self.hide_note_tasks(id, cx);
         if (self.active_note.as_ref().is_some_and(|n| n.id == id)
@@ -3126,6 +3161,7 @@ impl MyNoteApp {
     }
 
     fn relock_all_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_protected_side(None);
         self.backend.clear_unlocked_passwords();
         if let Some(id) = self
             .active_note
@@ -3167,6 +3203,9 @@ impl MyNoteApp {
     }
 
     pub(super) fn lock_note(&mut self, note_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.side_pending(note_id) && !self.flush_side(cx) {
+            return;
+        }
         if self.active_note.as_ref().map(|n| n.id.as_str()) == Some(note_id) {
             self.flush_save_sync(cx);
             if self.saving {
@@ -3906,82 +3945,25 @@ impl MyNoteApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overlay == ActiveOverlay::QuickCapture && !new_note && !palette {
-            self.capture_input.update(cx, |s, cx| s.focus(window, cx));
+        if !new_note && !palette {
+            self.open_quick_capture(window, cx);
         } else if !matches!(self.overlay, ActiveOverlay::None | ActiveOverlay::Palette) {
             self.show_toast("请先完成或关闭当前窗口", false, cx);
         } else if new_note {
             self.close_overlay(cx);
             self.create_new_note(None, None, None, window, cx);
-        } else if palette {
-            if self.overlay != ActiveOverlay::Palette {
-                self.open_palette(window, cx);
-            }
-        } else {
-            self.open_quick_capture(window, cx);
+        } else if self.overlay != ActiveOverlay::Palette {
+            self.open_palette(window, cx);
         }
     }
 
     pub(super) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_ui.pick_side = false;
+        self.tab_ui.pick_first = None;
         self.palette_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.open_overlay(ActiveOverlay::Palette, cx);
         self.palette_input.update(cx, |s, cx| s.focus(window, cx));
-    }
-
-    pub(super) fn open_quick_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.capture_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.open_overlay(ActiveOverlay::QuickCapture, cx);
-        self.capture_input.update(cx, |s, cx| s.focus(window, cx));
-    }
-
-    pub(super) fn save_quick_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.capture_input.read(cx).value().trim().to_string();
-        if raw.is_empty() {
-            self.close_overlay(cx);
-            cx.notify();
-            return;
-        }
-        let mut lines = raw.lines();
-        let title_raw = lines
-            .next()
-            .unwrap_or("快速记录")
-            .trim_start_matches('#')
-            .trim()
-            .chars()
-            .take(60)
-            .collect::<String>();
-        let title = if title_raw.is_empty() {
-            "快速记录".to_string()
-        } else {
-            title_raw
-        };
-        let body = lines.collect::<Vec<_>>().join("\n").trim().to_string();
-        self.backend.mark_internal_write();
-        let created = self
-            .backend
-            .vault
-            .read()
-            .unwrap()
-            .create_note(CreateNoteInput {
-                title: Some(title.clone()),
-                body: Some(body),
-                ..Default::default()
-            });
-        if let Ok(note) = created {
-            self.close_overlay(cx);
-            self.guard.local_change(&self.config, true);
-            self.refresh_vault_data(cx);
-            if self.is_trash_view() {
-                self.view = "all".into();
-            }
-            self.open_from_list(note.id, true, window, cx);
-            self.show_toast(format!("已存入默认文件夹：「{}」", title), false, cx);
-        } else {
-            self.show_toast("保存失败，快速记录内容已保留", false, cx);
-        }
-        cx.notify();
     }
 
     pub(super) fn open_folder_dialog(
@@ -4197,6 +4179,7 @@ impl MyNoteApp {
         let s = &self.config.shortcuts;
         match field {
             ShortcutField::QuickCapture => &s.quick_capture,
+            ShortcutField::CaptureSelection => &s.capture_selection,
             ShortcutField::DesktopCard => &s.desktop_card,
             ShortcutField::ToggleWindow => &s.toggle_window,
             ShortcutField::NewNote => &s.new_note,
@@ -4323,6 +4306,7 @@ impl MyNoteApp {
         let mut next = prev.clone();
         match field {
             ShortcutField::QuickCapture => next.quick_capture = norm.clone(),
+            ShortcutField::CaptureSelection => next.capture_selection = norm.clone(),
             ShortcutField::DesktopCard => next.desktop_card = norm.clone(),
             ShortcutField::ToggleWindow => next.toggle_window = norm.clone(),
             ShortcutField::NewNote => next.new_note = norm.clone(),
@@ -4431,6 +4415,9 @@ impl MyNoteApp {
     }
 
     fn flush_desktop_cards(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.flush_side(cx) {
+            return false;
+        }
         match desktop_card::DesktopCardManager::flush_pending(cx) {
             Ok(wrote) => {
                 if wrote {
@@ -4512,6 +4499,7 @@ impl MyNoteApp {
             self.show_toast("桌面卡片配置保存失败，请检查写入权限后重试退出", false, cx);
             return;
         }
+        self.capture.suspend(cx);
         self.close_todo_card(cx);
         desktop_card::DesktopCardManager::close_all(&self.backend, cx);
         self.folder_dropdown = None;
@@ -4855,6 +4843,7 @@ impl Render for MyNoteApp {
             return self.lock_page(window, cx);
         }
         if self.guard.quitting.is_some() || self.guard.exclusive() {
+            self.capture.suspend(cx);
             return self.render_transition_screen(window, cx);
         }
         if self.batch.enabled && self.batch.view != self.view {
@@ -4862,6 +4851,8 @@ impl Render for MyNoteApp {
         }
         self.prepare_app_lock_form(window, cx);
         self.measure_sidebar(window);
+        self.prepare_side(window, cx);
+        self.check_asset_source(cx);
         self.prepare_todos(window, cx);
         self.animate_todos(window);
         self.follow_outline(window.viewport_size().height);
@@ -4932,6 +4923,11 @@ impl Render for MyNoteApp {
                     if let Some(index) = this.tab_ui.resizing {
                         if event.pressed_button != Some(gpui::MouseButton::Left) {
                             this.tab_ui.resizing = None;
+                            return;
+                        }
+                        if index == 2 {
+                            this.resize_split(event.position, window);
+                            cx.notify();
                             return;
                         }
                         let mut widths = this.widths();
@@ -5134,7 +5130,7 @@ impl Render for MyNoteApp {
                                     },
                                 ),
                             )
-                        } else if self.focus_anim_seq > 0 {
+                        } else if self.focus_anim_seq > 0 && !cx.reduce_motion() {
                             let panels_anim_id: SharedString =
                                 format!("focus-in-{}", self.focus_anim_seq).into();
                             s.child(
@@ -5157,12 +5153,7 @@ impl Render for MyNoteApp {
                             .when(!self.focus_mode, |column| {
                                 column.child(self.render_tabs(window, cx))
                             })
-                            .child(if self.active_note.is_none() && !self.is_trash_view() {
-                                self.render_home(cx).into_any_element()
-                            } else {
-                                let dock = self.relation_dock(window, cx);
-                                self.render_editor(dock, cx).into_any_element()
-                            }),
+                            .child(self.note_surface(window, cx)),
                     ),
             )
             .children(self.tab_popup(window, cx))
@@ -5227,8 +5218,8 @@ impl Render for MyNoteApp {
                 format!("workspace-reveal-{}", self.workspace_reveal_seq).into();
             root.with_animation(
                 reveal_id,
-                Animation::new(Duration::from_millis(340)).with_easing(ease_out_cubic),
-                |el, d| el.opacity(d).mt(px((1.0 - d) * 10.0)),
+                Animation::new(Duration::from_millis(180)).with_easing(ease_out_cubic),
+                |el, d| el.opacity(0.65 + 0.35 * d),
             )
             .into_any_element()
         } else {

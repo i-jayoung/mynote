@@ -24,8 +24,27 @@ pub(super) struct Tab {
     pub id: Option<String>,
     pub pinned: bool,
     pub temporary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<Side>,
     back: Vec<String>,
     forward: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(super) struct Side {
+    pub first: bool,
+    pub preview: bool,
+    pub ratio: f32,
+}
+
+impl Default for Side {
+    fn default() -> Self {
+        Self {
+            first: false,
+            preview: false,
+            ratio: 0.5,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -60,6 +79,7 @@ impl Visit {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Workspace {
+    pub capture_destination: super::capture::Destination,
     pub list_sorts: HashMap<String, super::list_sort::ListSort>,
     pub todo: super::todos::Position,
     pub tabs: Vec<Tab>,
@@ -81,6 +101,32 @@ fn push(stack: &mut Vec<String>, id: String) {
 }
 
 impl Workspace {
+    pub fn side(&self) -> Option<(&str, Side)> {
+        self.tabs
+            .iter()
+            .find_map(|tab| Some((tab.id.as_deref()?, tab.side?)))
+    }
+
+    pub fn clear_side(&mut self) {
+        for t in &mut self.tabs {
+            t.side = None;
+        }
+    }
+
+    // Both notes remain normal tabs. Opening another preview must not replace
+    // either member of the pair, or disturb pinned tab order.
+    pub fn pair(&mut self, id: &str, layout: Side) {
+        if self.id().is_none_or(|current| current == id) {
+            return;
+        }
+        let main = self.active;
+        self.promote();
+        self.clear_side();
+        self.open(id, true);
+        self.tabs[self.active].side = Some(layout);
+        self.active = main;
+    }
+
     /// Preserve actions made while the previous session was being read.
     pub fn merge_startup(&mut self, mut live: Self) {
         if !live.tabs.is_empty() {
@@ -318,7 +364,8 @@ impl Workspace {
         if self.tabs.get(index).is_none_or(|tab| tab.pinned) {
             return;
         }
-        let tab = self.tabs.remove(index);
+        let mut tab = self.tabs.remove(index);
+        tab.side = None;
         if tab.id.is_some() {
             self.closed.push(tab);
             if self.closed.len() > 20 {

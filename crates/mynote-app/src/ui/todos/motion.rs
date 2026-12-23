@@ -9,6 +9,10 @@ pub(super) struct Ink {
 }
 
 impl Ink {
+    pub(super) fn completion(self) -> f32 {
+        self.strike
+    }
+
     pub(super) fn settled(done: bool) -> Self {
         let v = u8::from(done) as f32;
         Self {

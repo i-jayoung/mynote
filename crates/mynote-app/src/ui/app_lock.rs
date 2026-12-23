@@ -25,13 +25,7 @@ const PRESETS: [u32; 7] = [1, 3, 5, 10, 15, 30, 0];
 pub(super) fn check_native_lock(view: &Entity<MyNoteApp>, w: &mut Window, cx: &mut App) {
     view.update(cx, |a, cx| {
         a.close_overlay(cx);
-        a.open_quick_capture(w, cx);
-        a.capture_input
-            .update(cx, |s, c| s.set_value("draft before lock", w, c));
-        for (new, palette) in [(true, false), (false, true), (false, false)] {
-            a.open_from_shortcut(new, palette, w, cx);
-            assert!(a.overlay == ActiveOverlay::QuickCapture);
-        }
+        a.capture.draft = zeroize::Zeroizing::new(String::from("draft before lock"));
         a.app_lock
             .profile
             .save(
@@ -74,11 +68,7 @@ pub(super) fn check_native_lock(view: &Entity<MyNoteApp>, w: &mut Window, cx: &m
     }
     w.draw(cx).clear(cx);
     view.update(cx, |a, cx| {
-        assert!(a.overlay == ActiveOverlay::QuickCapture);
-        assert_eq!(
-            a.capture_input.read(cx).value().as_ref(),
-            "draft before lock"
-        );
+        assert_eq!(a.capture.draft.as_str(), "draft before lock");
         cx.global_mut::<Activity>().last = Instant::now() - Duration::from_secs(301);
         a.poll_app_lock(false, w, cx);
         assert!(locked(cx));
@@ -323,6 +313,7 @@ impl MyNoteApp {
         self.app_lock.lock_seq = self.app_lock.lock_seq.wrapping_add(1);
         clock.requested = false;
         self.app_lock.previous_focus = window.focused(cx);
+        self.capture.suspend(cx);
         self.app_lock.reset_form();
         self.recording_shortcut = None;
         self.tab_ui.resizing = None;
@@ -432,10 +423,11 @@ impl MyNoteApp {
         } else {
             let id: SharedString = format!("app-lock-panel-{}", self.app_lock.lock_seq).into();
             panel
+                .relative()
                 .with_animation(
                     id,
-                    Animation::new(Duration::from_millis(260)).with_easing(ease_out_cubic),
-                    |el, d| el.opacity(d).mt(px(28. * (1. - d))),
+                    Animation::new(Duration::from_millis(190)).with_easing(ease_out_cubic),
+                    |el, d| el.opacity(0.35 + 0.65 * d).top(px(7. * (1. - d))),
                 )
                 .into_any_element()
         };

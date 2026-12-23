@@ -2,6 +2,7 @@ use mynote_core::{CreateNoteInput, Note, UpdateNoteInput, Vault};
 
 #[derive(Default)]
 pub(super) struct Draft {
+    recover_deleted: bool,
     session: String,
     pending: bool,
     last_saved: Option<Note>,
@@ -9,6 +10,15 @@ pub(super) struct Draft {
 }
 
 impl Draft {
+    // Only the companion can disappear when refreshing the tab list. The main
+    // editor and desktop cards stay open so their users can restore and retry.
+    pub fn companion() -> Self {
+        Self {
+            recover_deleted: true,
+            ..Default::default()
+        }
+    }
+
     pub fn record_adopted_created(&mut self, note: Note) {
         self.last_saved = Some(note.clone());
         self.adopted_created = Some(note);
@@ -48,7 +58,7 @@ impl Draft {
             (None, Some(last)) if last.id == draft.id => Some(last),
             _ => base,
         };
-        let outcome = save(vault, draft, effective_base, password);
+        let outcome = save(vault, draft, effective_base, password, self.recover_deleted);
         if outcome.0.is_err() {
             self.checkpoint(vault, draft, password);
         } else {
@@ -74,9 +84,28 @@ pub(super) fn save(
     draft: &Note,
     base: Option<&Note>,
     password: Option<&str>,
+    recover_deleted: bool,
 ) -> (anyhow::Result<Note>, bool, bool, bool) {
-    let disk = match vault.get_note(&draft.id) {
-        Ok(note) if note.id == draft.id => note,
+    let disk = match vault.find_note(&draft.id) {
+        Ok(Some(note)) if note.id == draft.id => note,
+        Ok(None)
+            if recover_deleted
+                && base.is_some_and(|b| b.id == draft.id && b.encrypted == draft.encrypted) =>
+        {
+            if draft.encrypted && password.is_none() {
+                return (Err(anyhow::anyhow!("笔记已锁定")), false, false, false);
+            }
+            let copy = vault.create_with_password(
+                CreateNoteInput {
+                    title: Some(format!("{}（冲突副本）", draft.title)),
+                    body: Some(draft.body.clone()),
+                    tags: Some(draft.tags.clone()),
+                    ..Default::default()
+                },
+                password,
+            );
+            return (copy, false, true, false);
+        }
         Ok(_) => return (Err(anyhow::anyhow!("笔记身份已改变")), false, false, false),
         Err(error) => return (Err(error), false, false, false),
     };
@@ -167,6 +196,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn deleted_draft_becomes_a_new_copy_without_restoring_the_original() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let vault = Vault::open(root.path().into())?;
+        let base = vault.create_note(CreateNoteInput {
+            title: Some("计划".into()),
+            ..Default::default()
+        })?;
+        let mut draft = base.clone();
+        draft.body = "本机未保存的修改".into();
+        vault.delete_note(&base.id)?;
+        assert!(
+            Draft::default()
+                .save(&vault, &draft, Some(&base), None)
+                .0
+                .is_err()
+        );
+        let (copy, _, conflict, _) = Draft::companion().save(&vault, &draft, Some(&base), None);
+        let copy = copy?;
+        assert!(conflict && copy.id != base.id);
+        assert!(vault.find_note(&base.id)?.is_none());
+        assert_eq!(vault.get_note(&copy.id)?.body.trim(), draft.body);
+        Ok(())
+    }
+
+    #[test]
     fn local_edits_merge_with_append_and_preserve_overlaps() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let vault = Vault::open(root.path().into())?;
@@ -184,11 +238,11 @@ mod tests {
                 ..Default::default()
             },
         )?;
-        let (saved, merged, conflict, _) = save(&vault, &draft, Some(&original), None);
+        let (saved, merged, conflict, _) = save(&vault, &draft, Some(&original), None, false);
         let saved = saved?;
         assert!(merged && !conflict && saved.body.contains("追加") && saved.body.contains("修改"));
         draft.body = "重叠\n乙\n丙\n".into();
-        let (copy, _, conflict, _) = save(&vault, &draft, Some(&original), None);
+        let (copy, _, conflict, _) = save(&vault, &draft, Some(&original), None, false);
         assert!(conflict);
         assert_ne!(copy?.id, original.id);
         assert_eq!(vault.get_note(&original.id)?.body, saved.body);

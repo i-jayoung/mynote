@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(github.ref == 'refs/tags/v0.6.4' && '["arm64"]' || '["arm64","x86_64"]') }}
+        arch: ${{ fromJSON((github.ref == 'refs/tags/v0.6.4' || github.ref == 'refs/tags/v0.6.5') && '["arm64"]' || '["arm64","x86_64"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -49,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(github.ref == 'refs/tags/v0.6.4' && '["x64"]' || '["x64","arm64"]') }}
+        arch: ${{ fromJSON((github.ref == 'refs/tags/v0.6.4' || github.ref == 'refs/tags/v0.6.5') && '["x64"]' || '["x64","arm64"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

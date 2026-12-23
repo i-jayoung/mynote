@@ -32,6 +32,9 @@ gpui_kit_assets::icon_assets!(
         ArrowUpRight,
         ArrowDownLeft,
         ArrowUpDown,
+        ArrowLeftRight,
+        Columns2,
+        Eye,
         Files,
         Link,
         Unlink,
@@ -76,6 +79,11 @@ impl AssetSource for AppAssets {
         if path == "mynote-logo.png" {
             return Ok(Some(std::borrow::Cow::Borrowed(logo_png())));
         }
+        if path == "home-hills.svg" {
+            return Ok(Some(std::borrow::Cow::Borrowed(include_bytes!(
+                "../assets/home-hills.svg"
+            ))));
+        }
         if let Some(bytes) = ExtraIcons.load(path)? {
             return Ok(Some(bytes));
         }
@@ -87,6 +95,9 @@ impl AssetSource for AppAssets {
         paths.extend(ExtraIcons.list(path)?);
         if "mynote-logo.png".starts_with(path) {
             paths.push("mynote-logo.png".into());
+        }
+        if "home-hills.svg".starts_with(path) {
+            paths.push("home-hills.svg".into());
         }
         paths.sort();
         paths.dedup();
@@ -300,7 +311,14 @@ mod tests {
             let key = crate::backend::hotkeys::parse_global_hotkey(&spec).unwrap();
             assert!(ids.insert(key.id()));
         }
-        assert_eq!(ids.len(), 5);
+        assert_eq!(ids.len(), 6);
+        assert!(
+            ids.contains(
+                &crate::backend::hotkeys::parse_global_hotkey("ctrl-alt-s")
+                    .unwrap()
+                    .id()
+            )
+        );
         assert!(crate::backend::hotkeys::parse_global_hotkey("n").is_none());
         let spec = "ctrl-shift-s";
         assert_eq!(defaults.encrypt_note, spec);

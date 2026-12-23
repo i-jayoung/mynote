@@ -14,6 +14,7 @@ use std::{
 };
 
 mod card;
+mod home;
 mod motion;
 use card::Pin;
 
@@ -279,6 +280,7 @@ impl Job {
 }
 #[derive(Default)]
 pub(super) struct TodoUi {
+    home: Option<home::Today>,
     store: TodoStore,
     item_index: std::cell::OnceCell<HashMap<String, usize>>,
     pub rows: Vec<Row>,
@@ -458,10 +460,15 @@ impl MyNoteApp {
             self.todos.ticks.clear();
             self.todos.stamp = None;
         }
-        if self.todos.stamp.as_ref() == Some(&stamp) {
+        let on_home = self.active_note.is_none() && !self.is_trash_view();
+        if self.todos.stamp.as_ref() == Some(&stamp) && on_home == self.todos.home.is_some() {
             return;
         }
         self.todos.stamp = Some(stamp);
+        let mut preview = on_home.then(|| match &self.todos.home {
+            Some(previous) if !self.todos.ticks.is_empty() => home::Today::holding(previous),
+            _ => home::Today::default(),
+        });
         // Keep changing tasks in their original slots until both ink channels settle.
         let holding = active && !self.todos.ticks.is_empty() && !self.batch.enabled;
         let slots: HashMap<_, _> = if holding {
@@ -501,22 +508,29 @@ impl MyNoteApp {
         };
         for t in &self.todos.store.items {
             let date = core::valid_date(&t.date);
-            if (accept(t.done, date, true, date == target)
+            let show = (accept(t.done, date, true, date == target)
                 || (holding && slots.contains_key(&Pin::Item(t.id.clone()))))
-                && (q.is_empty() || t.text.to_lowercase().contains(&q) || t.date.contains(&q))
+                && (q.is_empty() || t.text.to_lowercase().contains(&q) || t.date.contains(&q));
+            let row = || Row {
+                key: t.id.clone(),
+                item: Some(t.clone()),
+                text: t.text.clone(),
+                meta: format!("独立待办 · {}", t.date),
+                line: None,
+                done: t.done,
+                date,
+            };
+            if show {
+                rows.push(row());
+            }
+            if date == Some(day)
+                && let Some(preview) = &mut preview
             {
-                rows.push(Row {
-                    key: t.id.clone(),
-                    item: Some(t.clone()),
-                    text: t.text.clone(),
-                    meta: format!("独立待办 · {}", t.date),
-                    line: None,
-                    done: t.done,
-                    date,
-                });
+                preview.include(t.done, row);
             }
         }
-        if !active {
+        if !active && !on_home {
+            self.todos.home = None;
             let (extra, overdue) = self.search.task_counts(day);
             self.todos.pending = pending + extra;
             self.todos.late = late + overdue;
@@ -530,7 +544,8 @@ impl MyNoteApp {
                 continue;
             }
             let heading = core::valid_date(&n.title);
-            let note_hit = q.is_empty()
+            let note_hit = !active
+                || q.is_empty()
                 || format!(
                     "{} {} {}",
                     n.title,
@@ -542,27 +557,38 @@ impl MyNoteApp {
             for t in &doc.tasks {
                 let mut dates = core::dates(&t.text);
                 let date = dates.next().or(heading);
-                let hit = target.is_some_and(|d| {
-                    heading == Some(d) || date == Some(d) || dates.any(|v| v == d)
-                });
-                if (accept(t.checked, date, false, hit)
+                let matches_date = |d| {
+                    heading == Some(d) || date == Some(d) || core::dates(&t.text).any(|v| v == d)
+                };
+                let hit = target.is_some_and(matches_date);
+                let show = (accept(t.checked, date, false, hit)
                     || (holding && slots.contains_key(&Pin::line(&n.id, t))))
-                    && (note_hit || t.text.to_lowercase().contains(&q))
+                    && (note_hit || t.text.to_lowercase().contains(&q));
+                let row = || Row {
+                    key: task_key(&n.id, t),
+                    item: None,
+                    line: Some((n.id.clone(), t.clone())),
+                    text: t.text.clone(),
+                    meta: format!("{} · 第 {} 行", n.title, t.line),
+                    done: t.checked,
+                    date,
+                };
+                if show {
+                    rows.push(row());
+                }
+                if let Some(preview) = &mut preview
+                    && matches_date(day)
                 {
-                    rows.push(Row {
-                        key: task_key(&n.id, t),
-                        item: None,
-                        line: Some((n.id.clone(), t.clone())),
-                        text: t.text.clone(),
-                        meta: format!("{} · 第 {} 行", n.title, t.line),
-                        done: t.checked,
-                        date,
-                    })
+                    preview.include(t.checked, row);
                 }
             }
         }
+        self.todos.home = preview;
         self.todos.pending = pending;
         self.todos.late = late;
+        if !active {
+            return;
+        }
         if holding {
             rows.sort_by_cached_key(|r| slots.get(&r.pin()).copied().unwrap_or(usize::MAX));
         } else if self.batch.enabled && !self.todos.rows.is_empty() {

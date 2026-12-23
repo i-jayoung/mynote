@@ -3,11 +3,11 @@ use gpui::{Bounds, WindowBounds, WindowOptions, size};
 use gpui_component::Root;
 use std::sync::atomic::AtomicUsize;
 
-fn click_at(position: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut App) {
+pub(super) fn click_at(position: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut App) {
     mouse_gesture(position, position, Default::default(), window, cx);
 }
 
-fn mouse_gesture(
+pub(super) fn mouse_gesture(
     position: gpui::Point<gpui::Pixels>,
     release: gpui::Point<gpui::Pixels>,
     modifiers: gpui::Modifiers,
@@ -33,6 +33,16 @@ fn mouse_gesture(
     );
     window.draw(cx).clear(cx);
     if release != position {
+        let start = position + gpui::point(px(9.), px(0.));
+        window.dispatch_event(
+            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position: start,
+                pressed_button: Some(gpui::MouseButton::Left),
+                modifiers,
+            }),
+            cx,
+        );
+        window.draw(cx).clear(cx);
         window.dispatch_event(
             gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
                 position: release,
@@ -41,6 +51,7 @@ fn mouse_gesture(
             }),
             cx,
         );
+        window.draw(cx).clear(cx);
     }
     window.dispatch_event(
         gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
@@ -141,6 +152,26 @@ fn native_workspace_smoke() -> anyhow::Result<()> {
         vault
     };
     run_window(vault, ids, stress, false)
+}
+
+#[test]
+#[ignore = "requires native Windows GPUI and a graphical session"]
+fn native_split_smoke() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = mynote_core::Vault::open(dir.path().into())?;
+    let mut ids = vec![];
+    for title in ["本周计划", "会议记录", "产品资料"] {
+        ids.push(
+            vault
+                .create_note(CreateNoteInput {
+                    title: Some(title.into()),
+                    body: Some(format!("# {title}\n\n原文")),
+                    ..Default::default()
+                })?
+                .id,
+        );
+    }
+    run_window(vault, ids, false, true)
 }
 
 fn run_window(
@@ -280,6 +311,33 @@ fn run_window(
                             cx.background_executor()
                                 .timer(Duration::from_millis(25))
                                 .await;
+                        }
+                        if first_frame_only && !stress {
+                            cx.update(|c| {
+                                if super::windows_motion::remote() {
+                                    assert!(!c.reduce_motion(), "RDP must allow MyNote animations");
+                                    eprintln!("Remote desktop session: MyNote animations enabled");
+                                }
+                            });
+                            super::split::check_pair(&view, handle.into(), &ids, cx).await;
+                            super::capture::check_window(&view, handle.into(),cx).await;
+                            cx.update(|c| {
+                                c.update_window(handle.into(), |_, w, c| {
+                                    view.update(c, |a,c| {
+                                        super::attachments::check_insert(a, &ids[0], w, c);
+                                        a.check_note_assets(&ids[2],w,c);
+                                    });
+                                    w.draw(c).clear(c);
+                                    assert_eq!(view.read(c).tab_ui.modal_bounds.bounds().size, super::modals::library_modal_size(w));
+                                    view.update(c, |a,c| {
+                                        a.close_overlay(c);
+                                        super::split::check_protected_pair(a, &ids, w, c);
+                                    });
+                                }).unwrap();
+                            });
+                            reached.store(50, Ordering::Release);
+                            close_test_windows(cx).await;
+                            return;
                         }
                         if !stress {
                             cx.update(|c| {
@@ -811,7 +869,8 @@ fn run_window(
                                     window.draw(cx).clear(cx);
                                     let assets_size =
                                         view.read(cx).tab_ui.modal_bounds.bounds().size;
-                                    assert_eq!(assets_size, size(px(850.), px(540.)));
+                                    // The logo fixture is in this vault but not linked by this note.
+                                    assert!(assets_size.width <= px(461.) && assets_size.height > px(90.) && assets_size.height < px(340.));
                                     view.update(cx, |app, cx| {
                                         app.close_overlay(cx);
                                         let note = app.active_note.clone().unwrap();
@@ -830,7 +889,7 @@ fn run_window(
                                     window.draw(cx).clear(cx);
                                     assert_eq!(
                                         view.read(cx).tab_ui.modal_bounds.bounds().size,
-                                        assets_size
+                                        size(px(850.), px(540.))
                                     );
                                     let history = view.read(cx).history.as_ref().unwrap();
                                     for scroll in [&history.list_scroll, &history.diff_scroll] {
@@ -2234,6 +2293,9 @@ async fn check_task_card(
         "quit during fade must not restore pins"
     );
     pin(cx);
+    // The hidden native test window has no compositor frames while we wait.
+    // Draw the reopened card once so its expansion starts before checking the rows.
+    frame(cx, None);
     wait(380).await;
     assert_eq!(
         status(cx),

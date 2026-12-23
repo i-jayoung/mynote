@@ -11,6 +11,7 @@ pub enum HotkeySignal {
     NewNote,
     OpenPalette,
     QuickCapture,
+    CaptureSelection,
     DesktopCard,
     ToggleWindow,
 }
@@ -129,12 +130,13 @@ fn parse_key_code(k: &str) -> Option<Code> {
     }
 }
 
-pub type Bindings = [(String, HotkeySignal); 5];
+pub type Bindings = [(String, HotkeySignal); 6];
 
 pub fn bindings(s: &mynote_core::ShortcutConfig) -> Bindings {
     [
         (s.new_note.clone(), HotkeySignal::NewNote),
         (s.quick_capture.clone(), HotkeySignal::QuickCapture),
+        (s.capture_selection.clone(), HotkeySignal::CaptureSelection),
         (s.desktop_card.clone(), HotkeySignal::DesktopCard),
         (s.toggle_window.clone(), HotkeySignal::ToggleWindow),
         (s.open_palette.clone(), HotkeySignal::OpenPalette),

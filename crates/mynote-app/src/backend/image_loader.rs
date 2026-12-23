@@ -256,7 +256,7 @@ fn guess_mime(path: &Path) -> &'static str {
     }
 }
 
-fn percent_decode_str(input: &str) -> String {
+pub(crate) fn percent_decode_str(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

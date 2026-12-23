@@ -840,7 +840,7 @@ fn desktop_switch() -> Result<()> {
             k.seal(
                 "desktop-workspace",
                 &k.header.id,
-                br#"{"widths":[221,308]}"#,
+                br#"{"widths":[221,308],"capture_destination":{"Folder":"account a"},"tabs":[{"id":"a","pinned":false,"temporary":false,"back":[],"forward":[]},{"id":"b","pinned":false,"temporary":false,"back":[],"forward":[],"side":{"first":true,"preview":false,"ratio":0.375}}],"active":0}"#,
             )
         })?;
         fs::write(&path, ws)?;
@@ -928,6 +928,15 @@ fn desktop_switch() -> Result<()> {
     sync()?;
     let b = backend.config.read().unwrap().clone();
     assert_ne!(b.cloud_writer, c.cloud_writer);
+    assert_ne!(
+        backend
+            .vault
+            .read()
+            .unwrap()
+            .data_dir()?
+            .join("workspace.enc"),
+        workspace
+    );
     assert!(b.folder_order.is_empty());
     assert_eq!(
         send(Writer::parse(&b.cloud_writer)?.bearer())?.status(),
@@ -952,10 +961,10 @@ fn desktop_switch() -> Result<()> {
         assert_eq!(a.lock_minutes, 13);
         let bytes =
             v.with_keys(|k| k.open("desktop-workspace", &k.header.id, &fs::read(&workspace)?))?;
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&bytes)?["widths"][1],
-            308
-        );
+        let restored = serde_json::from_slice::<serde_json::Value>(&bytes)?;
+        assert_eq!(restored["widths"][1], 308);
+        assert_eq!(restored["capture_destination"]["Folder"], "account a");
+        assert_eq!(restored["tabs"][1]["side"]["ratio"], 0.375);
         assert_eq!(
             v.get_note(&format!("capture-{}", envelope.id))?.title,
             "closed desktop"

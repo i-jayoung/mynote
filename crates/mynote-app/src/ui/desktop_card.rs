@@ -241,6 +241,7 @@ impl DesktopCardManager {
             && !app.batch_busy
             && !app.todos.busy
             && !app.has_task_draft(id)
+            && !app.side_pending(id)
             && !(app.active_note.as_ref().is_some_and(|n| n.id == id)
                 && (app.saving || app.save_inflight.is_some()))
     }

@@ -1,5 +1,7 @@
 use super::helpers::Pressable as _;
-use super::helpers::{action_btn, fmt_rel_time};
+use super::helpers::action_btn;
+mod home;
+mod switcher;
 use super::*;
 use gpui::{AnyElement, MouseButton, SpringAnimation, SpringConfig, StatefulInteractiveElement};
 use gpui_component::scroll::ScrollableElement as _;
@@ -114,7 +116,7 @@ impl MyNoteApp {
         let count = self.workspace.tabs.len();
         let now = cx.background_executor().now();
         let panels = self.widths().iter().sum::<f32>() + 4.;
-        let viewport = (f32::from(window.viewport_size().width) - panels - 64.)
+        let viewport = (f32::from(window.viewport_size().width) - panels - 96.)
             .max(1.)
             .floor();
         let reveal = std::mem::take(&mut self.tab_ui.reveal);
@@ -196,11 +198,14 @@ impl MyNoteApp {
                     .items_center()
                     .pressable()
                     .border_b_2()
+                    .when(tab.side.is_some() && self.split_visible(), |t| {
+                        t.border_color(t::teal()).bg(t::teal_bg())
+                    })
                     .hover(|hover| hover.bg(t::fg().opacity(0.05)))
                     .tooltip(move |_, cx| cx.new(|_| TabBadge(index, hint.clone())).into())
                     .tooltip_show_delay(Duration::from_secs(3))
-                    .on_drag(TabBadge(key, title.clone()), |data, _, _, cx| {
-                        cx.new(|_| data.clone())
+                    .on_drag(TabBadge(key, title.clone()), |data, offset, _, cx| {
+                        cx.new(|_| super::split::DragLabel(offset, data.1.clone()))
                     })
                     .drag_over::<TabBadge>(|style, _, _, _| style.border_color(t::teal()))
                     .on_drop(cx.listener(move |this, data: &TabBadge, _, cx| {
@@ -434,7 +439,9 @@ impl MyNoteApp {
                     .when(after > 0., |strip| strip.child(spacer(after)))
                     .children(leaving),
             )
+            .child(self.split_button(cx))
             .children([false, true].into_iter().map(|list| {
+                let expanded = list && matches!(self.tab_ui.menu, Some((None, _)));
                 div()
                     .id(if list { "all-tabs" } else { "new-tab" })
                     .flex_shrink_0()
@@ -447,18 +454,21 @@ impl MyNoteApp {
                     .text_color(t::fg2())
                     .pressable()
                     .hover(|hover| hover.bg(t::bg3()))
-                    .on_click(
-                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                            if list {
-                                this.tab_ui.menu = Some((None, event.position()));
-                                cx.notify();
-                            } else {
-                                this.go_home(window, cx);
-                            }
-                        }),
-                    )
+                    .when(expanded, |d| d.bg(t::amber_bg()).text_color(t::amber()))
+                    .when(list, |d| {
+                        d.tooltip(|_, cx| cx.new(|_| TabBadge(0, "所有标签页".into())).into())
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if list {
+                            this.toggle_tab_list(window, cx);
+                        } else {
+                            this.go_home(window, cx);
+                        }
+                    }))
                     .child(
-                        Icon::new(if list {
+                        Icon::new(if expanded {
+                            Symbol::ChevronUp
+                        } else if list {
                             Symbol::ChevronDown
                         } else {
                             Symbol::Plus
@@ -470,6 +480,9 @@ impl MyNoteApp {
 
     pub(super) fn tab_popup(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (target, point) = self.tab_ui.menu?;
+        let Some(index) = target else {
+            return Some(self.tab_list(window, cx));
+        };
         let mut rows = Vec::new();
         let mut width = 112_f32;
         let mut entry = |index: usize, text: String| {
@@ -492,10 +505,16 @@ impl MyNoteApp {
                         .child(text),
                 )
         };
-        if let Some(index) = target {
+        {
             let tab = self.workspace.tabs.get(index)?;
             let key = tab.key.0;
             let pinned = tab.pinned;
+            if tab.id.is_some() && index == self.workspace.active {
+                rows.push(
+                    entry(10, "选择分屏笔记".into())
+                        .on_click(cx.listener(|a, _, w, c| a.pick_split(w, c))),
+                );
+            }
             for (action, text) in [
                 if tab.pinned {
                     "取消固定标签"
@@ -616,27 +635,6 @@ impl MyNoteApp {
                     },
                 )));
             }
-        } else {
-            for (index, tab) in self.workspace.tabs.iter().enumerate() {
-                let title = label(
-                    tab.id
-                        .as_ref()
-                        .and_then(|id| self.notes.iter().find(|note| &note.id == id)),
-                );
-                rows.push(
-                    entry(index, title)
-                        .when(self.workspace.active == index, |row| {
-                            row.text_color(t::amber())
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.activate_tab(index, false, window, cx)
-                        })),
-                );
-            }
-            rows.push(
-                entry(self.workspace.tabs.len(), "新标签页".into())
-                    .on_click(cx.listener(|this, _, window, cx| this.go_home(window, cx))),
-            );
         }
         let bounds = window.viewport_size();
         let natural = px(rows.len() as f32 * 30. + 12.);
@@ -698,31 +696,15 @@ impl MyNoteApp {
     }
 
     pub(super) fn today(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_day(mynote_core::clock::local_now().date(), None, window, cx);
+        self.open_day(mynote_core::clock::local_now().date(), window, cx);
     }
 
-    pub(super) fn append_today(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.capture_input.read(cx).value().trim().to_owned();
-        if text.is_empty() {
-            return;
-        }
-        let now = mynote_core::clock::local_now();
-        let entry = format!("{} · {}", now.strftime("%H:%M"), text);
-        self.open_day(now.date(), Some(&entry), window, cx);
-    }
-
-    fn open_day(
-        &mut self,
-        day: jiff::civil::Date,
-        append: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_day(&mut self, day: jiff::civil::Date, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_save_sync(cx);
         if self.saving || !self.flush_desktop_cards(cx) {
             return;
         }
-        let result = self.backend.vault.write().unwrap().daily_note(day, append);
+        let result = self.backend.vault.write().unwrap().daily_note(day, None);
         let Ok((note, written, cursor)) = result else {
             self.show_toast(
                 "无法打开或追加每日笔记，请检查加密状态和写入权限",
@@ -731,9 +713,6 @@ impl MyNoteApp {
             );
             return;
         };
-        if append.is_some() {
-            self.close_overlay(cx);
-        }
         self.tab_ui.calendar = None;
         if self.is_trash_view() {
             self.view = "all".into();
@@ -765,9 +744,6 @@ impl MyNoteApp {
                 input.set_selected_range(offset..offset, cx);
                 input.focus(window, cx);
             });
-        }
-        if append.is_some() {
-            self.show_toast("已追加到今日笔记", false, cx);
         }
     }
 
@@ -835,7 +811,7 @@ impl MyNoteApp {
                             })
                             .hover(|item| item.bg(t::bg3()))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_day(day, None, window, cx)
+                                this.open_day(day, window, cx)
                             }))
                             .child(day.day().to_string()),
                     );
@@ -846,181 +822,5 @@ impl MyNoteApp {
             panel = panel.child(row);
         }
         panel.into_any_element()
-    }
-
-    pub(super) fn render_home(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let mut content = v_flex()
-            .w_full()
-            .max_w(px(540.))
-            .gap(px(14.))
-            .px(px(20.))
-            .py(px(44.))
-            .child(
-                div()
-                    .text_size(px(23.))
-                    .text_color(t::fg())
-                    .child("今天想记录些什么？"),
-            )
-            .child(
-                action_btn("home-find", "搜索或打开笔记", false)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
-            )
-            .child(
-                h_flex()
-                    .gap(px(7.))
-                    .flex_wrap()
-                    .child(
-                        action_btn("home-new", "新建笔记", true).on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.create_new_note(None, None, None, window, cx)
-                            },
-                        )),
-                    )
-                    .child(
-                        action_btn("home-today", "今日笔记", false)
-                            .on_click(cx.listener(|this, _, window, cx| this.today(window, cx))),
-                    )
-                    .child(
-                        action_btn("home-templates", "从模板创建", false).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.tab_ui.templates = !this.tab_ui.templates;
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(action_btn("calendar", "日历", false).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.tab_ui.calendar = if this.tab_ui.calendar.is_some() {
-                                None
-                            } else {
-                                Some(mynote_core::clock::local_now().date())
-                            };
-                            cx.notify();
-                        },
-                    )))
-                    .child(action_btn("home-capture", "快速记录", false).on_click(
-                        cx.listener(|this, _, window, cx| this.open_quick_capture(window, cx)),
-                    )),
-            );
-        if let Some(month) = self.tab_ui.calendar {
-            content = content.child(div().child(self.calendar(month, cx)).with_animation(
-                SharedString::from(format!("calendar-{month}")),
-                Animation::new(Duration::from_millis(145)).with_easing(ease_out_cubic),
-                |item, p| item.opacity(0.35 + p * 0.65),
-            ));
-        }
-        if self.tab_ui.templates {
-            for (index, note) in self
-                .notes
-                .iter()
-                .filter(|note| !note.encrypted && note.folder == "模板")
-                .enumerate()
-            {
-                let id = note.id.clone();
-                content = content.child(
-                    div()
-                        .id(("user-template", index))
-                        .pressable()
-                        .p(px(6.))
-                        .text_color(t::amber())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.apply_template(&id, window, cx)
-                        }))
-                        .child(note.title.clone()),
-                );
-            }
-            for (index, (title, headings)) in [
-                ("会议纪要", "参会人员|讨论事项|会议结论|行动项"),
-                ("项目规划", "目标|里程碑|风险|下一步"),
-                ("读书笔记", "书目信息|摘录|思考"),
-                ("技术文档", "背景|设计|验证"),
-                ("周报总结", "本周完成|问题|下周计划"),
-                ("问题排查", "现象|复现步骤|原因|修复与验证"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                content = content.child(action_btn(("template", index), title, false).on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        let body = headings
-                            .split('|')
-                            .map(|heading| format!("## {heading}\n\n"))
-                            .collect::<String>();
-                        this.tab_ui.templates = false;
-                        this.create_new_note(Some(title.into()), Some(body), None, window, cx);
-                    }),
-                ));
-            }
-        }
-        content = content.child(
-            div()
-                .mt(px(10.))
-                .text_size(px(12.))
-                .text_color(t::fg3())
-                .child("最近访问"),
-        );
-        for (index, visit) in self.workspace.recent.iter().take(8).enumerate() {
-            let Some(note) = self.notes.iter().find(|note| note.id == visit.id) else {
-                continue;
-            };
-            let id = note.id.clone();
-            content = content.child(
-                h_flex()
-                    .id(("home-visit", index))
-                    .items_center()
-                    .justify_between()
-                    .rounded(px(6.))
-                    .px(px(8.))
-                    .py(px(6.))
-                    .gap(px(8.))
-                    .text_size(px(13.))
-                    .text_color(t::fg2())
-                    .pressable()
-                    .hover(|hover| hover.bg(t::bg3()).text_color(t::fg()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_from_list(id.clone(), true, window, cx);
-                        if this.active_note.as_ref().map(|n| n.id.as_str()) == Some(id.as_str()) {
-                            this.ensure_note_visible_in_list(&id, window, cx);
-                        }
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(label(Some(note))),
-                    )
-                    .child(
-                        div()
-                            .text_color(t::fg3())
-                            .text_size(px(11.))
-                            .child(fmt_rel_time(visit.time)),
-                    ),
-            );
-        }
-        content = content.child(
-            action_btn("home-recent", "查看全部最近访问", false)
-                .on_click(cx.listener(|this, _, window, cx| this.open_recent(window, cx))),
-        );
-        v_flex()
-            .id("tab-home")
-            .flex_1()
-            .items_center()
-            .bg(t::bg2())
-            .min_h(px(0.))
-            .child(content.flex_shrink_0())
-            .overflow_y_scrollbar()
-            .with_animation(
-                (
-                    "home-entry",
-                    self.workspace
-                        .tabs
-                        .get(self.workspace.active)
-                        .map_or(0, |tab| tab.key.0),
-                ),
-                Animation::new(Duration::from_millis(150)).with_easing(ease_out_cubic),
-                |item, p| item.opacity(0.4 + 0.6 * p),
-            )
     }
 }

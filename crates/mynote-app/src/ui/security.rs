@@ -503,6 +503,7 @@ impl MyNoteApp {
         self.clear_view(window, cx)
     }
     fn clear_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture.suspend(cx);
         // Encrypted note writes still need the cached password at this point.
         self.flush_save_sync(cx);
         if !self.flush_desktop_cards(cx) {
@@ -677,6 +678,7 @@ impl MyNoteApp {
                             }
                             super::desktop_card::DesktopCardManager::close_all(&self.backend, cx);
                             let quitting = self.guard.quitting.take();
+                            self.capture.suspend(cx);
                             self.close_todo_card(cx);
                             *self = Self::new(self.backend.clone(), window, cx);
                             self.guard.quitting = quitting;

@@ -12,7 +12,6 @@ use gpui::{
     Animation, AnimationExt, AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
-use gpui_component::input::Textarea;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{FocusTrapElement, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName as LucideIcon;
@@ -129,7 +128,6 @@ impl MyNoteApp {
             ActiveOverlay::History => self.history_modal(window, cx).into_any_element(),
             ActiveOverlay::Palette => self.render_palette_modal(window, cx).into_any_element(),
             ActiveOverlay::LinkNote => self.render_link_note_modal(window, cx).into_any_element(),
-            ActiveOverlay::QuickCapture => self.render_capture_modal(cx).into_any_element(),
             ActiveOverlay::FolderDialog { mode } => {
                 self.render_folder_modal(mode, cx).into_any_element()
             }
@@ -497,6 +495,43 @@ impl MyNoteApp {
         let vp = window.viewport_size();
         let pal_w = (vp.width - px(32.)).min(px(580.)).max(px(300.));
         let pal_max_h = (vp.height - px(180.)).min(px(380.)).max(px(160.));
+        if self.tab_ui.pick_side {
+            let empty = note_rows.is_empty();
+            return v_flex()
+                .w(pal_w)
+                .rounded(px(12.))
+                .bg(t::bg2())
+                .border_1()
+                .border_color(t::line2())
+                .overflow_hidden()
+                .p(px(12.))
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t::fg())
+                        .child("选择分屏笔记"),
+                )
+                .child(self.smooth_input(&self.palette_input, FormInput::new(&self.palette_input)))
+                .child(
+                    v_flex()
+                        .id("split-choices")
+                        .max_h(pal_max_h)
+                        .overflow_y_scrollbar()
+                        .when(empty, |s| {
+                            s.child(
+                                div()
+                                    .p(px(12.))
+                                    .text_size(px(13.))
+                                    .text_color(t::fg2())
+                                    .child("没有匹配的其他笔记"),
+                            )
+                        })
+                        .children(note_rows),
+                )
+                .into_any_element();
+        }
 
         v_flex()
             .w(pal_w)
@@ -610,98 +645,7 @@ impl MyNoteApp {
                             )),
                     ),
             )
-    }
-
-    fn render_capture_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .w(px(540.))
-            .rounded(px(12.))
-            .bg(t::bg2())
-            .border_1()
-            .border_color(t::line2())
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .px(px(16.))
-                    .pt(px(14.))
-                    .pb(px(8.))
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(t::amber())
-                            .child("⚡ 快速记录"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(t::fg3())
-                            .child("存入「默认文件夹」"),
-                    ),
-            )
-            .child(
-                div()
-                    .relative()
-                    .h(px(150.))
-                    .w_full()
-                    .child(
-                        Textarea::new(&self.capture_input)
-                            .appearance(false)
-                            .bordered(false)
-                            .pl(px(14.))
-                            .pr(px(16.))
-                            .pb(px(10.))
-                            .h_full(),
-                    )
-                    .children(self.caret_for(&self.capture_input)),
-            )
-            .child(
-                h_flex()
-                    .px(px(16.))
-                    .py(px(10.))
-                    .border_t_1()
-                    .border_color(t::line())
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .text_size(px(11.5))
-                            .text_color(t::fg3())
-                            .child(format!(
-                                "{} 保存 · Esc 取消",
-                                mynote_core::format_shortcut_display("secondary-enter")
-                            )),
-                    )
-                    .children([false, true].map(|save| {
-                        let (id, label) = if save {
-                            ("btn-cap-save", "保存笔记")
-                        } else {
-                            ("capture-today", "追加到今日")
-                        };
-                        super::helpers::action_btn(id, label, save)
-                            .h(px(30.))
-                            .py(px(0.))
-                            .px(px(13.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(12.5))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if save {
-                                    this.save_quick_capture(window, cx);
-                                } else {
-                                    this.append_today(window, cx);
-                                }
-                            }))
-                    })),
-            )
+            .into_any_element()
     }
 
     fn render_folder_modal(

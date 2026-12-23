@@ -223,6 +223,25 @@ impl Vault {
         day: jiff::civil::Date,
         append: Option<&str>,
     ) -> Result<(Note, bool, Option<usize>)> {
+        self.daily_note_with_tags(day, append, &[])
+    }
+
+    pub fn daily_note_with_tags(
+        &self,
+        day: jiff::civil::Date,
+        append: Option<&str>,
+        tags: &[String],
+    ) -> Result<(Note, bool, Option<usize>)> {
+        self.daily_note_with_assets(day, append, tags, &[])
+    }
+
+    pub fn daily_note_with_assets(
+        &self,
+        day: jiff::civil::Date,
+        append: Option<&str>,
+        tags: &[String],
+        files: &[(&str, &[u8], bool)],
+    ) -> Result<(Note, bool, Option<usize>)> {
         let _guard = self.write_guard()?;
         let title = day.to_string();
         let folder = day.strftime("每日笔记/%Y/%m").to_string();
@@ -240,12 +259,26 @@ impl Vault {
                 custom = Some(note.body.clone());
             }
         })?;
+        // Validate under the same write lock as the attachment and daily note writes.
+        ensure!(files.is_empty() || append.is_some(), "附件缺少追加内容");
+        let append = if let Some(text) = append {
+            ensure!(
+                !existing.as_ref().is_some_and(|n| n.encrypted),
+                "今日笔记已加密"
+            );
+            Some(self.append_asset_links_locked(text, files)?)
+        } else {
+            None
+        };
+        let append = append.as_deref();
         if let Some(note) = existing {
             if let Some(text) = append {
                 let updated = self.apply_locked(
                     &note.id,
                     crate::UpdateNoteInput {
                         append: Some(text.into()),
+                        tags: (!tags.is_empty())
+                            .then(|| note.tags.iter().chain(tags).cloned().collect()),
                         ..Default::default()
                     },
                     Some(&note),
@@ -271,6 +304,7 @@ impl Vault {
                 title: Some(title),
                 body: Some(body),
                 folder: Some(folder),
+                tags: Some(tags.to_vec()),
                 ..Default::default()
             },
             None,
@@ -447,6 +481,25 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_daily_rejects_attachments_before_writing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path().into())?;
+        let date = jiff::civil::Date::new(2026, 12, 24)?;
+        let (day, _, _) =
+            vault.daily_note_with_assets(date, Some("第一条"), &[], &[("a.pdf", b"abc", false)])?;
+        assert!(day.body.contains("[a.pdf](assets/"));
+        let before = vault.list_assets()?;
+        vault.encrypt_note(&day.id, "test-password")?;
+        assert!(
+            vault
+                .daily_note_with_assets(date, Some("第二条"), &[], &[("b.txt", b"secret", false)])
+                .is_err()
+        );
+        assert_eq!(vault.list_assets()?, before);
+        Ok(())
+    }
+
+    #[test]
     fn daily_is_idempotent_and_uses_selected_date_for_variables() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let vault = Vault::open(dir.path().into())?;
@@ -464,6 +517,12 @@ mod tests {
         assert_eq!(day.id, updated.id);
         assert_eq!(updated.folder, "每日笔记/2024/02");
         assert!(updated.body.ends_with("新记录"));
+        let (tagged, _, _) = vault.daily_note_with_tags(date, Some("订单"), &["客户".into()])?;
+        let (more, _, _) = vault.daily_note_with_tags(date, Some("交付"), &["进度".into()])?;
+        assert_eq!(tagged.id, more.id);
+        assert!(more.tags.iter().any(|s| s == "客户"));
+        assert!(more.tags.iter().any(|s| s == "进度"));
+        assert!(more.body.contains("订单") && more.body.ends_with("交付"));
         assert!(!vault.daily_note(date, None)?.1);
         Ok(())
     }

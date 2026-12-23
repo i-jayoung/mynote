@@ -12,6 +12,8 @@ struct RemoteSession {
 
 #[derive(Default)]
 pub(super) struct TabUi {
+    pub pick_side: bool,
+    pub pick_first: Option<bool>,
     pub sidebar_min_width: f32,
     pub new_note_badge: String,
     pub passive: bool,
@@ -28,6 +30,8 @@ pub(super) struct TabUi {
     pub scroll: ScrollHandle,
     pub rail: super::tab_view::Rail,
     pub menu: Option<(Option<usize>, Point<Pixels>)>,
+    pub menu_scroll: ScrollHandle,
+    pub menu_cursor: Option<usize>,
     pub templates: bool,
     pub calendar: Option<jiff::civil::Date>,
     // Today's shortcut selects a note without replacing the current list filter.
@@ -179,6 +183,7 @@ impl MyNoteApp {
             )
     }
     pub(super) fn capture_position(&mut self, cx: &App) {
+        self.capture_side_position(cx);
         if self.is_trash_view() || self.is_active_note_locked() {
             return;
         }
@@ -481,6 +486,7 @@ impl MyNoteApp {
     ) {
         self.tab_ui.menu = None;
         self.tab_ui.templates = false;
+        self.tab_ui.calendar = None;
         self.flush_save_sync(cx);
         if self.saving {
             return;
@@ -610,7 +616,15 @@ impl MyNoteApp {
             return false;
         }
         let len = self.workspace.tabs.len();
-        let active = self.workspace.active;
+        let active = if command == 1 && self.side_focused(window, cx) {
+            self.workspace
+                .tabs
+                .iter()
+                .position(|t| t.side.is_some())
+                .unwrap_or(self.workspace.active)
+        } else {
+            self.workspace.active
+        };
         match command {
             0 => self.go_home(window, cx),
             1 if self
@@ -664,6 +678,11 @@ impl MyNoteApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if std::mem::take(&mut self.tab_ui.pick_side) {
+            let first = self.tab_ui.pick_first.take();
+            self.split_with(&id, first, window, cx);
+            return;
+        }
         let query = self.palette_input.read(cx).value().trim().to_lowercase();
         if self.is_trash_view() {
             self.view = "all".into();
