@@ -1,6 +1,5 @@
 use super::helpers::Pressable as _;
 use super::*;
-use chrono::Local;
 use gpui::{AnyElement, StatefulInteractiveElement};
 use gpui_component::Icon;
 use gpui_component::scroll::ScrollableElement as _;
@@ -415,8 +414,12 @@ impl MyNoteApp {
         if note.encrypted || note.id != id || note.folder != "模板" {
             return;
         }
-        let title = format!("{} {}", note.title, Local::now().format("%Y-%m-%d"));
-        let (body, cursor) = template(&note.body, &title, Local::now());
+        let title = format!(
+            "{} {}",
+            note.title,
+            mynote_core::clock::local_now().strftime("%Y-%m-%d")
+        );
+        let (body, cursor) = template(&note.body, &title, mynote_core::clock::local_now());
         self.tab_ui.templates = false;
         let target = self.backend.vault.read().unwrap().default_folder();
         self.create_new_note(Some(title), Some(body), Some(target.into()), window, cx);

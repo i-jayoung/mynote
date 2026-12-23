@@ -81,7 +81,7 @@ impl Vault {
             id: id.clone(),
             source: source.into(),
             note_id: note.id,
-            time: chrono::Utc::now().timestamp_millis(),
+            time: crate::clock::now_ms(),
             input,
             base,
         });

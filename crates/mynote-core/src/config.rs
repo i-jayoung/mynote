@@ -5,74 +5,37 @@ use std::fs;
 use std::path::PathBuf;
 
 fn def_quick_capture() -> String {
-    if cfg!(target_os = "macos") {
-        "ctrl-alt-q".into()
-    } else {
-        "alt-q".into()
-    }
+    "ctrl-alt-q".into()
 }
 fn def_toggle_window() -> String {
-    if cfg!(target_os = "macos") {
-        "ctrl-alt-e".into()
-    } else {
-        "alt-e".into()
-    }
+    "ctrl-alt-e".into()
 }
 fn def_desktop_card() -> String {
-    if cfg!(target_os = "macos") {
-        "ctrl-alt-w".into()
-    } else {
-        "alt-w".into()
-    }
+    "ctrl-alt-w".into()
 }
 fn def_new_note() -> String {
-    if cfg!(target_os = "macos") {
-        "cmd-n".into()
-    } else {
-        "ctrl-n".into()
-    }
+    "ctrl-alt-n".into()
 }
 fn def_open_palette() -> String {
-    if cfg!(target_os = "macos") {
-        "cmd-k".into()
-    } else {
-        "ctrl-k".into()
-    }
+    "ctrl-alt-k".into()
 }
 fn def_cycle_mode() -> String {
-    if cfg!(target_os = "macos") {
-        "cmd-e".into()
-    } else {
-        "ctrl-e".into()
-    }
+    "ctrl-e".into()
 }
 fn def_toggle_focus() -> String {
-    if cfg!(target_os = "macos") {
-        "cmd-\\".into()
-    } else {
-        "ctrl-\\".into()
-    }
+    "ctrl-\\".into()
 }
 fn def_open_settings() -> String {
-    if cfg!(target_os = "macos") {
-        "cmd-,".into()
-    } else {
-        "ctrl-,".into()
-    }
+    "ctrl-,".into()
 }
 fn def_save_now() -> String {
-    if cfg!(target_os = "macos") {
-        "cmd-s".into()
-    } else {
-        "ctrl-s".into()
-    }
+    "ctrl-s".into()
 }
 fn def_encrypt_note() -> String {
-    if cfg!(target_os = "macos") {
-        "cmd-shift-s".into()
-    } else {
-        "ctrl-shift-s".into()
-    }
+    "ctrl-shift-s".into()
+}
+fn def_lock_app() -> String {
+    "ctrl-l".into()
 }
 fn def_next_note() -> String {
     "alt-down".into()
@@ -331,6 +294,8 @@ impl BackupConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShortcutConfig {
+    #[serde(default)]
+    pub keymap_version: u8,
     #[serde(default = "def_quick_capture")]
     pub quick_capture: String,
     #[serde(default = "def_desktop_card")]
@@ -351,6 +316,8 @@ pub struct ShortcutConfig {
     pub save_now: String,
     #[serde(default = "def_encrypt_note")]
     pub encrypt_note: String,
+    #[serde(default = "def_lock_app")]
+    pub lock_app: String,
     #[serde(default = "def_next_note")]
     pub next_note: String,
     #[serde(default = "def_prev_note")]
@@ -360,55 +327,33 @@ pub struct ShortcutConfig {
 }
 
 fn workspace_keys() -> [String; 18] {
-    let keys = if cfg!(target_os = "macos") {
-        [
-            "cmd-t",
-            "cmd-w",
-            "shift-cmd-t",
-            "ctrl-tab",
-            "ctrl-shift-tab",
-            "shift-cmd-h",
-            "cmd-[",
-            "cmd-]",
-            "cmd-enter",
-            "cmd-1",
-            "cmd-2",
-            "cmd-3",
-            "cmd-4",
-            "cmd-5",
-            "cmd-6",
-            "cmd-7",
-            "cmd-8",
-            "cmd-9",
-        ]
-    } else {
-        [
-            "ctrl-t",
-            "ctrl-w",
-            "ctrl-shift-t",
-            "ctrl-tab",
-            "ctrl-shift-tab",
-            "ctrl-shift-h",
-            "alt-left",
-            "alt-right",
-            "ctrl-enter",
-            "ctrl-1",
-            "ctrl-2",
-            "ctrl-3",
-            "ctrl-4",
-            "ctrl-5",
-            "ctrl-6",
-            "ctrl-7",
-            "ctrl-8",
-            "ctrl-9",
-        ]
-    };
+    let keys = [
+        "ctrl-t",
+        "ctrl-w",
+        "ctrl-shift-t",
+        "ctrl-tab",
+        "ctrl-shift-tab",
+        "ctrl-shift-h",
+        "alt-left",
+        "alt-right",
+        "ctrl-enter",
+        "ctrl-1",
+        "ctrl-2",
+        "ctrl-3",
+        "ctrl-4",
+        "ctrl-5",
+        "ctrl-6",
+        "ctrl-7",
+        "ctrl-8",
+        "ctrl-9",
+    ];
     keys.map(String::from)
 }
 
 impl Default for ShortcutConfig {
     fn default() -> Self {
         Self {
+            keymap_version: 1,
             quick_capture: def_quick_capture(),
             desktop_card: def_desktop_card(),
             toggle_window: def_toggle_window(),
@@ -419,6 +364,7 @@ impl Default for ShortcutConfig {
             open_settings: def_open_settings(),
             save_now: def_save_now(),
             encrypt_note: def_encrypt_note(),
+            lock_app: def_lock_app(),
             next_note: def_next_note(),
             prev_note: def_prev_note(),
             workspace: workspace_keys(),
@@ -429,11 +375,11 @@ impl Default for ShortcutConfig {
 impl ShortcutConfig {
     /// Normalizes legacy `"Ctrl+Shift+Space"` style entries loaded from older config files.
     pub fn normalize_all(&mut self) {
+        // Serde supplies defaults for missing fields. An explicit empty string
+        // means the user cleared the shortcut, including in synced profiles.
         let fix = |s: &mut String, fallback: fn() -> String| {
-            if let Ok(norm) = normalize_shortcut(s) {
-                *s = norm;
-            } else {
-                *s = fallback();
+            if !s.is_empty() {
+                *s = normalize_shortcut(s).unwrap_or_else(|_| fallback());
             }
         };
         fix(&mut self.quick_capture, def_quick_capture);
@@ -446,10 +392,94 @@ impl ShortcutConfig {
         fix(&mut self.open_settings, def_open_settings);
         fix(&mut self.save_now, def_save_now);
         fix(&mut self.encrypt_note, def_encrypt_note);
+        fix(&mut self.lock_app, def_lock_app);
         fix(&mut self.next_note, def_next_note);
         fix(&mut self.prev_note, def_prev_note);
         for (key, fallback) in self.workspace.iter_mut().zip(workspace_keys()) {
-            *key = normalize_shortcut(key).unwrap_or(fallback);
+            if !key.is_empty() {
+                *key = normalize_shortcut(key).unwrap_or(fallback);
+            }
+        }
+        if self.keymap_version == 0 {
+            self.migrate_shortcuts();
+            self.keymap_version = 1;
+        }
+    }
+
+    // Only migrate legacy bindings once. Later choices, including explicit
+    // Command/Windows combinations, must survive both reload and cloud sync.
+    fn migrate_shortcuts(&mut self) {
+        let defaults = Self::default();
+        let mut fields: Vec<(&mut String, String, &[&str])> = vec![
+            (&mut self.quick_capture, defaults.quick_capture, &["alt-q"]),
+            (&mut self.desktop_card, defaults.desktop_card, &["alt-w"]),
+            (&mut self.toggle_window, defaults.toggle_window, &["alt-e"]),
+            (
+                &mut self.new_note,
+                defaults.new_note,
+                &["ctrl-n", "cmd-n", "ctrl-shift-n"],
+            ),
+            (
+                &mut self.open_palette,
+                defaults.open_palette,
+                &["ctrl-k", "cmd-k"],
+            ),
+            (&mut self.cycle_mode, defaults.cycle_mode, &["cmd-e"]),
+            (&mut self.toggle_focus, defaults.toggle_focus, &["cmd-\\"]),
+            (&mut self.open_settings, defaults.open_settings, &["cmd-,"]),
+            (&mut self.save_now, defaults.save_now, &["cmd-s"]),
+            (
+                &mut self.encrypt_note,
+                defaults.encrypt_note,
+                &["shift-cmd-s"],
+            ),
+            (&mut self.prev_note, defaults.prev_note, &[]),
+            (&mut self.next_note, defaults.next_note, &[]),
+        ];
+        let mac_workspace: [&[&str]; 18] = [
+            &["cmd-t"],
+            &["cmd-w"],
+            &["shift-cmd-t"],
+            &[],
+            &[],
+            &["shift-cmd-h"],
+            &["cmd-["],
+            &["cmd-]"],
+            &["cmd-enter"],
+            &["cmd-1"],
+            &["cmd-2"],
+            &["cmd-3"],
+            &["cmd-4"],
+            &["cmd-5"],
+            &["cmd-6"],
+            &["cmd-7"],
+            &["cmd-8"],
+            &["cmd-9"],
+        ];
+        fields.extend(
+            self.workspace
+                .iter_mut()
+                .zip(defaults.workspace)
+                .zip(mac_workspace)
+                .map(|((k, d), old)| (k, d, old)),
+        );
+        let mut taken: std::collections::HashSet<String> =
+            fields.iter().map(|(k, _, _)| (**k).clone()).collect();
+        // Lock is new. A pre-existing user binding always has priority.
+        if taken.contains(&self.lock_app) {
+            self.lock_app.clear();
+        }
+        taken.insert(self.lock_app.clone());
+        for (key, default, old) in fields {
+            if !old.contains(&key.as_str()) {
+                continue;
+            }
+            if taken.insert(default.clone()) {
+                *key = default;
+            } else if matches!(default.as_str(), "ctrl-alt-n" | "ctrl-alt-k") {
+                // Never promote a legacy editor shortcut to a system-wide binding.
+                key.clear();
+            }
         }
     }
 }
@@ -899,6 +929,9 @@ impl AppConfig {
                 .with_context(|| format!("Failed to parse config: {}", path.display()))?;
             cfg.enforce_api_preference();
             cfg.shortcuts.normalize_all();
+            if let Some((shortcuts, _, _)) = &mut cfg.local_desktop {
+                shortcuts.normalize_all();
+            }
             let migrated = cfg.secrets(false)?;
             if !cfg.protected_order.is_empty() {
                 (cfg.folder_order, cfg.local_order) = serde_json::from_str(&cfg.protected_order)?;
@@ -1037,16 +1070,69 @@ mod tests {
         assert!(normalize_shortcut("").is_err());
 
         let defaults = ShortcutConfig::default();
-        if cfg!(target_os = "macos") {
-            assert_eq!(defaults.quick_capture, "ctrl-alt-q");
-            assert_eq!(defaults.toggle_window, "ctrl-alt-e");
-            assert_eq!(defaults.encrypt_note, "cmd-shift-s");
-        } else {
-            assert_eq!(defaults.quick_capture, "alt-q");
-            assert_eq!(defaults.toggle_window, "alt-e");
-            assert_eq!(defaults.encrypt_note, "ctrl-shift-s");
-        }
-        let parsed: ShortcutConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.quick_capture, "ctrl-alt-q");
+        assert_eq!(defaults.toggle_window, "ctrl-alt-e");
+        assert_eq!(defaults.encrypt_note, "ctrl-shift-s");
+        let mut parsed: ShortcutConfig = serde_json::from_str("{}").unwrap();
+        parsed.normalize_all();
         assert_eq!(parsed, defaults);
+    }
+
+    #[test]
+    fn cleared_shortcuts_survive_migration_and_reload() {
+        let mut keys: ShortcutConfig = serde_json::from_value(serde_json::json!({
+            "newNote": "", "openPalette": "", "cycleMode": "", "lockApp": ""
+        }))
+        .unwrap();
+        keys.workspace[0].clear();
+        keys.normalize_all();
+        let mut saved: ShortcutConfig =
+            serde_json::from_slice(&serde_json::to_vec(&keys).unwrap()).unwrap();
+        saved.normalize_all();
+        for spec in [
+            &saved.new_note,
+            &saved.open_palette,
+            &saved.cycle_mode,
+            &saved.lock_app,
+            &saved.workspace[0],
+        ] {
+            assert!(spec.is_empty());
+        }
+        assert_eq!(saved.quick_capture, def_quick_capture());
+    }
+
+    #[test]
+    fn migration_preserves_custom_keys_and_does_not_claim_editor_shortcuts() {
+        let mut keys: ShortcutConfig = serde_json::from_value(serde_json::json!({
+            "newNote": "ctrl-n", "saveNow": "ctrl-alt-n", "cycleMode":"cmd-j",
+            "openPalette": "cmd-k", "encryptNote": "ctrl-alt-k", "prevNote": "ctrl-l"
+        }))
+        .unwrap();
+        keys.workspace[0] = "cmd-y".into();
+        keys.workspace[1] = "cmd-w".into();
+        keys.normalize_all();
+        assert!(
+            keys.new_note.is_empty() && keys.open_palette.is_empty() && keys.lock_app.is_empty()
+        );
+        assert_eq!(keys.prev_note, "ctrl-l");
+        assert_eq!(keys.workspace[0], "cmd-y");
+        assert_eq!(keys.workspace[1], "ctrl-w");
+        assert_eq!(keys.cycle_mode, "cmd-j");
+        assert_eq!(keys.save_now, "ctrl-alt-n");
+        assert_eq!(keys.encrypt_note, "ctrl-alt-k");
+    }
+
+    #[test]
+    fn shortcut_upgrade_is_applied_once_in_each_space() {
+        let mut keys: ShortcutConfig = serde_json::from_value(serde_json::json!({
+            "newNote": "Ctrl+Shift+N", "openPalette": "Win+K", "desktopCard": "alt-w",
+            "quickCapture": "alt-q", "toggleWindow": "alt-e", "saveNow": "cmd-s"
+        }))
+        .unwrap();
+        keys.normalize_all();
+        assert_eq!(keys, ShortcutConfig::default());
+        keys.new_note = "ctrl-shift-n".into();
+        keys.normalize_all();
+        assert_eq!(keys.new_note, "ctrl-shift-n");
     }
 }

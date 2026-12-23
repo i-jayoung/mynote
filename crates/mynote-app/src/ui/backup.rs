@@ -299,7 +299,7 @@ impl MyNoteApp {
             self.backup.mask(window, cx);
             self.backup.remask = false;
         }
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = mynote_core::clock::now_ms();
         let Some((_, rx)) = &self.backup.running else {
             if now >= self.backup.next_tick
                 && self.overlay != ActiveOverlay::ConfirmBackup
@@ -939,12 +939,8 @@ impl MyNoteApp {
                 let delete = item.name.clone();
                 let time = item
                     .modified_ms
-                    .and_then(chrono::DateTime::from_timestamp_millis)
-                    .map(|d| {
-                        d.with_timezone(&chrono::Local)
-                            .format("%Y-%m-%d  %H:%M:%S")
-                            .to_string()
-                    })
+                    .and_then(mynote_core::clock::local_at)
+                    .map(|d| d.strftime("%Y-%m-%d  %H:%M:%S").to_string())
                     .unwrap_or_else(|| item.name.clone());
                 panel = panel.child(
                     row()

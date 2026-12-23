@@ -102,7 +102,7 @@ impl Vault {
             id: crate::key_manager::id(),
             scope,
             transport: transport.into(),
-            created: chrono::Utc::now().timestamp_millis(),
+            created: crate::clock::now_ms(),
             fingerprint: Sha256::digest(token.as_bytes()).into(),
         });
         self.write_private("mcp-clients", &clients)?;

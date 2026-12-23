@@ -48,8 +48,8 @@ impl ListSort {
 pub(super) fn daily(folder: &str, title: &str) -> bool {
     folder.starts_with("每日笔记/")
         && title.len() == 10
-        && chrono::NaiveDate::parse_from_str(title, "%Y-%m-%d")
-            .is_ok_and(|date| folder == date.format("每日笔记/%Y/%m").to_string())
+        && jiff::civil::Date::strptime("%Y-%m-%d", title)
+            .is_ok_and(|date| folder == date.strftime("每日笔记/%Y/%m").to_string())
 }
 
 pub(super) fn kind(n: &NoteSummary) -> u8 {

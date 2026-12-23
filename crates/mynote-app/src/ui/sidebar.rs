@@ -13,6 +13,7 @@ use gpui::{
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit_assets::IconName as Symbol;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,11 @@ fn navigation_accent(view: &str) -> gpui::Hsla {
 }
 
 const FOLDER_DURATION: Duration = Duration::from_millis(220);
+const NEW_NOTE_LABEL: &str = "新建笔记";
+const NAV_LABEL_SIZE: f32 = 13.;
+const NEW_NOTE_PADDING: f32 = 10.;
+const NEW_NOTE_GAP: f32 = 8.;
+const NEW_NOTE_ICON: f32 = 14.;
 
 struct FolderMotion {
     started: Instant,
@@ -113,6 +119,34 @@ impl Render for DragFolderBadge {
 }
 
 impl MyNoteApp {
+    // Derive a layout minimum without overwriting the user's saved divider position.
+    pub(super) fn measure_sidebar(&mut self, window: &Window) {
+        let badge = mynote_core::format_shortcut_display(&self.config.shortcuts.new_note);
+        if self.tab_ui.sidebar_min_width > 0. && self.tab_ui.new_note_badge == badge {
+            return;
+        }
+        let mut run = window.text_style().to_run(NEW_NOTE_LABEL.len());
+        run.font.weight = gpui::FontWeight::MEDIUM;
+        let title = window.text_system().shape_line(
+            NEW_NOTE_LABEL.into(),
+            px(NAV_LABEL_SIZE),
+            &[run],
+            None,
+        );
+        // Outer gutter, button padding, two gaps, icon and three vertical borders.
+        self.tab_ui.sidebar_min_width = 4. * NEW_NOTE_PADDING
+            + NEW_NOTE_GAP
+            + NEW_NOTE_ICON
+            + 3.
+            + f32::from(title.width).ceil()
+            + if badge.is_empty() {
+                0.
+            } else {
+                NEW_NOTE_GAP + super::helpers::kbd_chip_width(window, &badge)
+            };
+        self.tab_ui.new_note_badge = badge;
+    }
+
     pub(super) fn render_sidebar(
         &mut self,
         window: &mut Window,
@@ -127,26 +161,65 @@ impl MyNoteApp {
             super::security::sync_indicator(self.guard.display_status(), cx.reduce_motion());
         let total = self.notes.len();
         let pinned = self.notes.iter().filter(|n| n.pinned).count();
-        let api_cnt = self
-            .notes
-            .iter()
-            .filter(|n| n.source == "api" || n.source == "mcp")
-            .count();
         let trash_cnt = self.trash_notes.len();
+        let selected = if self
+            .tab_ui
+            .today_selection
+            .as_ref()
+            .is_some_and(|(day, id)| {
+                self.active_note.as_ref().is_some_and(|note| note.id == *id)
+                    && *day == mynote_core::clock::local_now().date()
+            }) {
+            "today"
+        } else {
+            self.view.as_str()
+        };
 
-        let nav_row = |id: &'static str,
-                       view_key: &'static str,
-                       label: &'static str,
-                       icon: IconName,
-                       count: usize,
-                       active: bool,
-                       cx: &mut Context<Self>| {
-            let icon_color = if active {
-                navigation_accent(view_key)
-            } else {
-                t::fg3()
+        const ROW_HEIGHT: f32 = 32.;
+        const GAP: f32 = 2.;
+        const DIVIDER_HEIGHT: f32 = 7.;
+        const HEADER_TOP: f32 = 14.;
+        const HEADER_HEIGHT: f32 = 22.;
+        const HEADER_BOTTOM: f32 = 4.;
+
+        // Track the spring target as we lay out the rows, including group spacing.
+        let mut next_y = 0.;
+        let mut active_sidebar_target = None;
+        let mut nav_rows = Vec::with_capacity(9);
+        let mut add_nav = |id: &'static str,
+                           view_key: &'static str,
+                           label: &'static str,
+                           icon: Icon,
+                           count: usize| {
+            if matches!(view_key, "today" | "trash") {
+                nav_rows.push(
+                    v_flex()
+                        .h(px(DIVIDER_HEIGHT))
+                        .flex_shrink_0()
+                        .px(px(8.))
+                        .justify_center()
+                        .child(div().h(px(1.)).bg(t::line()))
+                        .into_any_element(),
+                );
+                next_y += DIVIDER_HEIGHT + GAP;
+            }
+            let primary = view_key == "all";
+            let active = selected == view_key;
+            let height = if primary { 36. } else { ROW_HEIGHT };
+            let bottom = if primary { 8. } else { 0. };
+            if active {
+                active_sidebar_target = Some((next_y, height));
+            }
+            next_y += height + bottom + GAP;
+
+            let (text_color, icon_color) = match view_key {
+                _ if active => (t::list_selected_text(), navigation_accent(view_key)),
+                "all" => (t::fg(), t::fg2()),
+                "pinned" | "tasks" => (t::fg2(), t::fg3()),
+                "trash" => (t::fg3(), t::fg3().opacity(0.85)),
+                _ => (t::fg2().opacity(0.82), t::fg3().opacity(0.85)),
             };
-            h_flex()
+            let row = h_flex()
                 .id(id)
                 .when(view_key == "tasks", |s| {
                     let hint = format!("未完成 {count} 项，逾期 {} 项", self.todos.late);
@@ -155,15 +228,16 @@ impl MyNoteApp {
                             .into()
                     })
                 })
-                .h(px(32.))
+                .h(px(height))
+                .mb(px(bottom))
                 .flex_shrink_0()
                 .pl(px(14.))
                 .pr(px(9.))
                 .gap(px(8.))
                 .items_center()
                 .rounded(px(7.))
-                .when(active, |s| s.text_color(t::list_selected_text()))
-                .when(!active, |s| s.text_color(t::fg2()))
+                .text_color(text_color)
+                .when(primary && !active, |s| s.bg(t::bg2()))
                 .list_feedback(active)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.flush_save_sync(cx);
@@ -183,6 +257,7 @@ impl MyNoteApp {
                         this.open_recent(window, cx);
                         return;
                     }
+                    this.tab_ui.today_selection = None;
                     this.view = view_key.into();
                     this.view_switch_seq = this.view_switch_seq.wrapping_add(1);
                     this.prev_selected_idx = None;
@@ -195,16 +270,14 @@ impl MyNoteApp {
                     }
                     cx.notify();
                 }))
+                .child(icon.xsmall().text_color(icon_color))
                 .child(
-                    match view_key {
-                        "recent" => Icon::new(gpui_kit_assets::IconName::Clock),
-                        "today" => Icon::new(gpui_kit_assets::IconName::Calendar),
-                        _ => Icon::new(icon),
-                    }
-                    .xsmall()
-                    .text_color(icon_color),
+                    div()
+                        .flex_1()
+                        .text_size(px(NAV_LABEL_SIZE))
+                        .when(primary, |s| s.font_weight(gpui::FontWeight::SEMIBOLD))
+                        .child(label),
                 )
-                .child(div().flex_1().text_size(px(13.)).child(label))
                 .when(count > 0, |s| {
                     s.child(
                         div()
@@ -218,8 +291,59 @@ impl MyNoteApp {
                             })
                             .child(count.to_string()),
                     )
-                })
+                });
+            nav_rows.push(row.into_any_element());
         };
+
+        add_nav(
+            "nav-all",
+            "all",
+            "全部笔记",
+            Icon::new(Symbol::Files),
+            total,
+        );
+        add_nav(
+            "nav-pinned",
+            "pinned",
+            "置顶笔记",
+            Icon::new(IconName::Star),
+            pinned,
+        );
+        add_nav(
+            "nav-tasks",
+            "tasks",
+            "待办事项",
+            Icon::new(Symbol::SquareCheck),
+            self.todos.pending,
+        );
+        add_nav(
+            "nav-today",
+            "today",
+            "今日笔记",
+            Icon::new(Symbol::Calendar),
+            0,
+        );
+        add_nav(
+            "nav-recent",
+            "recent",
+            "最近访问",
+            Icon::new(Symbol::Clock),
+            0,
+        );
+        add_nav(
+            "nav-api",
+            "api",
+            "来自 AI / API",
+            Icon::new(IconName::Bot),
+            0,
+        );
+        add_nav(
+            "nav-trash",
+            "trash",
+            "回收站",
+            Icon::new(IconName::Delete),
+            trash_cnt,
+        );
 
         let ordered_folders = self.ordered_folders();
         let visible_folders: Vec<_> = ordered_folders
@@ -231,46 +355,40 @@ impl MyNoteApp {
             })
             .collect();
 
-        let active_sidebar_target: Option<f32> = match self.view.as_str() {
-            "recent" => Some(0.),
-            "all" => Some(34.),
-            "pinned" => Some(68.),
-            "tasks" => Some(102.),
-            "api" => Some(136.),
-            "trash" => Some(170.),
-            v if v.starts_with("f:") => {
-                let target_path = &v[2..];
-                visible_folders
-                    .iter()
-                    .position(|(f, _)| f.path == target_path)
-                    .map(|vis_idx| 246.0 + (vis_idx as f32) * 34.0)
+        if let Some(target_path) = selected.strip_prefix("f:") {
+            next_y += HEADER_TOP + HEADER_HEIGHT + HEADER_BOTTOM + GAP;
+            for (folder, fraction) in &visible_folders {
+                if folder.path == target_path {
+                    active_sidebar_target = Some((next_y, ROW_HEIGHT * fraction));
+                    break;
+                }
+                next_y += (ROW_HEIGHT + GAP) * fraction;
             }
-            _ => None,
-        };
+        }
 
-        let sidebar_spring_pill: Option<AnyElement> = active_sidebar_target.map(|target_y| {
-            let target_y = target_y + 34.;
-            let bar_color = navigation_accent(&self.view);
-            div()
-                .absolute()
-                .left(px(10.))
-                .right(px(16.))
-                .h(px(32.))
-                .pl(px(5.))
-                .rounded(px(7.))
-                .bg(t::list_selected())
-                .flex()
-                .items_center()
-                .child(div().w(px(2.5)).h(px(16.)).rounded(px(2.)).bg(bar_color))
-                .with_spring(
-                    "sidebar-active-spring",
-                    SpringAnimation::new(super::helpers::selection_spring())
-                        .to(px(target_y))
-                        .with_epsilon(0.25),
-                    |el, y| el.top(y),
-                )
-                .into_any_element()
-        });
+        let sidebar_spring_pill: Option<AnyElement> =
+            active_sidebar_target.map(|(target_y, height)| {
+                let bar_color = navigation_accent(selected);
+                div()
+                    .absolute()
+                    .left(px(10.))
+                    .right(px(16.))
+                    .h(px(height))
+                    .pl(px(5.))
+                    .rounded(px(7.))
+                    .bg(t::list_selected())
+                    .flex()
+                    .items_center()
+                    .child(div().w(px(2.5)).h(px(16.)).rounded(px(2.)).bg(bar_color))
+                    .with_spring(
+                        "sidebar-active-spring",
+                        SpringAnimation::new(super::helpers::selection_spring())
+                            .to(px(target_y))
+                            .with_epsilon(0.25),
+                        |el, y| el.top(y),
+                    )
+                    .into_any_element()
+            });
 
         let folder_rows: Vec<AnyElement> = visible_folders
             .iter()
@@ -280,7 +398,7 @@ impl MyNoteApp {
                 let f_toggle = f.path.clone();
                 let f_drop = f.path.clone();
                 let f_ctx = f.path.clone();
-                let active = self.view == format!("f:{}", f.path);
+                let active = selected == format!("f:{}", f.path);
                 let has_children = ordered_folders
                     .iter()
                     .any(|other| other.parent.as_deref() == Some(f.path.as_str()));
@@ -291,9 +409,9 @@ impl MyNoteApp {
                 h_flex()
                     .id(("folder-row", idx))
                     .group("folder-item")
-                    .h(px(32. * fraction))
+                    .h(px(ROW_HEIGHT * fraction))
                     .when(fraction < 1., |row| {
-                        row.opacity(fraction).mt(px(-2. * (1. - fraction)))
+                        row.opacity(fraction).mt(px(-GAP * (1. - fraction)))
                     })
                     .flex_shrink_0()
                     .overflow_hidden()
@@ -356,6 +474,7 @@ impl MyNoteApp {
                         )
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        this.tab_ui.today_selection = None;
                         this.view = format!("f:{}", f_path);
                         this.view_switch_seq = this.view_switch_seq.wrapping_add(1);
                         this.prev_selected_idx = None;
@@ -437,7 +556,7 @@ impl MyNoteApp {
             .map(|(idx, tag)| {
                 let tag_name = tag.name.clone();
                 let tag_ctx = tag.name.clone();
-                let active = self.view == format!("t:{}", tag.name);
+                let active = selected == format!("t:{}", tag.name);
                 h_flex()
                     .id(("tag-chip", idx))
                     .h(px(26.))
@@ -491,6 +610,7 @@ impl MyNoteApp {
                         )
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        this.tab_ui.today_selection = None;
                         this.view = format!("t:{}", tag_name);
                         this.view_switch_seq = this.view_switch_seq.wrapping_add(1);
                         this.prev_selected_idx = None;
@@ -514,36 +634,45 @@ impl MyNoteApp {
             .border_r_1()
             .border_color(t::line())
             .child(
-                div().flex_shrink_0().px(px(10.)).pt(px(10.)).child(
-                    h_flex()
-                        .id("btn-new-note")
-                        .h(px(34.))
-                        .px(px(10.))
-                        .gap(px(8.))
-                        .items_center()
-                        .rounded(px(8.))
-                        .bg(t::bg2())
-                        .border_1()
-                        .border_color(t::line())
-                        .hover(|s| s.bg(t::bg3()).border_color(t::line2()))
-                        .active(|a| a.bg(t::bg4()))
-                        .pressable()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.create_new_note(None, None, None, window, cx);
-                        }))
-                        .child(Icon::new(IconName::Plus).xsmall().text_color(t::amber()))
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_size(px(13.))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(t::fg())
-                                .child("新建笔记"),
-                        )
-                        .child(kbd_chip(&mynote_core::format_shortcut_display(
-                            &self.config.shortcuts.new_note,
-                        ))),
-                ),
+                div()
+                    .flex_shrink_0()
+                    .px(px(NEW_NOTE_PADDING))
+                    .pt(px(10.))
+                    .child(
+                        h_flex()
+                            .id("btn-new-note")
+                            .h(px(34.))
+                            .px(px(NEW_NOTE_PADDING))
+                            .gap(px(NEW_NOTE_GAP))
+                            .items_center()
+                            .rounded(px(8.))
+                            .bg(t::bg2())
+                            .border_1()
+                            .border_color(t::line())
+                            .hover(|s| s.bg(t::bg3()).border_color(t::line2()))
+                            .active(|a| a.bg(t::bg4()))
+                            .pressable()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.create_new_note(None, None, None, window, cx);
+                            }))
+                            .child(
+                                Icon::new(IconName::Plus)
+                                    .size(px(NEW_NOTE_ICON))
+                                    .text_color(t::amber()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .whitespace_nowrap()
+                                    .text_size(px(NAV_LABEL_SIZE))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(t::fg())
+                                    .child(NEW_NOTE_LABEL),
+                            )
+                            .when(!self.tab_ui.new_note_badge.is_empty(), |row| {
+                                row.child(kbd_chip(&self.tab_ui.new_note_badge))
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -557,81 +686,19 @@ impl MyNoteApp {
                         v_flex()
                             .relative()
                             .w_full()
-                            .gap(px(2.))
+                            .gap(px(GAP))
                             .pl(px(10.))
                             .pr(px(16.))
                             .pb(px(12.))
                             .children(sidebar_spring_pill)
-                            .child(nav_row(
-                                "nav-today",
-                                "today",
-                                "今日笔记",
-                                IconName::File,
-                                0,
-                                false,
-                                cx,
-                            ))
-                            .child(nav_row(
-                                "nav-recent",
-                                "recent",
-                                "最近访问",
-                                IconName::File,
-                                self.workspace.recent.len(),
-                                self.view == "recent",
-                                cx,
-                            ))
-                            .child(nav_row(
-                                "nav-all",
-                                "all",
-                                "全部笔记",
-                                IconName::File,
-                                total,
-                                self.view == "all",
-                                cx,
-                            ))
-                            .child(nav_row(
-                                "nav-pinned",
-                                "pinned",
-                                "置顶笔记",
-                                IconName::Star,
-                                pinned,
-                                self.view == "pinned",
-                                cx,
-                            ))
-                            .child(nav_row(
-                                "nav-tasks",
-                                "tasks",
-                                "待办事项",
-                                IconName::File,
-                                self.todos.pending,
-                                self.view == "tasks",
-                                cx,
-                            ))
-                            .child(nav_row(
-                                "nav-api",
-                                "api",
-                                "来自 AI / API",
-                                IconName::Bot,
-                                api_cnt,
-                                self.view == "api",
-                                cx,
-                            ))
-                            .child(nav_row(
-                                "nav-trash",
-                                "trash",
-                                "回收站",
-                                IconName::Delete,
-                                trash_cnt,
-                                self.view == "trash",
-                                cx,
-                            ))
+                            .children(nav_rows)
                             .child(
                                 h_flex()
                                     .id("folder-section-header")
-                                    .h(px(22.))
+                                    .h(px(HEADER_HEIGHT))
                                     .flex_shrink_0()
-                                    .mt(px(14.))
-                                    .mb(px(4.))
+                                    .mt(px(HEADER_TOP))
+                                    .mb(px(HEADER_BOTTOM))
                                     .px(px(8.))
                                     .rounded(px(5.))
                                     .items_center()
@@ -790,6 +857,32 @@ impl MyNoteApp {
                             .child(sync_dot)
                             .child(sync_label),
                     )
+                    .when(self.app_lock.enabled(), |row| {
+                        let key =
+                            mynote_core::format_shortcut_display(&self.config.shortcuts.lock_app);
+                        let hint = if key.is_empty() {
+                            "立即锁定应用".to_string()
+                        } else {
+                            format!("立即锁定应用  {key}")
+                        };
+                        row.child(
+                            h_flex()
+                                .id("btn-app-lock")
+                                .size(px(if compact_footer { 22. } else { 28. }))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .text_color(t::fg3())
+                                .hover(|s| s.bg(t::hover_subtle()).text_color(t::amber()))
+                                .pressable()
+                                .child(Icon::new(Symbol::Lock).size(px(14.)))
+                                .tooltip(move |_, cx| {
+                                    cx.new(|_| super::tab_view::TabBadge(0, hint.clone()))
+                                        .into()
+                                })
+                                .on_click(cx.listener(|this, _, w, cx| this.lock_app(w, cx))),
+                        )
+                    })
                     .child(
                         div()
                             .id("btn-settings")
@@ -800,7 +893,7 @@ impl MyNoteApp {
                             .justify_center()
                             .rounded(px(7.))
                             .text_color(t::fg3())
-                            .hover(|s| s.bg(t::bg3()).text_color(t::fg()))
+                            .hover(|s| s.bg(t::hover_subtle()).text_color(t::amber()))
                             .active(|a| a.bg(t::bg4()))
                             .pressable()
                             .on_click(cx.listener(|this, _, _, cx| {

@@ -226,9 +226,11 @@ impl MyNoteApp {
                     }))
                     .child(Icon::new(IconName::Search).xsmall())
                     .child(div().flex_1().child("搜索笔记、文件夹或命令"))
-                    .child(kbd_chip(&mynote_core::format_shortcut_display(
-                        &self.config.shortcuts.open_palette,
-                    ))),
+                    .when(!self.config.shortcuts.open_palette.is_empty(), |bar| {
+                        bar.child(kbd_chip(&mynote_core::format_shortcut_display(
+                            &self.config.shortcuts.open_palette,
+                        )))
+                    }),
             )
             // Right half (`flex_1`): drag spacer + native Windows Min / Max / Close controls (omitted on macOS)
             .child(

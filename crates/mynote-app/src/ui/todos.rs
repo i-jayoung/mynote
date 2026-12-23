@@ -1,9 +1,9 @@
 //! Native middle pane. Task identity is independent of the visual row number.
 use super::helpers::{FormInput, Pressable as _, action_btn};
 use super::*;
-use chrono::{Datelike, Local, Months, NaiveDate, Utc};
 use gpui::{AnyElement, MouseButton, MouseDownEvent, StatefulInteractiveElement};
 use gpui_component::scroll::ScrollableElement as _;
+use jiff::{Span, civil::Date};
 use mynote_core::{
     knowledge::TaskLine,
     todos::{self as core, Delta, LineEdit, TodoItem, TodoStore},
@@ -19,14 +19,14 @@ use card::Pin;
 
 const ROW: f32 = 62.;
 const EDIT_PAGE: usize = 8;
-fn today() -> NaiveDate {
-    Local::now().date_naive()
+fn today() -> Date {
+    mynote_core::clock::local_now().date()
 }
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Position {
     filter: usize,
-    date: Option<NaiveDate>,
+    date: Option<Date>,
     top: String,
     offset: f32,
     pub(super) selected: String,
@@ -50,10 +50,10 @@ pub(super) struct Row {
     text: String,
     meta: String,
     done: bool,
-    date: Option<NaiveDate>,
+    date: Option<Date>,
 }
 impl Row {
-    fn order(&self, day: NaiveDate) -> (u8, Option<NaiveDate>, bool, std::cmp::Reverse<i64>) {
+    fn order(&self, day: Date) -> (u8, Option<Date>, bool, std::cmp::Reverse<i64>) {
         if self.done {
             return (
                 4,
@@ -85,7 +85,7 @@ fn sort_tasks(
     rows: &mut [Row],
     sort: super::list_sort::ListSort,
     notes: &[mynote_core::NoteSummary],
-    day: NaiveDate,
+    day: Date,
 ) {
     use super::list_sort::{self, ListSort};
     use std::cmp::Reverse;
@@ -140,8 +140,8 @@ struct Form {
     values: Vec<String>,
     page: usize,
     _subs: Vec<Subscription>,
-    date: NaiveDate,
-    month: NaiveDate,
+    date: Date,
+    month: Date,
     shortcut: Option<usize>,
     from_editor: bool,
     pin_new: bool,
@@ -187,7 +187,7 @@ struct NoteChange {
     ignore: Option<bool>,
     keys: Vec<String>,
 }
-type Draft = (Vec<Row>, Vec<String>, NaiveDate);
+type Draft = (Vec<Row>, Vec<String>, Date);
 #[derive(Clone, Default)]
 struct Job {
     pin_new: Option<String>,
@@ -294,7 +294,7 @@ pub(super) struct TodoUi {
     queue: VecDeque<Job>,
     pub busy: bool,
     undo: Option<(Instant, Job)>,
-    pub stamp: Option<(u64, NaiveDate, usize, Option<NaiveDate>, String, bool)>,
+    pub stamp: Option<(u64, Date, usize, Option<Date>, String, bool)>,
     pub(super) active: bool,
     query: String,
     restore: bool,
@@ -482,7 +482,7 @@ impl MyNoteApp {
             6 => p.date,
             _ => None,
         };
-        let mut accept = |done: bool, date: Option<NaiveDate>, solo: bool, date_hit: bool| {
+        let mut accept = |done: bool, date: Option<Date>, solo: bool, date_hit: bool| {
             if !done {
                 pending += 1;
                 if date.is_some_and(|d| d < day) {
@@ -930,7 +930,7 @@ impl MyNoteApp {
         let form = Form {
             kind,
             date,
-            month: date.with_day(1).unwrap(),
+            month: date.first_of_month(),
             from_editor: !text.is_empty(),
             rows,
             ..Default::default()
@@ -982,7 +982,7 @@ impl MyNoteApp {
             _ => {
                 let date = match label {
                     "移至今天" => Some(today()),
-                    "移至明天" => today().succ_opt(),
+                    "移至明天" => today().tomorrow().ok(),
                     _ => None,
                 };
                 self.commit_tasks(label, rows, vec![], date, w, c)
@@ -1039,7 +1039,7 @@ impl MyNoteApp {
         label: &str,
         rows: Vec<Row>,
         values: Vec<String>,
-        date: Option<NaiveDate>,
+        date: Option<Date>,
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
@@ -1057,7 +1057,7 @@ impl MyNoteApp {
             ..Default::default()
         };
         let mut lines: BTreeMap<String, Vec<(TaskLine, LineEdit)>> = BTreeMap::new();
-        let now = Utc::now().timestamp_millis();
+        let now = mynote_core::clock::now_ms();
         if rows.is_empty() {
             let Some(value) = values.first() else { return };
             let item = TodoItem::new(value.clone(), date.unwrap_or_else(today).to_string());
@@ -1442,7 +1442,7 @@ impl MyNoteApp {
         let filter = p.filter;
         let custom = p
             .date
-            .map(|d| d.format("%m-%d").to_string())
+            .map(|d| d.strftime("%m-%d").to_string())
             .unwrap_or_else(|| "其他日期".into());
         let narrow = self.widths()[1] < 280.;
         // Filter IDs are persisted per vault. Visual order is independent.
@@ -2057,17 +2057,20 @@ impl MyNoteApp {
     }
 
     fn todo_calendar(&self, c: &mut Context<Self>) -> impl IntoElement + use<> {
+        fn day_key(date: Date) -> usize {
+            (date.year() + 9999) as usize * 366 + date.day_of_year() as usize
+        }
         let f = &self.todos.form;
         let month = f.month;
         let day = today();
-        let start = month - chrono::Duration::days(month.weekday().num_days_from_monday().into());
+        let start = month.saturating_sub(Span::new().days(month.weekday().to_monday_zero_offset()));
         let calendar = helpers::ChoiceTrack {
             #[cfg(all(test, windows))]
             probe: Some(self.todos.calendar_probe.clone()),
             ..Default::default()
         };
         let days = (0..42)
-            .filter_map(|i| start.checked_add_signed(chrono::Duration::days(i)))
+            .filter_map(|i| start.checked_add(Span::new().days(i)).ok())
             .collect::<Vec<_>>();
         v_flex()
             .id("todo-calendar")
@@ -2081,19 +2084,17 @@ impl MyNoteApp {
                     .child(action_btn("month-back", "‹", false).on_click(c.listener(
                         |a, _, _, c| {
                             let f = &mut a.todos.form;
-                            if let Some(m) = f.month.checked_sub_months(Months::new(1)) {
+                            if let Ok(m) = f.month.checked_sub(Span::new().months(1)) {
                                 f.month = m
                             }
                             c.notify()
                         },
                     )))
-                    .child(month.format("%Y 年 %m 月").to_string())
+                    .child(month.strftime("%Y 年 %m 月").to_string())
                     .child(action_btn("month-next", "›", false).on_click(c.listener(
                         |a, _, _, c| {
                             let f = &mut a.todos.form;
-                            if let Some(m) = f.month.checked_add_months(Months::new(1))
-                                && m.year() < 10000
-                            {
+                            if let Ok(m) = f.month.checked_add(Span::new().months(1)) {
                                 f.month = m
                             }
                             c.notify()
@@ -2113,7 +2114,7 @@ impl MyNoteApp {
                         let on = d == f.date;
                         let current = d == day;
                         h_flex()
-                            .id(("calendar-day", d.num_days_from_ce() as usize))
+                            .id(("calendar-day", day_key(d)))
                             .w(px(40.))
                             .h(px(28.))
                             .rounded(px(7.))
@@ -2137,16 +2138,16 @@ impl MyNoteApp {
                     }))
             }))
             .with_animation(
-                ("calendar-in", month.num_days_from_ce() as usize),
+                ("calendar-in", day_key(month)),
                 Animation::new(Duration::from_millis(150)),
                 |e, d| e.opacity(0.35 + 0.65 * d),
             )
     }
-    fn choose_day(&mut self, date: NaiveDate, w: &mut Window, c: &mut Context<Self>) {
+    fn choose_day(&mut self, date: Date, w: &mut Window, c: &mut Context<Self>) {
         let f = &mut self.todos.form;
         f.date = date;
         f.shortcut = None;
-        f.month = date.with_day(1).unwrap();
+        f.month = date.first_of_month();
         if f.kind == Dialog::Filter {
             self.submit_todo(w, c)
         } else {
@@ -2176,7 +2177,7 @@ impl MyNoteApp {
         };
         let shortcuts = [
             ("今天", d),
-            ("明天", d.succ_opt().unwrap()),
+            ("明天", d.tomorrow().unwrap()),
             ("下周一", core::next_monday(d)),
         ];
         // On Sundays both "tomorrow" and "next Monday" represent the same date.
@@ -2597,8 +2598,8 @@ mod tests {
     }
     #[test]
     fn chronological_groups_then_completion() {
-        let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
-        let row = |d: Option<NaiveDate>, done: bool, created: i64, solo: bool| {
+        let today = Date::new(2026, 12, 31).unwrap();
+        let row = |d: Option<Date>, done: bool, created: i64, solo: bool| {
             let mut t = TodoItem::new("test".into(), today.to_string());
             t.created_at = created;
             t.completed_at = done.then_some(created);
@@ -2617,8 +2618,8 @@ mod tests {
             row(Some(today), false, 2, true),
             row(Some(today), false, 3, true),
             row(Some(today), false, 4, false),
-            row(today.pred_opt(), false, 5, false),
-            row(today.succ_opt(), false, 6, true),
+            row(today.yesterday().ok(), false, 5, false),
+            row(today.tomorrow().ok(), false, 6, true),
             row(None, true, 7, false),
             row(Some(today), true, 8, true),
             row(Some(today), true, 9, true),

@@ -766,10 +766,15 @@ fn recovery_rotates_code_and_leaves_vault_unlocked() -> Result<()> {
 
 #[cfg(all(test, windows))]
 #[test]
-#[ignore = "requires fresh local worker at port 8814"]
+#[ignore = "requires fresh local worker at port 8814 or MYNOTE_TEST_PORT"]
 fn desktop_switch() -> Result<()> {
     use mynote_core::{CreateNoteInput, SearchFilter};
-    let url = "http://127.0.0.1:8814";
+    let port = std::env::var("MYNOTE_TEST_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(8814);
+    let url = format!("http://127.0.0.1:{port}");
+    let url = url.as_str();
     let user = "test-account";
     let pw = "test-account-password";
     let local = tempfile::tempdir()?;

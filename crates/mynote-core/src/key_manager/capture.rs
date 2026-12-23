@@ -128,10 +128,7 @@ impl Writer {
     }
     pub fn encrypt(&self, n: CreateNoteInput) -> Result<Envelope> {
         validate(&n)?;
-        let data = Zeroizing::new(serde_json::to_vec(&(
-            n,
-            chrono::Utc::now().timestamp_millis(),
-        ))?);
+        let data = Zeroizing::new(serde_json::to_vec(&(n, crate::clock::now_ms()))?);
         ensure!(data.len() <= 512 * 1024, "单条云端投递不得超过 512 KiB");
         let mut env = Envelope {
             vault: self.vault.clone(),

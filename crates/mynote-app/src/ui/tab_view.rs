@@ -1,8 +1,6 @@
 use super::helpers::Pressable as _;
 use super::helpers::{action_btn, fmt_rel_time};
-use super::workspace::Workspace;
 use super::*;
-use chrono::{Datelike, Local};
 use gpui::{AnyElement, MouseButton, SpringAnimation, SpringConfig, StatefulInteractiveElement};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, Sizable as _};
@@ -455,7 +453,7 @@ impl MyNoteApp {
                                 this.tab_ui.menu = Some((None, event.position()));
                                 cx.notify();
                             } else {
-                                this.tab_change(window, cx, Workspace::home);
+                                this.go_home(window, cx);
                             }
                         }),
                     )
@@ -546,6 +544,7 @@ impl MyNoteApp {
                                     let folder = note.folder.clone();
                                     this.activate_tab(index, false, window, cx);
                                     if !this.saving {
+                                        this.tab_ui.today_selection = None;
                                         this.view = if folder.is_empty() {
                                             "all".into()
                                         } else {
@@ -635,9 +634,8 @@ impl MyNoteApp {
                 );
             }
             rows.push(
-                entry(self.workspace.tabs.len(), "新标签页".into()).on_click(
-                    cx.listener(|this, _, window, cx| this.tab_change(window, cx, Workspace::home)),
-                ),
+                entry(self.workspace.tabs.len(), "新标签页".into())
+                    .on_click(cx.listener(|this, _, window, cx| this.go_home(window, cx))),
             );
         }
         let bounds = window.viewport_size();
@@ -700,7 +698,7 @@ impl MyNoteApp {
     }
 
     pub(super) fn today(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_day(Local::now().date_naive(), None, window, cx);
+        self.open_day(mynote_core::clock::local_now().date(), None, window, cx);
     }
 
     pub(super) fn append_today(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -708,14 +706,14 @@ impl MyNoteApp {
         if text.is_empty() {
             return;
         }
-        let now = Local::now();
-        let entry = format!("{} · {}", now.format("%H:%M"), text);
-        self.open_day(now.date_naive(), Some(&entry), window, cx);
+        let now = mynote_core::clock::local_now();
+        let entry = format!("{} · {}", now.strftime("%H:%M"), text);
+        self.open_day(now.date(), Some(&entry), window, cx);
     }
 
     fn open_day(
         &mut self,
-        day: chrono::NaiveDate,
+        day: jiff::civil::Date,
         append: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -745,11 +743,19 @@ impl MyNoteApp {
             self.refresh_vault_data(cx);
             desktop_card::DesktopCardManager::sync_note(&note.id, cx);
         }
+        // Make a newly created day visible immediately, even during the startup scan.
+        if written || (self.catalog_job.is_some() && self.search.cached(&note.id).is_none()) {
+            self.update_catalog_note(&note);
+        }
         let daily_id = note.id.clone();
         self.select_note(Some(note.id), window, cx);
         self.workspace.promote();
         if self.active_note.as_ref().map(|n| n.id.as_str()) == Some(daily_id.as_str()) {
             self.ensure_note_visible_in_list(&daily_id, window, cx);
+            if day == mynote_core::clock::local_now().date() {
+                self.tab_ui.today_selection = Some((day, daily_id));
+                cx.notify();
+            }
         }
         if let Some(offset) = cursor.filter(|offset| note.body.is_char_boundary(*offset)) {
             if self.mode == EditorMode::Preview {
@@ -765,11 +771,11 @@ impl MyNoteApp {
         }
     }
 
-    fn calendar(&self, month: chrono::NaiveDate, cx: &mut Context<Self>) -> AnyElement {
-        let first = month.with_day(1).unwrap();
-        let start = first.weekday().num_days_from_monday();
-        let today = Local::now().date_naive();
-        let folder = first.format("每日笔记/%Y/%m").to_string();
+    fn calendar(&self, month: jiff::civil::Date, cx: &mut Context<Self>) -> AnyElement {
+        let first = month.first_of_month();
+        let start = first.weekday().to_monday_zero_offset();
+        let today = mynote_core::clock::local_now().date();
+        let folder = first.strftime("每日笔记/%Y/%m").to_string();
         let dates = self
             .notes
             .iter()
@@ -791,17 +797,17 @@ impl MyNoteApp {
                         action_btn("previous-month", "上月", false).on_click(cx.listener(
                             move |this, _, _, cx| {
                                 this.tab_ui.calendar =
-                                    first.checked_sub_months(chrono::Months::new(1));
+                                    first.checked_sub(jiff::Span::new().months(1)).ok();
                                 cx.notify();
                             },
                         )),
                     )
-                    .child(first.format("%Y 年 %m 月").to_string())
+                    .child(first.strftime("%Y 年 %m 月").to_string())
                     .child(
                         action_btn("next-month", "下月", false).on_click(cx.listener(
                             move |this, _, _, cx| {
                                 this.tab_ui.calendar =
-                                    first.checked_add_months(chrono::Months::new(1));
+                                    first.checked_add(jiff::Span::new().months(1)).ok();
                                 cx.notify();
                             },
                         )),
@@ -819,7 +825,7 @@ impl MyNoteApp {
             for column in 0..7 {
                 let index = week * 7 + column;
                 let cell = div().flex_1().py(px(4.)).rounded(px(5.)).text_center();
-                if let Some(day) = first.with_day((index + 1u32).saturating_sub(start)) {
+                if let Ok(day) = first.with().day(index + 1 - start).build() {
                     row = row.child(
                         cell.id(("day", index as usize))
                             .pressable()
@@ -887,7 +893,7 @@ impl MyNoteApp {
                             this.tab_ui.calendar = if this.tab_ui.calendar.is_some() {
                                 None
                             } else {
-                                Some(Local::now().date_naive())
+                                Some(mynote_core::clock::local_now().date())
                             };
                             cx.notify();
                         },

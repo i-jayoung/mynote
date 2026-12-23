@@ -1,5 +1,7 @@
+pub mod app_lock;
 pub mod backup;
 pub mod clients;
+pub mod clock;
 pub mod config;
 pub mod credentials;
 pub mod crypto;

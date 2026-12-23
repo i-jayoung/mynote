@@ -1,6 +1,5 @@
 use crate::{Note, Vault, secure_vault::atomic};
 use anyhow::{Result, ensure};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf};
@@ -123,7 +122,7 @@ impl Vault {
         if mtime.is_none() {
             return false;
         }
-        let now = Utc::now().timestamp_millis();
+        let now = crate::clock::now_ms();
         self.edit_history_cache
             .lock()
             .ok()
@@ -188,7 +187,7 @@ impl Vault {
         if source.starts_with("草稿/") {
             entries.retain(|entry| entry.source != source);
         }
-        let time = Utc::now().timestamp_millis();
+        let time = crate::clock::now_ms();
         if let Some(latest) = entries.first() {
             if latest.title == note.title
                 && latest.body == note.body

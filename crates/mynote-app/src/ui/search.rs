@@ -162,8 +162,8 @@ pub(super) struct Index {
     query: RefCell<Query>,
     pub revision: u64,
     pending: usize,
-    due: std::collections::BTreeMap<chrono::NaiveDate, usize>,
-    pending_dates: HashMap<String, Vec<Option<chrono::NaiveDate>>>,
+    due: std::collections::BTreeMap<jiff::civil::Date, usize>,
+    pending_dates: HashMap<String, Vec<Option<jiff::civil::Date>>>,
     pub knowledge: HashMap<String, Document>,
     pub relations: std::cell::RefCell<Option<super::knowledge::Relations>>,
 }
@@ -180,7 +180,7 @@ impl Index {
         );
     }
 
-    fn track_dates(&mut self, id: &str, dates: Vec<Option<chrono::NaiveDate>>) {
+    fn track_dates(&mut self, id: &str, dates: Vec<Option<jiff::civil::Date>>) {
         if let Some(old) = self.pending_dates.remove(id) {
             self.pending -= old.len();
             for d in old.into_iter().flatten() {
@@ -201,7 +201,7 @@ impl Index {
         }
         self.pending_dates.insert(id.to_string(), dates);
     }
-    pub fn task_counts(&self, day: chrono::NaiveDate) -> (usize, usize) {
+    pub fn task_counts(&self, day: jiff::civil::Date) -> (usize, usize) {
         (self.pending, self.due.range(..day).map(|(_, n)| n).sum())
     }
     pub fn update(&mut self, note: &Note) {

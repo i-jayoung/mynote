@@ -6,11 +6,18 @@ use mynote_core::{
     secure_vault::Tree,
 };
 use std::sync::RwLock;
+fn local_url(default: u16) -> String {
+    let port = std::env::var("MYNOTE_TEST_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(default);
+    format!("http://127.0.0.1:{port}")
+}
 #[test]
 #[ignore = "run node local.mjs in mynote-cloud with fresh ephemeral storage"]
 fn local_worker() -> Result<()> {
     exercise_worker(
-        "http://127.0.0.1:8806",
+        &local_url(8806),
         "local-only-fixture-for-integration-tests",
         "fixture-password",
         "fixture-master",
@@ -421,7 +428,8 @@ fn windows_plain_reopen_and_move() -> Result<()> {
 #[test]
 #[ignore = "isolated miniflare instance"]
 fn account_spaces() -> Result<()> {
-    let url = "http://127.0.0.1:8813";
+    let url = local_url(8813);
+    let url = url.as_str();
     let password = "test-account-password";
     let owner = CloudClient::login(
         url,

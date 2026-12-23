@@ -13,7 +13,6 @@ pub mod tray;
 pub mod updates;
 pub mod watcher;
 
-use chrono::Utc;
 use mynote_core::{
     ApiLogEntry, AppConfig, CreateNoteInput, DesktopCardState, MigrationReport, Note,
     ShortcutConfig, Vault, VaultEvent, copy_vault_contents, generate_token,
@@ -191,7 +190,8 @@ pub struct AppBackend {
     pub api_port_tx: Mutex<Option<tokio::sync::watch::Sender<u16>>>,
     pub api_bind_error: RwLock<Option<String>>,
     pub hotkey_rx: Mutex<Option<mpsc::Receiver<HotkeySignal>>>,
-    pub hotkey_reload_tx: Mutex<Option<mpsc::Sender<(String, String, String)>>>,
+    pub hotkey_reload_tx: Mutex<Option<mpsc::Sender<hotkeys::Bindings>>>,
+    pub hotkey_failures: RwLock<Vec<String>>,
     pub tray_rx: Mutex<Option<mpsc::Receiver<TraySignal>>>,
     pub card_action_tx: mpsc::Sender<CardToMainAction>,
     pub card_action_rx: Mutex<Option<mpsc::Receiver<CardToMainAction>>>,
@@ -263,6 +263,7 @@ impl AppBackend {
             api_bind_error: RwLock::new(None),
             hotkey_rx: Mutex::new(None),
             hotkey_reload_tx: Mutex::new(None),
+            hotkey_failures: RwLock::new(Vec::new()),
             tray_rx: Mutex::new(None),
             card_action_tx: card_tx,
             card_action_rx: Mutex::new(Some(card_rx)),
@@ -415,7 +416,7 @@ impl AppBackend {
     /// suppresses self-triggered full-vault rescans and redundant sync resets.
     pub fn mark_internal_write(&self) {
         self.last_internal_write_ms
-            .store(Utc::now().timestamp_millis(), Ordering::Release);
+            .store(mynote_core::clock::now_ms(), Ordering::Release);
     }
 
     pub fn is_recent_internal_write(&self, window_ms: i64) -> bool {
@@ -423,13 +424,13 @@ impl AppBackend {
         if last <= 0 {
             return false;
         }
-        let now = Utc::now().timestamp_millis();
+        let now = mynote_core::clock::now_ms();
         now >= last && (now - last) < window_ms
     }
 
     pub fn record_api_log(&self, method: &str, path: &str, status: u16) {
         let entry = ApiLogEntry {
-            time: Utc::now().timestamp_millis(),
+            time: mynote_core::clock::now_ms(),
             method: method.to_string(),
             path: path.to_string(),
             status,
@@ -556,9 +557,11 @@ impl AppBackend {
     pub fn update_shortcuts(&self, shortcuts: ShortcutConfig) -> anyhow::Result<AppConfig> {
         let cfg_clone = {
             let mut cfg = self.config.write().unwrap();
-            cfg.shortcuts = shortcuts;
-            cfg.save()?;
-            cfg.clone()
+            let mut updated = cfg.clone();
+            updated.shortcuts = shortcuts;
+            updated.save()?;
+            *cfg = updated.clone();
+            updated
         };
         self.reload_hotkeys(&cfg_clone);
         Ok(cfg_clone)
@@ -567,11 +570,7 @@ impl AppBackend {
         if let Ok(guard) = self.hotkey_reload_tx.lock()
             && let Some(ref tx) = *guard
         {
-            let _ = tx.send((
-                cfg_clone.shortcuts.quick_capture.clone(),
-                cfg_clone.shortcuts.desktop_card.clone(),
-                cfg_clone.shortcuts.toggle_window.clone(),
-            ));
+            let _ = tx.send(hotkeys::bindings(&cfg_clone.shortcuts));
         }
     }
 
@@ -656,7 +655,9 @@ impl AppBackend {
 
     pub fn simulate_api_write(&self) -> anyhow::Result<Note> {
         anyhow::ensure!(self.config.read().unwrap().local_api(), "请先开启本地 API");
-        let now = chrono::Local::now().format("%m月%d日 %H:%M").to_string();
+        let now = mynote_core::clock::local_now()
+            .strftime("%m月%d日 %H:%M")
+            .to_string();
         let note = self.vault.read().unwrap().create_note(CreateNoteInput {
             title: Some(format!("AI 自动化摘要 {}", now)),
             folder: None,

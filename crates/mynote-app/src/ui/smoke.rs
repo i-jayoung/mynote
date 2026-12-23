@@ -1113,6 +1113,11 @@ fn run_window(
                             cx.background_executor().timer(Duration::from_millis(400)).await;
                             assert!(cx.update(|c| view.read(c).guard.tick > before));
                             println!("post-lock refresh and main window polling passed");
+                            cx.update(|c| {
+                                c.update_window(handle.into(), |_, w, c| {
+                                    super::app_lock::check_native_lock(&view, w, c);
+                                }).unwrap();
+                            });
                         }
                         reached.store(samples + 10, Ordering::Release);
                         times.sort();

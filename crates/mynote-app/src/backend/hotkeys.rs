@@ -1,4 +1,4 @@
-//! System-wide global hotkeys (Quick Capture & Window Activation) with dynamic reload.
+//! Shared global shortcuts for the Windows message pump and macOS main loop.
 
 use super::AppBackend;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
@@ -6,8 +6,10 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeySignal {
+    NewNote,
+    OpenPalette,
     QuickCapture,
     DesktopCard,
     ToggleWindow,
@@ -38,6 +40,26 @@ pub fn parse_global_hotkey(spec: &str) -> Option<HotKey> {
     }
 
     let c = code?;
+    // A former in-app shortcut must never take over ordinary typing system-wide.
+    if !mods.intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META)
+        && !matches!(
+            c,
+            Code::F1
+                | Code::F2
+                | Code::F3
+                | Code::F4
+                | Code::F5
+                | Code::F6
+                | Code::F7
+                | Code::F8
+                | Code::F9
+                | Code::F10
+                | Code::F11
+                | Code::F12
+        )
+    {
+        return None;
+    }
     let m = if mods.is_empty() { None } else { Some(mods) };
     Some(HotKey::new(m, c))
 }
@@ -107,40 +129,55 @@ fn parse_key_code(k: &str) -> Option<Code> {
     }
 }
 
+pub type Bindings = [(String, HotkeySignal); 5];
+
+pub fn bindings(s: &mynote_core::ShortcutConfig) -> Bindings {
+    [
+        (s.new_note.clone(), HotkeySignal::NewNote),
+        (s.quick_capture.clone(), HotkeySignal::QuickCapture),
+        (s.desktop_card.clone(), HotkeySignal::DesktopCard),
+        (s.toggle_window.clone(), HotkeySignal::ToggleWindow),
+        (s.open_palette.clone(), HotkeySignal::OpenPalette),
+    ]
+}
+
+pub fn register(
+    manager: Option<&GlobalHotKeyManager>,
+    active: &mut Vec<(HotKey, HotkeySignal)>,
+    bindings: Bindings,
+    backend: &AppBackend,
+) {
+    if let Some(manager) = manager {
+        for (key, _) in active.drain(..) {
+            let _ = manager.unregister(key);
+        }
+    }
+    let mut failures = Vec::new();
+    for (spec, action) in bindings {
+        if spec.is_empty() {
+            continue;
+        }
+        if let Some(manager) = manager
+            && let Some(key) = parse_global_hotkey(&spec)
+            && manager.register(key).is_ok()
+        {
+            active.push((key, action));
+        } else {
+            failures.push(spec);
+        }
+    }
+    *backend.hotkey_failures.write().unwrap() = failures;
+}
+
 pub fn spawn_global_hotkeys(backend: Arc<AppBackend>) {
     let (sig_tx, sig_rx) = mpsc::channel::<HotkeySignal>();
-    let (reload_tx, reload_rx) = mpsc::channel::<(String, String, String)>();
+    let (reload_tx, reload_rx) = mpsc::channel::<Bindings>();
     *backend.hotkey_rx.lock().unwrap() = Some(sig_rx);
     *backend.hotkey_reload_tx.lock().unwrap() = Some(reload_tx);
-
-    let (init_cap, init_card, init_tog) = {
-        let cfg = backend.config.read().unwrap();
-        (
-            cfg.shortcuts.quick_capture.clone(),
-            cfg.shortcuts.desktop_card.clone(),
-            cfg.shortcuts.toggle_window.clone(),
-        )
-    };
-
+    backend.reload_hotkeys(&backend.config.read().unwrap());
     std::thread::spawn(move || {
-        let manager = match GlobalHotKeyManager::new() {
-            Ok(m) => m,
-            Err(_) => return,
-        };
-
-        let mut hk_capture: Option<HotKey> = parse_global_hotkey(&init_cap);
-        let mut hk_card: Option<HotKey> = parse_global_hotkey(&init_card);
-        let mut hk_toggle: Option<HotKey> = parse_global_hotkey(&init_tog);
-        if let Some(hk) = hk_capture {
-            let _ = manager.register(hk);
-        }
-        if let Some(hk) = hk_card {
-            let _ = manager.register(hk);
-        }
-        if let Some(hk) = hk_toggle {
-            let _ = manager.register(hk);
-        }
-
+        let manager = GlobalHotKeyManager::new().ok();
+        let mut active = Vec::new();
         let receiver = GlobalHotKeyEvent::receiver();
         loop {
             // Pump Win32 message queue on this thread so Windows delivers WM_HOTKEY to global-hotkey
@@ -158,40 +195,14 @@ pub fn spawn_global_hotkeys(backend: Arc<AppBackend>) {
                 }
             }
 
-            // Handle dynamic shortcut updates
-            while let Ok((new_cap, new_card, new_tog)) = reload_rx.try_recv() {
-                if let Some(old) = hk_capture.take() {
-                    let _ = manager.unregister(old);
-                }
-                if let Some(old) = hk_card.take() {
-                    let _ = manager.unregister(old);
-                }
-                if let Some(old) = hk_toggle.take() {
-                    let _ = manager.unregister(old);
-                }
-                hk_capture = parse_global_hotkey(&new_cap);
-                hk_card = parse_global_hotkey(&new_card);
-                hk_toggle = parse_global_hotkey(&new_tog);
-                if let Some(hk) = hk_capture {
-                    let _ = manager.register(hk);
-                }
-                if let Some(hk) = hk_card {
-                    let _ = manager.register(hk);
-                }
-                if let Some(hk) = hk_toggle {
-                    let _ = manager.register(hk);
-                }
+            while let Ok(bindings) = reload_rx.try_recv() {
+                register(manager.as_ref(), &mut active, bindings, &backend);
             }
-
             while let Ok(event) = receiver.try_recv() {
-                if event.state == HotKeyState::Pressed {
-                    if hk_capture.map(|h| h.id()) == Some(event.id) {
-                        let _ = sig_tx.send(HotkeySignal::QuickCapture);
-                    } else if hk_card.map(|h| h.id()) == Some(event.id) {
-                        let _ = sig_tx.send(HotkeySignal::DesktopCard);
-                    } else if hk_toggle.map(|h| h.id()) == Some(event.id) {
-                        let _ = sig_tx.send(HotkeySignal::ToggleWindow);
-                    }
+                if event.state == HotKeyState::Pressed
+                    && let Some((_, action)) = active.iter().find(|(k, _)| k.id() == event.id)
+                {
+                    let _ = sig_tx.send(*action);
                 }
             }
 

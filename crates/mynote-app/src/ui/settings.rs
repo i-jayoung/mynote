@@ -26,6 +26,7 @@ const LOCAL_TABS: &[TabItem] = &[
     (SettingsTab::Mcp, "st-mcp", "AI 与 MCP"),
     (SettingsTab::Backup, "st-backup", "备份与恢复"),
     (SettingsTab::Account, "st-account", "账号与同步"),
+    (SettingsTab::Privacy, "st-privacy", "隐私与安全"),
     (SettingsTab::Updates, "st-updates", "关于与更新"),
 ];
 const CLOUD_TABS: &[TabItem] = &[
@@ -34,6 +35,7 @@ const CLOUD_TABS: &[TabItem] = &[
     (SettingsTab::Mcp, "st-mcp", "AI 与 MCP"),
     (SettingsTab::Backup, "st-backup", "备份与恢复"),
     (SettingsTab::Account, "st-account", "账号与同步"),
+    (SettingsTab::Privacy, "st-privacy", "隐私与安全"),
     (SettingsTab::Updates, "st-updates", "关于与更新"),
 ];
 
@@ -56,12 +58,8 @@ fn client_scope_heading(names: FolderNames, scope: Option<&str>) -> String {
 }
 
 fn client_caption(names: FolderNames, client: &McpClientInfo) -> String {
-    let stamp = chrono::DateTime::from_timestamp_millis(client.created)
-        .map(|time| {
-            time.with_timezone(&chrono::Local)
-                .format("%m-%d %H:%M")
-                .to_string()
-        })
+    let stamp = mynote_core::clock::local_at(client.created)
+        .map(|time| time.strftime("%m-%d %H:%M").to_string())
         .unwrap_or_default();
     let scope = client
         .scope
@@ -152,8 +150,9 @@ impl MyNoteApp {
             };
 
         let body: AnyElement = match tab {
+            SettingsTab::Privacy => self.privacy_settings(cx),
             SettingsTab::Api | SettingsTab::Mcp if self.config.local_path.is_some() => {
-                let mcp=tab==SettingsTab::Mcp;
+                let mcp = tab == SettingsTab::Mcp;
                 v_flex().w_full().min_w(px(0.)).gap(px(12.))
                     .child(section_h3(if mcp {"云端 MCP 与 Skill"}else{"云端 API · 始终接收"}))
                     .child(section_hint("只可新增笔记。调用端先加密，桌面端关闭时仍可投递。下次解锁并同步后，笔记会自动合并。"))
@@ -189,7 +188,11 @@ impl MyNoteApp {
                 let vault_open = vault_str.clone();
                 let mut tree = vec![vault_str.clone()];
                 for f in &self.folders {
-                    tree.push(format!("├─ {}/  ({} 篇)", self.folder_names.label(&f.path), f.note_count));
+                    tree.push(format!(
+                        "├─ {}/  ({} 篇)",
+                        self.folder_names.label(&f.path),
+                        f.note_count
+                    ));
                 }
                 tree.push("└─ assets/  (附件图片)".into());
                 v_flex()
@@ -247,6 +250,7 @@ impl MyNoteApp {
                     .into_any_element()
             }
             SettingsTab::Shortcuts => {
+                let failures = self.backend.hotkey_failures.read().unwrap().clone();
                 v_flex()
                     .w_full()
                     .min_w(px(0.))
@@ -265,7 +269,7 @@ impl MyNoteApp {
                                     .gap(px(2.))
                                     .child(section_h3("快捷键"))
                                     .child(section_hint(
-                                        "点击右侧快捷键胶囊，然后直接按下新的组合键即可生效；标记「全局」的快捷键在后台也有效。",
+                                        "点击右侧按键后，按新组合键设置，单按空格清除，按 Esc 取消。全局快捷键在后台也有效。",
                                     )),
                             )
                             .child(action_btn("btn-sc-reset", "恢复默认", false).on_click(
@@ -275,8 +279,11 @@ impl MyNoteApp {
                                 }),
                             )),
                     )
+                    .when(!failures.is_empty(), |s| s.child(div().text_size(px(12.)).text_color(t::amber())
+                        .child("部分全局快捷键未注册，可能已被其他应用占用。请更换组合键或退出冲突应用后重启。")))
                     .children(ShortcutField::all().into_iter().enumerate().map(|(i, field)| {
                         let is_rec = self.recording_shortcut == Some(field);
+                        let failed = failures.iter().any(|k| k == self.shortcut_value(field));
                         let key_disp =
                             mynote_core::format_shortcut_display(self.shortcut_value(field));
                         h_flex()
@@ -299,16 +306,16 @@ impl MyNoteApp {
                                             .text_color(t::fg())
                                             .child(field.label()),
                                     )
-                                    .when(field.is_global(), |s| {
+                                    .when(field.is_global() && !key_disp.is_empty(), |s| {
                                         s.child(
                                             div()
                                                 .flex_shrink_0()
                                                 .px(px(5.))
                                                 .rounded(px(4.))
-                                                .bg(t::teal_bg())
-                                                .text_color(t::teal())
+                                                .bg(if failed { t::amber_bg() } else { t::teal_bg() })
+                                                .text_color(if failed { t::amber() } else { t::teal() })
                                                 .text_size(px(10.5))
-                                                .child("全局"),
+                                                .child(if failed { "全局未注册" } else { "全局" }),
                                         )
                                     }),
                             )
@@ -342,7 +349,9 @@ impl MyNoteApp {
                                         this.start_recording_shortcut(field, window, cx);
                                     }))
                                     .child(if is_rec {
-                                        "请按下新快捷键… (Esc 取消)".to_string()
+                                        "按组合键 · 空格清除 · Esc 取消".to_string()
+                                    } else if key_disp.is_empty() {
+                                        "未设置".to_string()
                                     } else {
                                         key_disp
                                     }),
@@ -639,7 +648,8 @@ impl MyNoteApp {
             SettingsTab::Mcp => {
                 let stdio_json = self.mcp_info.stdio_config_json.clone();
                 let http_json = self.mcp_info.http_config_json.clone();
-                let heading = client_scope_heading(self.folder_names, self.client_scope().as_deref());
+                let heading =
+                    client_scope_heading(self.folder_names, self.client_scope().as_deref());
                 let mut clients = v_flex().gap(px(6.)).child(section_h3(&heading))
                     .child(section_hint("从左侧文件夹进入设置可限制访问范围。每次授权都会生成独立凭据，普通库离线访问也会检查授权。"));
                 for (index, client) in self.mcp_info.clients.iter().enumerate() {

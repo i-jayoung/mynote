@@ -468,7 +468,7 @@ impl Updater {
             match event {
                 Event::Checked(Ok(update)) => {
                     let prefs = Preferences {
-                        checked: Some(chrono::Utc::now().timestamp()),
+                        checked: Some(jiff::Timestamp::now().as_second()),
                         ..self.prefs
                     };
                     let _ = self.save(prefs);

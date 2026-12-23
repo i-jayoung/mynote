@@ -1,5 +1,5 @@
 //! AppKit menu and event registrations must live on the main thread.
-use super::{AppBackend, HotkeySignal, TraySignal, hotkeys::parse_global_hotkey};
+use super::{AppBackend, TraySignal, hotkeys};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use objc2_app_kit::{NSApplication, NSNormalWindowLevel, NSWorkspace};
 use objc2_foundation::{
@@ -18,6 +18,10 @@ use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem},
 };
 static LOCK: AtomicBool = AtomicBool::new(false);
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+pub fn take_hidden() -> bool {
+    HIDDEN.swap(false, Ordering::AcqRel)
+}
 pub fn take_lock() -> bool {
     LOCK.swap(false, Ordering::AcqRel)
 }
@@ -42,6 +46,7 @@ pub fn visible(on: Option<bool>) -> bool {
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
     } else if has_floating_cards {
+        HIDDEN.store(true, Ordering::Release);
         // Keep floating desktop cards visible when hiding the main window on macOS.
         for w in windows.iter() {
             if w.level() == NSNormalWindowLevel {
@@ -53,9 +58,10 @@ pub fn visible(on: Option<bool>) -> bool {
     }
     show
 }
-fn observe(center: &NSNotificationCenter, name: &str) {
-    let block =
-        block2::RcBlock::new(|_: NonNull<NSNotification>| LOCK.store(true, Ordering::Release));
+fn observe(center: &NSNotificationCenter, name: &str, signal: &'static AtomicBool) {
+    let block = block2::RcBlock::new(move |_: NonNull<NSNotification>| {
+        signal.store(true, Ordering::Release)
+    });
     // Both the center and the observer live for the process lifetime.
     let token = unsafe {
         center.addObserverForName_object_queue_usingBlock(
@@ -71,6 +77,7 @@ pub fn start(backend: Arc<AppBackend>, cx: &mut gpui::App) {
     observe(
         &NSDistributedNotificationCenter::defaultCenter(),
         "com.apple.screenIsLocked",
+        &LOCK,
     );
     let workspace = NSWorkspace::sharedWorkspace().notificationCenter();
     for event in [
@@ -78,11 +85,12 @@ pub fn start(backend: Arc<AppBackend>, cx: &mut gpui::App) {
         "NSWorkspaceSessionDidResignActiveNotification",
         "NSWorkspaceScreensDidSleepNotification",
     ] {
-        observe(&workspace, event);
+        observe(&workspace, event, &LOCK);
     }
     observe(
         &NSNotificationCenter::defaultCenter(),
         "NSApplicationWillHideNotification",
+        &HIDDEN,
     );
     let (tx, rx) = mpsc::channel();
     *backend.tray_rx.lock().unwrap() = Some(rx);
@@ -103,15 +111,10 @@ pub fn start(backend: Arc<AppBackend>, cx: &mut gpui::App) {
     }
     let tray = builder.build().ok();
     let (sig, rx) = mpsc::channel();
-    let (reload, updates) = mpsc::channel::<(String, String, String)>();
+    let (reload, updates) = mpsc::channel::<hotkeys::Bindings>();
     *backend.hotkey_rx.lock().unwrap() = Some(rx);
-    *backend.hotkey_reload_tx.lock().unwrap() = Some(reload.clone());
-    let shortcuts = backend.config.read().unwrap().shortcuts.clone();
-    let _ = reload.send((
-        shortcuts.quick_capture,
-        shortcuts.desktop_card,
-        shortcuts.toggle_window,
-    ));
+    *backend.hotkey_reload_tx.lock().unwrap() = Some(reload);
+    backend.reload_hotkeys(&backend.config.read().unwrap());
     let manager = GlobalHotKeyManager::new().ok();
     cx.spawn(async move |cx| {
         let _tray = tray;
@@ -126,28 +129,15 @@ pub fn start(backend: Arc<AppBackend>, cx: &mut gpui::App) {
                     _ => continue,
                 });
             }
-            if let Some(ref m) = manager {
-                while let Ok((a, card, b)) = updates.try_recv() {
-                    for (key, _) in keys.drain(..) {
-                        let _ = m.unregister(key);
-                    }
-                    for (spec, action) in [
-                        (a, HotkeySignal::QuickCapture),
-                        (card, HotkeySignal::DesktopCard),
-                        (b, HotkeySignal::ToggleWindow),
-                    ] {
-                        if let Some(k) = parse_global_hotkey(&spec)
-                            && m.register(k).is_ok()
-                        {
-                            keys.push((k, action));
-                        }
-                    }
-                }
+            while let Ok(bindings) = updates.try_recv() {
+                hotkeys::register(manager.as_ref(), &mut keys, bindings, &backend);
+            }
+            if manager.is_some() {
                 while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
                     if ev.state == HotKeyState::Pressed
                         && let Some((_, a)) = keys.iter().find(|(k, _)| k.id() == ev.id)
                     {
-                        let _ = sig.send(a.clone());
+                        let _ = sig.send(*a);
                     }
                 }
             }

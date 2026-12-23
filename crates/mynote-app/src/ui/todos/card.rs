@@ -114,8 +114,12 @@ pub(super) struct Handle {
     frame: std::cell::Cell<(f32, f32, bool, usize, bool)>,
 }
 
-fn available(a: &MyNoteApp) -> bool {
-    !a.guard.locked && !a.guard.exclusive() && !a.backup.blocked() && a.guard.quitting.is_none()
+fn available(a: &MyNoteApp, c: &App) -> bool {
+    !super::super::app_lock::locked(c)
+        && !a.guard.locked
+        && !a.guard.exclusive()
+        && !a.backup.blocked()
+        && a.guard.quitting.is_none()
 }
 
 impl MyNoteApp {
@@ -330,13 +334,13 @@ impl MyNoteApp {
             && !self.todos.card.attempted
             && self.todos.loaded
             && !self.tab_ui.awaiting_workspace
-            && available(self)
+            && available(self, c)
         {
             self.open_todo_card(w, c);
         }
     }
     fn open_todo_card(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        if self.todos.card.opening || !available(self) {
+        if self.todos.card.opening || !available(self, c) {
             return;
         }
         self.todos.card.opening = true;
@@ -370,12 +374,12 @@ impl MyNoteApp {
         let open = c.open_window(opts, move |w, c| {
             let handle = w.window_handle();
             let valid = owner
-                .update(c, |a, _| {
+                .update(c, |a, c| {
                     if !Arc::ptr_eq(&session, &a.session) || !a.todos.card.opening {
                         return false;
                     }
                     a.todos.card.opening = false;
-                    if !available(a) || a.workspace.todo.desktop.hidden {
+                    if !available(a, c) || a.workspace.todo.desktop.hidden {
                         a.todos.card.attempted = false;
                         return false;
                     }
@@ -495,7 +499,7 @@ impl Card {
     }
     fn send(&mut self, action: Action, c: &mut Context<Self>) {
         let Some(app) = self.live(c) else { return };
-        if app.todos.card.exit.is_some() || !available(app) {
+        if app.todos.card.exit.is_some() || !available(app, c) {
             return;
         }
         let owner = self.owner.clone();
@@ -553,7 +557,7 @@ impl Card {
                 let _ = main.update(c, |_, w, c| {
                     let _ = owner.update(c, |a, c| {
                         if !Arc::ptr_eq(&a.session, &session)
-                            || !available(a)
+                            || !available(a, c)
                             || a.todos.card.exit.is_some()
                         {
                             return;
@@ -628,7 +632,7 @@ impl Card {
                 let down = crate::backend::card_window::is_mouse_button_down(false);
                 let keep = weak
                     .update(c, |card, c| {
-                        if card.drag_seq != seq || !card.live(c).is_some_and(available) {
+                        if card.drag_seq != seq || !card.live(c).is_some_and(|a| available(a, c)) {
                             return false;
                         }
                         if !down {
@@ -752,7 +756,8 @@ impl Render for Card {
             w.remove_window();
             return div().into_any_element();
         };
-        if !available(a) {
+        if !available(a, c) {
+            w.blur(c);
             return div().size_full().bg(t::bg1()).into_any_element();
         }
         let d = &a.workspace.todo.desktop;
@@ -860,6 +865,8 @@ impl Render for Card {
             .text_color(t::fg())
             .text_size(px(13.))
             .id("desktop-tasks")
+            .child(super::super::app_lock::mouse_activity())
+            .capture_key_down(super::super::app_lock::card_key)
             .on_mouse_down(
                 MouseButton::Left,
                 c.listener(|v, _, _, c| {

@@ -48,12 +48,8 @@ impl MyNoteApp {
             let Some(item): Option<&Proposal> = pending.get(index) else {
                 return Ok(None);
             };
-            let time = chrono::DateTime::from_timestamp_millis(item.time)
-                .map(|time| {
-                    time.with_timezone(&chrono::Local)
-                        .format("%m-%d %H:%M")
-                        .to_string()
-                })
+            let time = mynote_core::clock::local_at(item.time)
+                .map(|time| time.strftime("%m-%d %H:%M").to_string())
                 .unwrap_or_default();
             Ok(Some(Review {
                 id: item.id.clone(),

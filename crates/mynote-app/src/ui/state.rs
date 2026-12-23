@@ -42,9 +42,31 @@ pub enum ShortcutField {
     OpenSettings,
     SaveNow,
     EncryptNote,
+    LockApp,
     NextNote,
     PrevNote,
     Workspace(usize),
+}
+
+pub(super) fn shortcut_matches(ev: &gpui::KeyDownEvent, mut spec: &str) -> bool {
+    if spec.is_empty() {
+        return false;
+    }
+    let k = &ev.keystroke;
+    for (pressed, prefix) in [
+        (k.modifiers.control, "ctrl-"),
+        (k.modifiers.alt, "alt-"),
+        (k.modifiers.shift, "shift-"),
+        (k.modifiers.platform, "cmd-"),
+    ] {
+        if pressed {
+            let Some(rest) = spec.strip_prefix(prefix) else {
+                return false;
+            };
+            spec = rest;
+        }
+    }
+    k.key.eq_ignore_ascii_case(spec)
 }
 
 impl ShortcutField {
@@ -60,6 +82,7 @@ impl ShortcutField {
             Self::OpenSettings => "打开设置",
             Self::SaveNow => "立即保存",
             Self::EncryptNote => "加密 / 锁定当前笔记",
+            Self::LockApp => "锁定应用",
             Self::NextNote => "下一条笔记",
             Self::PrevNote => "上一条笔记",
             Self::Workspace(index) => [
@@ -88,17 +111,22 @@ impl ShortcutField {
     pub fn is_global(&self) -> bool {
         matches!(
             self,
-            Self::QuickCapture | Self::DesktopCard | Self::ToggleWindow
+            Self::NewNote
+                | Self::QuickCapture
+                | Self::DesktopCard
+                | Self::ToggleWindow
+                | Self::OpenPalette
         )
     }
 
-    pub fn all() -> [ShortcutField; 30] {
+    pub fn all() -> [ShortcutField; 31] {
         [
             Self::NewNote,
             Self::QuickCapture,
             Self::DesktopCard,
             Self::ToggleWindow,
             Self::OpenPalette,
+            Self::LockApp,
             Self::CycleMode,
             Self::ToggleFocus,
             Self::PrevNote,
@@ -158,6 +186,7 @@ pub enum DeleteTarget {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
+    Privacy,
     Storage,
     Shortcuts,
     Api,

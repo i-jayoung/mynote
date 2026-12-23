@@ -5,7 +5,6 @@ use crate::{
     secure_vault::{Tree, atomic, path_ok},
 };
 use anyhow::{Context, Result, ensure};
-use chrono::Local;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -68,7 +67,7 @@ pub fn save_rollback(keys: &KeyManager, tree: &Tree) -> Result<PathBuf> {
     fs::create_dir_all(&dir)?;
     let p = dir.join(format!(
         "pre-restore-{}.mnbak",
-        Local::now().format("%Y%m%d-%H%M%S-%9f")
+        crate::clock::local_now().strftime("%Y%m%d-%H%M%S-%9f")
     ));
     atomic(&p, &encode(keys, tree)?)?;
     Ok(p)
@@ -167,8 +166,8 @@ pub fn upload(
     if !manual && cfg.last_backup_fingerprint.as_ref() == Some(&fingerprint) {
         return Ok(BackupRunResult::SkippedUnchanged);
     }
-    let now = Local::now();
-    let name = format!("mynote-backup-{}.mnbak", now.format("%Y%m%d-%H%M%S-%9f"));
+    let now = jiff::ZonedDateTime::now();
+    let name = format!("mynote-backup-{}.mnbak", now.strftime("%Y%m%d-%H%M%S-%9f"));
     let name = if cfg.provider == crate::BackupProviderKind::Cloud {
         name
     } else {
@@ -184,7 +183,7 @@ pub fn upload(
         pruned: prune.as_ref().copied().unwrap_or_default(),
         prune_warning: prune.err().map(|e| e.to_string()),
         fingerprint,
-        timestamp_ms: now.timestamp_millis(),
+        timestamp_ms: now.timestamp().as_millisecond(),
     })
 }
 

@@ -10,16 +10,16 @@ MyNote 是一款面向 Windows 和 macOS 的原生 Markdown 笔记应用。选�
 
 ## 下载与安装
 
-**桌面版 v0.6.2**　[GitHub Release 与 SHA-256 校验文件](https://github.com/i-jayoung/mynote/releases/tag/v0.6.2) · [查看最新公开版本](https://github.com/i-jayoung/mynote/releases/latest)
+**桌面版 v0.6.3**　[GitHub Release 与 SHA-256 校验文件](https://github.com/i-jayoung/mynote/releases/tag/v0.6.3) · [查看最新公开版本](https://github.com/i-jayoung/mynote/releases/latest)
 
 已安装 v0.3.10 或更高版本时，打开 **设置 → 关于与更新 → 检查更新** 即可。首次安装按设备选择一行。
 
 | 设备 | 安装版 | 便携版 |
 | --- | --- | --- |
-| **Windows x64**（Intel / AMD 64 位） | [下载 EXE](https://mynote.demoo.org/v1/updates/0.6.2/MyNote-0.6.2-windows-x64-Setup.exe) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.6.2/MyNote-0.6.2-windows-x64-portable.zip) |
-| **Windows ARM64** | [下载 EXE](https://mynote.demoo.org/v1/updates/0.6.2/MyNote-0.6.2-windows-arm64-Setup.exe) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.6.2/MyNote-0.6.2-windows-arm64-portable.zip) |
-| **macOS Apple Silicon**（M 系列） | [下载 PKG](https://mynote.demoo.org/v1/updates/0.6.2/MyNote-0.6.2-macos-arm64.pkg) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.6.2/MyNote-0.6.2-macos-arm64-portable.zip) |
-| **macOS Intel**（x86_64） | [下载 PKG](https://mynote.demoo.org/v1/updates/0.6.2/MyNote-0.6.2-macos-x86_64.pkg) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.6.2/MyNote-0.6.2-macos-x86_64-portable.zip) |
+| **Windows x64**（Intel / AMD 64 位） | [下载 EXE](https://mynote.demoo.org/v1/updates/0.6.3/MyNote-0.6.3-windows-x64-Setup.exe) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.6.3/MyNote-0.6.3-windows-x64-portable.zip) |
+| **Windows ARM64** | [下载 EXE](https://mynote.demoo.org/v1/updates/0.6.3/MyNote-0.6.3-windows-arm64-Setup.exe) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.6.3/MyNote-0.6.3-windows-arm64-portable.zip) |
+| **macOS Apple Silicon**（M 系列） | [下载 PKG](https://mynote.demoo.org/v1/updates/0.6.3/MyNote-0.6.3-macos-arm64.pkg) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.6.3/MyNote-0.6.3-macos-arm64-portable.zip) |
+| **macOS Intel**（x86_64） | [下载 PKG](https://mynote.demoo.org/v1/updates/0.6.3/MyNote-0.6.3-macos-x86_64.pkg) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.6.3/MyNote-0.6.3-macos-x86_64-portable.zip) |
 
 - **Windows** 运行 `Setup.exe`。多数 Intel 和 AMD 电脑请选择 x64。
 - **macOS** 在「关于本机」查看芯片，M 系列选择 Apple Silicon，运行 `.pkg` 安装。
@@ -33,7 +33,7 @@ MyNote 是一款面向 Windows 和 macOS 的原生 Markdown 笔记应用。选�
 每条待办右侧都显示图钉，点击即可加入[桌面待办卡片](docs/GUIDE.md#桌面待办卡片)。左下角的[同步状态](docs/GUIDE.md#识别来源与同步状态)会保留上次结果，空闲检查时不再反复显示「同步中」。
 
 1. **打开笔记库。** 无需登录。新库的快速记录会进入「默认文件夹」。旧库若只存在「收件箱」，界面会显示新名称，磁盘路径和已有链接保持原样。
-2. **写下今天的计划。** 打开今日笔记，试着写入下面几行。用 `Ctrl + E` 或 `⌘E` 切换编辑、分栏与预览。
+2. **写下今天的计划。** 打开今日笔记，试着写入下面几行。用 `Ctrl + E` 切换编辑、分栏与预览。
 3. **回到工作现场。** 在「待办事项」点一条笔记任务，编辑器会定位并高亮对应行。勾选会修改原文，删除笔记任务也会删除对应行。想单独管理一件事，可选「＋新增待办」。
 
 ```markdown
@@ -52,9 +52,9 @@ MyNote 是一款面向 Windows 和 macOS 的原生 Markdown 笔记应用。选�
 | --- | --- |
 | 连续写作 | 中文拼音选词和英文输入共用平滑光标，文字在原位渐显。打字机模式可让编辑行跟随视口中央。滚动条在滚动时淡入，静止后淡出 |
 | 阅读长文 | 用大纲跳转，用关联笔记追踪双向链接。预览支持表格、脚注、代码、常用 HTML 文字样式、折叠内容、进度条和 Mermaid 图 |
-| 管理标签页 | 单击笔记临时预览，双击保留。悬停标签页 3 秒查看完整标题。通过命令面板 `Ctrl + K` 或 `⌘K` 搜索 |
+| 管理标签页 | 单击笔记临时预览，双击保留。按 `Esc` 回到新标签页，已有空白页时直接复用 |
 | 批量整理 | 右键进入多选，Shift 连选。逐层展开目录，每层可以独立滚动，也可搜索标签。取消最后一项勾选即退出 |
-| 快速记录 | Windows 用 `Alt + Q`，macOS 用 `⌃⌥Q`。常用笔记可钉到桌面，重复内容可以保存为模板 |
+| 全局快捷键 | Windows 按住 `Ctrl + Alt`，macOS 按住 `Control + Option`，再按 `N` 新建笔记、`Q` 快速记录、`W` 唤起桌面卡片、`E` 显示或隐藏主窗口、`K` 打开命令面板搜索 |
 
 更多操作见[快捷键与使用指南](docs/GUIDE.md#默认快捷键)。
 

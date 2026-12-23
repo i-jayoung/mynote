@@ -4,7 +4,7 @@ use crate::{
     knowledge::{Document, TaskLine},
 };
 use anyhow::{Context, Result, ensure};
-use chrono::{Datelike, Local, NaiveDate, Utc};
+use jiff::{Span, civil::Date};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,13 +32,13 @@ pub fn marked(raw: &str) -> bool {
             })
         })
 }
-pub fn valid_date(s: &str) -> Option<NaiveDate> {
+pub fn valid_date(s: &str) -> Option<Date> {
     (s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-')
-        .then(|| s.parse::<NaiveDate>().ok())
+        .then(|| s.parse::<Date>().ok())
         .flatten()
         .filter(|d| d.to_string() == s)
 }
-pub fn dates(text: &str) -> impl Iterator<Item = NaiveDate> + '_ {
+pub fn dates(text: &str) -> impl Iterator<Item = Date> + '_ {
     text.as_bytes().windows(10).filter_map(|v| {
         if v[4] == b'-' && v[7] == b'-' {
             valid_date(std::str::from_utf8(v).ok()?)
@@ -47,8 +47,8 @@ pub fn dates(text: &str) -> impl Iterator<Item = NaiveDate> + '_ {
         }
     })
 }
-pub fn next_monday(today: NaiveDate) -> NaiveDate {
-    today + chrono::Duration::days(7 - i64::from(today.weekday().num_days_from_monday()))
+pub fn next_monday(today: Date) -> Date {
+    today.saturating_add(Span::new().days(7 - today.weekday().to_monday_zero_offset()))
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodoItem {
@@ -71,7 +71,7 @@ pub struct TodoItem {
 }
 impl TodoItem {
     pub fn new(text: String, date: String) -> Self {
-        let now = Utc::now().timestamp_millis();
+        let now = crate::clock::now_ms();
         Self {
             id: format!("t_{}", crate::key_manager::id()),
             text,
@@ -143,8 +143,7 @@ impl TodoStore {
                     .as_str()
                     .map(str::to_owned)
                     .or_else(|| {
-                        chrono::DateTime::from_timestamp_millis(data["c"].as_i64()?)
-                            .map(|t| t.with_timezone(&Local).date_naive().to_string())
+                        crate::clock::local_at(data["c"].as_i64()?).map(|t| t.date().to_string())
                     })
                     .context("旧待办日期无法转换")?;
                 data["date"] = due.into();

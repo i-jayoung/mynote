@@ -348,7 +348,7 @@ impl DesktopCardManager {
         Self::open_or_focus_note(backend, Some(note_id), None, true, cx);
     }
 
-    /// Triggered by the global desktop-card shortcut (default Alt+W / ⌃⌥W).
+    /// Triggered by the global desktop-card shortcut (default Ctrl+Alt+W / ⌃⌥W).
     /// Reuses an existing untouched draft card if one exists; otherwise opens a fresh card.
     pub fn summon_from_hotkey(backend: Arc<AppBackend>, cx: &mut App) {
         Self::init(cx);
@@ -3008,6 +3008,7 @@ impl DesktopCardView {
         let tab =
             div()
                 .id(("desktop-dock-tab", self.card_id as usize))
+                .child(super::app_lock::mouse_activity())
                 .font_family(cx.theme().font_family.clone())
                 .text_color(t::fg())
                 .size_full()
@@ -3590,257 +3591,140 @@ impl DesktopCardView {
             t::line()
         };
 
-        let card = v_flex()
-            .id(("desktop-card-root", self.card_id as usize))
-            .font_family(cx.theme().font_family.clone())
-            .text_color(t::fg())
-            .track_focus(&self.focus_handle)
-            .tab_group()
-            .size_full()
-            .rounded(px(12.))
-            .bg(t::bg2())
-            .border_1()
-            .border_color(border_col)
-            .overflow_hidden()
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                let key = ev.keystroke.key.as_str();
-                let mods = ev.keystroke.modifiers;
-                // Transparent card windows have no component Root to advance focus.
-                // The multiline editor consumes indentation before this bubble handler.
-                if key == "tab" && !mods.control && !mods.alt && !mods.platform {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    if mods.shift {
-                        window.focus_prev(cx);
-                    } else {
-                        window.focus_next(cx);
+        let card =
+            v_flex()
+                .id(("desktop-card-root", self.card_id as usize))
+                .child(super::app_lock::mouse_activity())
+                .capture_key_down(super::app_lock::card_key)
+                .font_family(cx.theme().font_family.clone())
+                .text_color(t::fg())
+                .track_focus(&self.focus_handle)
+                .tab_group()
+                .size_full()
+                .rounded(px(12.))
+                .bg(t::bg2())
+                .border_1()
+                .border_color(border_col)
+                .overflow_hidden()
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    let key = ev.keystroke.key.as_str();
+                    let mods = ev.keystroke.modifiers;
+                    // Transparent card windows have no component Root to advance focus.
+                    // The multiline editor consumes indentation before this bubble handler.
+                    if key == "tab" && !mods.control && !mods.alt && !mods.platform {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        if mods.shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                    } else if key == "escape" {
+                        cx.stop_propagation();
+                        if this.crypto_panel != CardCryptoPanel::None {
+                            this.close_crypto_panel(window, cx);
+                        } else if !this.pinned {
+                            this.dock_to_right(window, cx);
+                        }
+                    } else if this.backend.config.try_read().is_ok_and(|cfg| {
+                        super::state::shortcut_matches(ev, &cfg.shortcuts.save_now)
+                    }) {
+                        cx.stop_propagation();
+                        this.flush_save(cx);
                     }
-                } else if key == "escape" {
-                    cx.stop_propagation();
-                    if this.crypto_panel != CardCryptoPanel::None {
-                        this.close_crypto_panel(window, cx);
-                    } else if !this.pinned {
-                        this.dock_to_right(window, cx);
-                    }
-                } else if key == "s"
-                    && ((cfg!(target_os = "macos") && ev.keystroke.modifiers.platform)
-                        || (!cfg!(target_os = "macos") && ev.keystroke.modifiers.control))
-                {
-                    cx.stop_propagation();
-                    this.flush_save(cx);
-                }
-            }))
-            // ===== Header Bar (Left-drag to move card) =====
-            .child(
-                h_flex()
-                    .id("card-header-drag")
-                    .flex_shrink_0()
-                    .h(px(38.))
-                    .px(px(8.))
-                    .gap(px(4.))
-                    .items_center()
-                    .rounded_t(px(11.))
-                    .bg(t::bg1())
-                    .border_b_1()
-                    .border_color(t::line())
-                    .cursor_grab()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
-                            let Some(native) = this.native else {
-                                return;
-                            };
-                            if let Some(cursor) = native.cursor_pos() {
-                                let start_rect = native.frame().unwrap_or(this.expanded_rect);
-                                this.start_drag(
-                                    DragKind::MoveExpanded {
-                                        start_cursor: cursor,
-                                        start_rect,
-                                    },
-                                    false,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }),
-                    )
-                    // Drag grip icon
-                    .child(
-                        Icon::new(LucideIcon::GripVertical)
-                            .size(px(13.))
-                            .text_color(t::fg3()),
-                    )
-                    // Compact bold title area (keeps plenty of empty header space for dragging)
-                    .child(if show_crypto_overlay {
-                        div()
-                            .max_w(px(142.))
-                            .px(px(4.))
-                            .text_size(px(13.))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(t::fg())
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(self.display_title(cx))
-                            .into_any_element()
-                    } else {
-                        div()
-                            .relative()
-                            .w(px(136.))
-                            .h(px(26.))
-                            .rounded(px(5.))
-                            .hover(|h| h.bg(t::hover_subtle()))
-                            .flex()
-                            .items_center()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .child(
-                                Input::new(&self.title_input)
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .xsmall()
-                                    .text_size(px(13.))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(t::fg()),
-                            )
-                            .child(self.title_caret.clone())
-                            .into_any_element()
-                    })
-                    // Flexible empty drag spacer in the middle of the header
-                    .child(div().flex_1().h_full())
-                    // Right action buttons
-                    .child(
-                        h_flex()
-                            .gap(px(2.))
-                            .items_center()
-                            .flex_shrink_0()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            // Encrypt / Unlock / Lock button
-                            .child(
-                                div()
-                                    .id("card-btn-crypto")
-                                    .w(px(26.))
-                                    .h(px(26.))
-                                    .rounded(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .pressable()
-                                    .bg(if unlocked_enc {
-                                        t::unlocked_bg()
-                                    } else if locked
-                                        || self.crypto_panel == CardCryptoPanel::Encrypt
-                                    {
-                                        t::amber_bg()
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .hover(|h| {
-                                        h.bg(if unlocked_enc {
-                                            t::unlocked_bg_hover()
-                                        } else if locked {
-                                            t::amber_bg_hover()
-                                        } else {
-                                            t::bg3()
-                                        })
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.on_click_crypto_btn(window, cx);
-                                    }))
-                                    .child(
-                                        Icon::new(if unlocked_enc {
-                                            LucideIcon::LockOpen
-                                        } else {
-                                            LucideIcon::Lock
-                                        })
-                                        .size(px(13.5))
-                                        .text_color(
-                                            if unlocked_enc {
-                                                t::unlocked()
-                                            } else if locked
-                                                || self.crypto_panel == CardCryptoPanel::Encrypt
-                                            {
-                                                t::amber()
-                                            } else {
-                                                t::fg2()
-                                            },
-                                        ),
-                                    ),
-                            )
-                            // Pin to desktop button (stays expanded on blur & disables Dock button)
-                            .child(
-                                div()
-                                    .id("card-btn-pin")
-                                    .w(px(26.))
-                                    .h(px(26.))
-                                    .rounded(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .pressable()
-                                    .bg(if self.pinned {
-                                        t::amber_bg()
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .hover(|h| {
-                                        h.bg(if self.pinned {
-                                            t::amber_bg_hover()
-                                        } else {
-                                            t::bg3()
-                                        })
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_pin(window, cx);
-                                    }))
-                                    .child(
-                                        Icon::new(if self.pinned {
-                                            LucideIcon::Pin
-                                        } else {
-                                            LucideIcon::PinOff
-                                        })
-                                        .size(px(13.5))
-                                        .text_color(
-                                            if self.pinned { t::amber() } else { t::fg2() },
-                                        ),
-                                    ),
-                            )
-                            // Dock to right edge immediately (grayed out & non-clickable when pinned)
-                            .child(
-                                div()
-                                    .id("card-btn-dock")
-                                    .w(px(26.))
-                                    .h(px(26.))
-                                    .rounded(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(self.pinned, |s| s.cursor_default())
-                                    .when(!self.pinned, |s| {
-                                        s.pressable().hover(|h| h.bg(t::bg3())).on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.dock_to_right(window, cx);
-                                            }),
-                                        )
-                                    })
-                                    .child(
-                                        Icon::new(LucideIcon::ArrowRightToLine)
-                                            .size(px(13.5))
-                                            .text_color(if self.pinned {
-                                                t::fg3().opacity(0.32)
-                                            } else {
-                                                t::fg2()
-                                            }),
-                                    ),
-                            )
-                            // Open in main MyNote window
-                            .when(self.note_id.is_some(), |s| {
-                                s.child(
+                }))
+                // ===== Header Bar (Left-drag to move card) =====
+                .child(
+                    h_flex()
+                        .id("card-header-drag")
+                        .flex_shrink_0()
+                        .h(px(38.))
+                        .px(px(8.))
+                        .gap(px(4.))
+                        .items_center()
+                        .rounded_t(px(11.))
+                        .bg(t::bg1())
+                        .border_b_1()
+                        .border_color(t::line())
+                        .cursor_grab()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
+                                let Some(native) = this.native else {
+                                    return;
+                                };
+                                if let Some(cursor) = native.cursor_pos() {
+                                    let start_rect = native.frame().unwrap_or(this.expanded_rect);
+                                    this.start_drag(
+                                        DragKind::MoveExpanded {
+                                            start_cursor: cursor,
+                                            start_rect,
+                                        },
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                        // Drag grip icon
+                        .child(
+                            Icon::new(LucideIcon::GripVertical)
+                                .size(px(13.))
+                                .text_color(t::fg3()),
+                        )
+                        // Compact bold title area (keeps plenty of empty header space for dragging)
+                        .child(if show_crypto_overlay {
+                            div()
+                                .max_w(px(142.))
+                                .px(px(4.))
+                                .text_size(px(13.))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(t::fg())
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(self.display_title(cx))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .relative()
+                                .w(px(136.))
+                                .h(px(26.))
+                                .rounded(px(5.))
+                                .hover(|h| h.bg(t::hover_subtle()))
+                                .flex()
+                                .items_center()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    Input::new(&self.title_input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .xsmall()
+                                        .text_size(px(13.))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(t::fg()),
+                                )
+                                .child(self.title_caret.clone())
+                                .into_any_element()
+                        })
+                        // Flexible empty drag spacer in the middle of the header
+                        .child(div().flex_1().h_full())
+                        // Right action buttons
+                        .child(
+                            h_flex()
+                                .gap(px(2.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                // Encrypt / Unlock / Lock button
+                                .child(
                                     div()
-                                        .id("card-btn-open-main")
+                                        .id("card-btn-crypto")
                                         .w(px(26.))
                                         .h(px(26.))
                                         .rounded(px(6.))
@@ -3848,172 +3732,291 @@ impl DesktopCardView {
                                         .items_center()
                                         .justify_center()
                                         .pressable()
-                                        .hover(|h| h.bg(t::bg3()))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_in_main_window(cx);
+                                        .bg(if unlocked_enc {
+                                            t::unlocked_bg()
+                                        } else if locked
+                                            || self.crypto_panel == CardCryptoPanel::Encrypt
+                                        {
+                                            t::amber_bg()
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .hover(|h| {
+                                            h.bg(if unlocked_enc {
+                                                t::unlocked_bg_hover()
+                                            } else if locked {
+                                                t::amber_bg_hover()
+                                            } else {
+                                                t::bg3()
+                                            })
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.on_click_crypto_btn(window, cx);
                                         }))
                                         .child(
-                                            Icon::new(LucideIcon::ExternalLink)
+                                            Icon::new(if unlocked_enc {
+                                                LucideIcon::LockOpen
+                                            } else {
+                                                LucideIcon::Lock
+                                            })
+                                            .size(px(13.5))
+                                            .text_color(if unlocked_enc {
+                                                t::unlocked()
+                                            } else if locked
+                                                || self.crypto_panel == CardCryptoPanel::Encrypt
+                                            {
+                                                t::amber()
+                                            } else {
+                                                t::fg2()
+                                            }),
+                                        ),
+                                )
+                                // Pin to desktop button (stays expanded on blur & disables Dock button)
+                                .child(
+                                    div()
+                                        .id("card-btn-pin")
+                                        .w(px(26.))
+                                        .h(px(26.))
+                                        .rounded(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .pressable()
+                                        .bg(if self.pinned {
+                                            t::amber_bg()
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .hover(|h| {
+                                            h.bg(if self.pinned {
+                                                t::amber_bg_hover()
+                                            } else {
+                                                t::bg3()
+                                            })
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_pin(window, cx);
+                                        }))
+                                        .child(
+                                            Icon::new(if self.pinned {
+                                                LucideIcon::Pin
+                                            } else {
+                                                LucideIcon::PinOff
+                                            })
+                                            .size(px(13.5))
+                                            .text_color(if self.pinned {
+                                                t::amber()
+                                            } else {
+                                                t::fg2()
+                                            }),
+                                        ),
+                                )
+                                // Dock to right edge immediately (grayed out & non-clickable when pinned)
+                                .child(
+                                    div()
+                                        .id("card-btn-dock")
+                                        .w(px(26.))
+                                        .h(px(26.))
+                                        .rounded(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(self.pinned, |s| s.cursor_default())
+                                        .when(!self.pinned, |s| {
+                                            s.pressable().hover(|h| h.bg(t::bg3())).on_click(
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.dock_to_right(window, cx);
+                                                }),
+                                            )
+                                        })
+                                        .child(
+                                            Icon::new(LucideIcon::ArrowRightToLine)
+                                                .size(px(13.5))
+                                                .text_color(if self.pinned {
+                                                    t::fg3().opacity(0.32)
+                                                } else {
+                                                    t::fg2()
+                                                }),
+                                        ),
+                                )
+                                // Open in main MyNote window
+                                .when(self.note_id.is_some(), |s| {
+                                    s.child(
+                                        div()
+                                            .id("card-btn-open-main")
+                                            .w(px(26.))
+                                            .h(px(26.))
+                                            .rounded(px(6.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .pressable()
+                                            .hover(|h| h.bg(t::bg3()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_in_main_window(cx);
+                                            }))
+                                            .child(
+                                                Icon::new(LucideIcon::ExternalLink)
+                                                    .size(px(13.))
+                                                    .text_color(t::fg2()),
+                                            ),
+                                    )
+                                })
+                                // Close card
+                                .child(
+                                    div()
+                                        .id("card-btn-close")
+                                        .w(px(26.))
+                                        .h(px(26.))
+                                        .rounded(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .pressable()
+                                        .hover(|h| h.bg(t::red_bg()))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_card(window, cx);
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::Close)
                                                 .size(px(13.))
                                                 .text_color(t::fg2()),
                                         ),
+                                ),
+                        ),
+                )
+                // ===== Main Content OR Full-Card Security Overlay =====
+                .child(if show_crypto_overlay {
+                    self.render_full_crypto_view(cx)
+                } else {
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .w_full()
+                        .child(
+                            Textarea::new(&self.body_input)
+                                .appearance(false)
+                                .bordered(false)
+                                .px(px(12.))
+                                .py(px(10.))
+                                .h_full(),
+                        )
+                        .child(self.body_caret.clone())
+                        .into_any_element()
+                })
+                // ===== Footer Bar + Sleek Inset Resize Grip =====
+                .child(
+                    h_flex()
+                        .relative()
+                        .flex_shrink_0()
+                        .h(px(30.))
+                        .px(px(10.))
+                        .pr(px(20.))
+                        .items_center()
+                        .justify_between()
+                        .rounded_b(px(11.))
+                        .bg(t::bg1())
+                        .border_t_1()
+                        .border_color(t::line())
+                        .text_size(px(11.))
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(
+                                    if self.is_saving || locked {
+                                        t::amber()
+                                    } else {
+                                        t::teal()
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(t::bg3())
+                                        .text_color(t::fg2())
+                                        .text_size(px(10.5))
+                                        .child(self.folder_names.label(&self.folder)),
                                 )
-                            })
-                            // Close card
-                            .child(
-                                div()
-                                    .id("card-btn-close")
-                                    .w(px(26.))
-                                    .h(px(26.))
-                                    .rounded(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .pressable()
-                                    .hover(|h| h.bg(t::red_bg()))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_card(window, cx);
-                                    }))
-                                    .child(
-                                        Icon::new(IconName::Close)
-                                            .size(px(13.))
-                                            .text_color(t::fg2()),
-                                    ),
-                            ),
-                    ),
-            )
-            // ===== Main Content OR Full-Card Security Overlay =====
-            .child(if show_crypto_overlay {
-                self.render_full_crypto_view(cx)
-            } else {
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .w_full()
-                    .child(
-                        Textarea::new(&self.body_input)
-                            .appearance(false)
-                            .bordered(false)
-                            .px(px(12.))
-                            .py(px(10.))
-                            .h_full(),
-                    )
-                    .child(self.body_caret.clone())
-                    .into_any_element()
-            })
-            // ===== Footer Bar + Sleek Inset Resize Grip =====
-            .child(
-                h_flex()
-                    .relative()
-                    .flex_shrink_0()
-                    .h(px(30.))
-                    .px(px(10.))
-                    .pr(px(20.))
-                    .items_center()
-                    .justify_between()
-                    .rounded_b(px(11.))
-                    .bg(t::bg1())
-                    .border_t_1()
-                    .border_color(t::line())
-                    .text_size(px(11.))
-                    .child(
-                        h_flex()
-                            .gap(px(6.))
-                            .items_center()
-                            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(
-                                if self.is_saving || locked {
-                                    t::amber()
+                                .child(div().text_color(t::fg3()).child(self.status_text.clone())),
+                        )
+                        .child(
+                            div()
+                                .text_color(if self.pinned { t::amber() } else { t::fg3() })
+                                .child(if self.pinned {
+                                    "已固定置顶"
                                 } else {
-                                    t::teal()
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .px(px(5.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(t::bg3())
-                                    .text_color(t::fg2())
-                                    .text_size(px(10.5))
-                                    .child(self.folder_names.label(&self.folder)),
-                            )
-                            .child(div().text_color(t::fg3()).child(self.status_text.clone())),
-                    )
-                    .child(
-                        div()
-                            .text_color(if self.pinned { t::amber() } else { t::fg3() })
-                            .child(if self.pinned {
-                                "已固定置顶"
-                            } else {
-                                "失焦自动收回"
-                            }),
-                    )
-                    // Bottom-right curved-friendly resize handle (inset dots never clash with 12px corner arc)
-                    .child(
-                        div()
-                            .id("card-resize-grip")
-                            .absolute()
-                            .right(px(0.))
-                            .bottom(px(0.))
-                            .w(px(18.))
-                            .h(px(18.))
-                            .rounded_br(px(11.))
-                            .cursor_nwse_resize()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    let Some(native) = this.native else {
-                                        return;
-                                    };
-                                    if let Some(cursor) = native.cursor_pos() {
-                                        let start_rect =
-                                            native.frame().unwrap_or(this.expanded_rect);
-                                        this.start_drag(
-                                            DragKind::ResizeExpanded {
-                                                start_cursor: cursor,
-                                                start_rect,
-                                            },
-                                            false,
-                                            window,
-                                            cx,
-                                        );
-                                    }
+                                    "失焦自动收回"
                                 }),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .right(px(5.))
-                                    .bottom(px(5.))
-                                    .w(px(2.5))
-                                    .h(px(2.5))
-                                    .rounded_full()
-                                    .bg(t::fg3().opacity(0.6)),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .right(px(9.5))
-                                    .bottom(px(5.))
-                                    .w(px(2.5))
-                                    .h(px(2.5))
-                                    .rounded_full()
-                                    .bg(t::fg3().opacity(0.45)),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .right(px(5.))
-                                    .bottom(px(9.5))
-                                    .w(px(2.5))
-                                    .h(px(2.5))
-                                    .rounded_full()
-                                    .bg(t::fg3().opacity(0.45)),
-                            ),
-                    ),
-            );
+                        )
+                        // Bottom-right curved-friendly resize handle (inset dots never clash with 12px corner arc)
+                        .child(
+                            div()
+                                .id("card-resize-grip")
+                                .absolute()
+                                .right(px(0.))
+                                .bottom(px(0.))
+                                .w(px(18.))
+                                .h(px(18.))
+                                .rounded_br(px(11.))
+                                .cursor_nwse_resize()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        let Some(native) = this.native else {
+                                            return;
+                                        };
+                                        if let Some(cursor) = native.cursor_pos() {
+                                            let start_rect =
+                                                native.frame().unwrap_or(this.expanded_rect);
+                                            this.start_drag(
+                                                DragKind::ResizeExpanded {
+                                                    start_cursor: cursor,
+                                                    start_rect,
+                                                },
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .right(px(5.))
+                                        .bottom(px(5.))
+                                        .w(px(2.5))
+                                        .h(px(2.5))
+                                        .rounded_full()
+                                        .bg(t::fg3().opacity(0.6)),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .right(px(9.5))
+                                        .bottom(px(5.))
+                                        .w(px(2.5))
+                                        .h(px(2.5))
+                                        .rounded_full()
+                                        .bg(t::fg3().opacity(0.45)),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .right(px(5.))
+                                        .bottom(px(9.5))
+                                        .w(px(2.5))
+                                        .h(px(2.5))
+                                        .rounded_full()
+                                        .bg(t::fg3().opacity(0.45)),
+                                ),
+                        ),
+                );
 
         card.opacity(self.current_opacity()).into_any_element()
     }
@@ -4021,6 +4024,21 @@ impl DesktopCardView {
 
 impl Render for DesktopCardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if super::app_lock::locked(cx) {
+            window.blur(cx);
+            return div()
+                .size_full()
+                .bg(t::bg1())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Icon::new(gpui_kit_assets::IconName::Lock)
+                        .xsmall()
+                        .text_color(t::fg3()),
+                )
+                .into_any_element();
+        }
         if cx.reduce_motion()
             || self
                 .panel_start

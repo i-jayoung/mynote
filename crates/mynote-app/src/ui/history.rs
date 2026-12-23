@@ -317,12 +317,8 @@ impl MyNoteApp {
             .overflow_y_scroll()
             .gap(px(5.));
         for (index, entry) in history.versions.iter().enumerate() {
-            let time = chrono::DateTime::from_timestamp_millis(entry.time)
-                .map(|date| {
-                    date.with_timezone(&chrono::Local)
-                        .format("%m-%d %H:%M")
-                        .to_string()
-                })
+            let time = mynote_core::clock::local_at(entry.time)
+                .map(|date| date.strftime("%m-%d %H:%M").to_string())
                 .unwrap_or_default();
             versions = versions.child(
                 div()

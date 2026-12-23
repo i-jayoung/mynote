@@ -4,7 +4,6 @@ use crate::models::{
     CreateNoteInput, FolderInfo, Note, NoteSummary, SearchFilter, TagInfo, UpdateNoteInput,
 };
 use anyhow::{Context, Result, anyhow};
-use chrono::Utc;
 use rand::Rng;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -412,7 +411,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         input: CreateNoteInput,
         password: Option<&str>,
     ) -> Result<Note> {
-        let now = Utc::now().timestamp_millis();
+        let now = crate::clock::now_ms();
         let id = new_id();
         let title = input.title.unwrap_or_default().trim().to_string();
         let folder = normalize_folder(
@@ -609,7 +608,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             note.ignore_tasks = value;
         }
         Self::apply_fields(&mut note, input);
-        note.updated = Utc::now().timestamp_millis();
+        note.updated = crate::clock::now_ms();
 
         let target_dir = if note.folder.is_empty() {
             self.root.clone()
@@ -685,7 +684,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         self.protect_history(&note.id, None, Some(password))?;
         note.encrypted = true;
         note.body = ciphertext;
-        note.updated = Utc::now().timestamp_millis();
+        note.updated = crate::clock::now_ms();
 
         let fm = Frontmatter {
             kind: None,
@@ -804,7 +803,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         if let Some(tags) = input.tags {
             note.tags = clean_tags(tags);
         }
-        note.updated = Utc::now().timestamp_millis();
+        note.updated = crate::clock::now_ms();
 
         let target_dir = if note.folder.is_empty() {
             self.root.clone()
@@ -881,7 +880,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         let plain_body = decrypt_note_body(&note.body, password)?;
         note.encrypted = false;
         note.body = plain_body;
-        note.updated = Utc::now().timestamp_millis();
+        note.updated = crate::clock::now_ms();
 
         let fm = Frontmatter {
             kind: None,
@@ -919,7 +918,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         let plain_body = decrypt_note_body(&note.body, old_password)?;
         let new_cipher = encrypt_note_body(&plain_body, new_password)?;
         self.protect_history(&note.id, Some(old_password), Some(new_password))?;
-        note.updated = Utc::now().timestamp_millis();
+        note.updated = crate::clock::now_ms();
 
         let fm = Frontmatter {
             kind: None,
@@ -1323,7 +1322,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
     fn rewrite_tag(&self, old: &str, replacement: Option<&str>) -> Result<usize> {
         let _guard = self.write_guard()?;
         let old = old.to_lowercase();
-        let updated = ms_to_iso(Utc::now().timestamp_millis());
+        let updated = ms_to_iso(crate::clock::now_ms());
         let edit = |raw: &str| -> Option<String> {
             let (fm, body) = parse_markdown(raw);
             let mut fm = fm?;
@@ -1772,7 +1771,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as i64)
-            .unwrap_or_else(|| Utc::now().timestamp_millis());
+            .unwrap_or_else(crate::clock::now_ms);
         let ctime = meta
             .created()
             .ok()
@@ -1799,7 +1798,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         self.mkdir(&dir)?;
         note.title = format!("{}（恢复副本）", note.title);
         let path = self.unique_md_path(&dir, &note.title)?;
-        let now = Utc::now().timestamp_millis();
+        let now = crate::clock::now_ms();
         let fm = Frontmatter {
             kind: None,
             ignore_tasks: note.ignore_tasks,
@@ -1945,7 +1944,7 @@ fn content_hash(bytes: &[u8]) -> u64 {
 fn new_id() -> String {
     const CHARS: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
     let mut rng = rand::thread_rng();
-    let ts = Utc::now().timestamp_millis() as u64;
+    let ts = crate::clock::now_ms() as u64;
     let mut out = format!("{:x}", ts);
     for _ in 0..6 {
         out.push(CHARS[rng.gen_range(0..CHARS.len())] as char);

@@ -1,5 +1,52 @@
 # 桌面版验证记录
 
+## V0.6.3 发布前检查 · 2026 年 12 月 23 日
+
+- Windows x64 工作区常规测试 200 项通过。新增用例检查本地和不同云端账号的应用锁隔离、错误密码、关闭密码、旧快捷键冲突、显式清空和重新加载。
+- Windows 原生窗口在临时笔记库和独立配置下运行。验证编辑器按键重置计时、手动和空闲锁定、错误密码拒绝解锁、解锁后保留快速记录，另覆盖卡片恢复、中文输入和标签切换。
+- 万篇笔记检索和万条加密同步测试通过。后者覆盖上传中断后续传、锁库接收、解锁后合并和两端内容一致性。
+- 本地 Worker 三项联调通过，覆盖加密同步、账号空间隔离和桌面切换。Windows 保留默认端口时，为每个隔离实例分别设置模拟器的 `PORT` 和测试进程的 `MYNOTE_TEST_PORT`，本轮使用 18806、18813、18814。
+- 格式、全工作区严格 Clippy、Worker 的 wasm32 检查与生产配置预演、5 项打包测试、7 项更新分发测试通过。云端工具的 npm audit 未报告漏洞。
+- 未在 macOS 和 Windows ARM64 真机上做交互验证，未运行需要私有环境的 staging 测试。
+
+## V0.6.2 后的 Rust 依赖复核 · 2026 年 12 月 18 日
+
+以 V0.6.2 的 Cargo.lock 为基线。RustSec 数据库提交 `79da0be5` 包含 1659 条公告。变更前后 `cargo audit` 均未命中已知漏洞，停维提示由 10 项降为 6 项，没有设置忽略规则。停维意味着将来发现问题时可能无法及时获得上游补丁。
+
+| 原依赖与公告 | 路径与处理 |
+| --- | --- |
+| [unsafe-libyaml](https://rustsec.org/advisories/RUSTSEC-2024-0449.html) | 旧 serde_yaml 解析外部 Markdown 头部和待办文件。改用纯 Rust 的 noyalib-serde-yaml 0.0.65，移除旧链。 |
+| [instant](https://rustsec.org/advisories/RUSTSEC-2024-0384.html) | 转到 gpui 和 gpui_platform 0.3.0、gpui-component 和 gpui-kit-assets 1.0.0 后移除。 |
+| [rustls-pemfile](https://rustsec.org/advisories/RUSTSEC-2025-0134.html) | 原界面资源库的其他平台依赖。随界面库升级移除，原 Worker 未使用它。 |
+| [bincode](https://rustsec.org/advisories/RUSTSEC-2025-0141.html) | 删除未生效的 syntect 功能。两个版本的组件在启用 tree-sitter-markdown 时均优先使用 Tree-sitter。 |
+| [chrono](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) | 核心库及桌面端改用 Jiff 1.1.1。仅 worker 0.9.0 仍强制依赖 chrono 0.4.46。待 SDK 迁移后复查。 |
+| [paste](https://rustsec.org/advisories/RUSTSEC-2024-0436.html) | gpui-component 编译时使用的过程宏。跟踪组件上游，保留锁文件校验。 |
+| [ttf-parser](https://rustsec.org/advisories/RUSTSEC-2026-0192.html) | GPUI 和图表字体库仍需解析字体。应用的 Mermaid 渲染加载系统字体。需关注非可信字体来源，跟踪 GPUI 和 fontdb 两条路径。 |
+| [zbus_names](https://rustsec.org/advisories/RUSTSEC-2026-0371.html)、[zvariant](https://rustsec.org/advisories/RUSTSEC-2026-0370.html)、[zvariant_derive](https://rustsec.org/advisories/RUSTSEC-2026-0372.html) | rfd 与 gpui-base 在 Linux 经 ashpd 引入 zbus 5。仅升级其中一条路径仍会保留另一条。待两者迁移到 zbus 6 后复查。 |
+
+用 `cargo tree --locked -p <包> --target <目标> -e normal,build` 核对构建依赖。Windows 和 macOS 的 x64、ARM64 桌面目标各由 6 项降至 2 项，MCP 在 Windows x64 和 macOS ARM64 由 2 项降至 0 项，Worker 的 wasm32-unknown-unknown 目标仍为 1 项。依赖树包含编译工具，不能用来判断最终二进制实际执行了哪些代码。
+
+Windows x64 使用独立配置和临时笔记库。195 项常规测试、3 项本地 Worker 联调、万条加密同步、原生窗口和万篇检索测试通过。格式检查、Clippy 和 Worker 的 wasm32 编译检查通过。新增测试覆盖旧 YAML 扩展字段、特殊字符串和多行标题、毫秒时间戳、旧备份文件名及夏令时边界。未实机运行 macOS、Windows ARM64 或专用线上 staging 测试。
+
+同一台 Windows 电脑交替运行两个发布模式测试程序，万篇笔记检索各测三轮，取各轮指标的中位数。
+
+| 指标 | V0.6.2 | 变更后 |
+| --- | ---: | ---: |
+| 冷建索引 | 2.751 秒 | 2.749 秒 |
+| SQLite 元数据 P95 | 77.02 毫秒 | 72.82 毫秒 |
+| 新关键词正文检索 P50 | 2.70 毫秒 | 2.69 毫秒 |
+| 新关键词正文检索 P95 | 2.95 毫秒 | 3.10 毫秒 |
+| 重复正文检索 P95 | 1.095 毫秒 | 1.097 毫秒 |
+| 单篇读取 P95 | 366 微秒 | 339 微秒 |
+
+万篇工作区首轮单独测试中，新版隐藏窗口切换绘制 P95 为 13.30 毫秒，历史记录为 11.70 毫秒。随后按旧、新、旧、新顺序复测，未重现持续变慢。下表均为隐藏窗口测试的 P95，不能代表所有设备的可见帧率。
+
+| 毫秒 | 旧版第一轮 | 新版第一轮 | 旧版第二轮 | 新版第二轮 |
+| --- | ---: | ---: | ---: | ---: |
+| 首帧 | 903.125 | 912.543 | 917.639 | 900.046 |
+| 切换到绘制前 | 2.113 | 2.051 | 2.114 | 2.066 |
+| 切换含绘制 | 12.013 | 11.930 | 11.935 | 12.019 |
+
 ## V0.6.2 · 2026 年 12 月 18 日
 
 在 Windows x64 上使用临时笔记库和独立配置目录。Rust 工作区 190 项常规测试通过，另行执行 Windows 原生窗口、万篇检索和本地 Worker 集成测试。未连接需要专用账号的线上 staging 环境。

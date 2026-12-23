@@ -13,7 +13,6 @@ use crate::config::{
 use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use chrono::{DateTime, Local, TimeZone, Utc};
 use hmac::{Hmac, Mac};
 use reqwest::Method;
 use reqwest::blocking::Client;
@@ -235,7 +234,7 @@ fn scan<W: Write + std::io::Seek>(
     }
     Ok(BackupManifest {
         version: 2,
-        created_at_ms: Utc::now().timestamp_millis(),
+        created_at_ms: crate::clock::now_ms(),
         file_count,
         note_count,
         total_bytes,
@@ -280,7 +279,7 @@ fn write_archive<W: Write + std::io::Seek>(
         SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
     )?;
     zip.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
-    let stamp = Local::now().format("%Y%m%d-%H%M%S-%9f");
+    let stamp = crate::clock::local_now().strftime("%Y%m%d-%H%M%S-%9f");
     Ok((
         format!("{BACKUP_PREFIX}{stamp}{BACKUP_SUFFIX}"),
         zip.finish()?,
@@ -535,17 +534,13 @@ fn parse_backup_time_from_name(name: &str) -> Option<i64> {
         25 => "%Y%m%d-%H%M%S-%9f",
         _ => return None,
     };
-    let naive = chrono::NaiveDateTime::parse_from_str(stem, fmt).ok()?;
-    if naive.format(fmt).to_string() != stem {
+    let naive = jiff::civil::DateTime::strptime(fmt, stem).ok()?;
+    if naive.strftime(fmt).to_string() != stem {
         return None;
     }
-    Some(
-        Local
-            .from_local_datetime(&naive)
-            .earliest()
-            .map(|dt| dt.timestamp_millis())
-            .unwrap_or_else(|| naive.and_utc().timestamp_millis()),
-    )
+    crate::clock::resolve_local(&jiff::tz::TimeZone::system(), naive)
+        .or_else(|| jiff::tz::TimeZone::UTC.to_timestamp(naive).ok())
+        .map(|ts| ts.as_millisecond())
 }
 
 #[cfg(windows)]
@@ -1071,8 +1066,8 @@ fn parse_webdav_propfind_xml(xml: &str) -> Result<Vec<RemoteBackupItem>> {
             .unwrap_or(0);
         let modified_ms = parse_backup_time_from_name(&name).or_else(|| {
             xml_text(block, "getlastmodified")
-                .and_then(|s| DateTime::parse_from_rfc2822(s.trim()).ok())
-                .map(|dt| dt.timestamp_millis())
+                .and_then(|s| jiff::fmt::rfc2822::parse(s.trim()).ok())
+                .map(|dt| dt.timestamp().as_millisecond())
         });
         items.push(RemoteBackupItem {
             name,
@@ -1230,9 +1225,9 @@ impl S3Provider {
             format!("{}?{}", base_url, canonical_qs)
         };
 
-        let now = Utc::now();
-        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-        let date_stamp = now.format("%Y%m%d").to_string();
+        let now = jiff::Timestamp::now();
+        let amz_date = now.strftime("%Y%m%dT%H%M%SZ").to_string();
+        let date_stamp = now.strftime("%Y%m%d").to_string();
         let payload_hash = hex_encode(&Sha256::digest(&body));
         let region = if self.cfg.region.trim().is_empty() {
             "auto"
@@ -1420,8 +1415,8 @@ fn parse_s3_list_xml(xml: &str, prefix: &str) -> Result<Vec<RemoteBackupItem>> {
             .unwrap_or(0);
         let modified_ms = parse_backup_time_from_name(rel).or_else(|| {
             xml_text(block, "LastModified")
-                .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
-                .map(|dt| dt.timestamp_millis())
+                .and_then(|s| s.trim().parse::<jiff::Timestamp>().ok())
+                .map(|dt| dt.as_millisecond())
         });
         items.push(RemoteBackupItem {
             name: rel.to_string(),
@@ -1796,11 +1791,31 @@ mod tests {
     use super::*;
     use crate::{CreateNoteInput, Vault};
 
+    #[test]
+    fn legacy_and_nanosecond_backup_names_keep_local_time() {
+        let old = parse_backup_time_from_name("mynote-backup-20240229-123456.zip").unwrap();
+        let precise =
+            parse_backup_time_from_name("mynote-backup-20240229-123456-012345678.mnbak").unwrap();
+        assert_eq!(precise, old + 12);
+        let local = crate::clock::local_at(precise).unwrap();
+        assert_eq!(
+            local.strftime("%Y%m%d-%H%M%S-%9f").to_string(),
+            "20240229-123456-012000000"
+        );
+        assert!(parse_backup_time_from_name("mynote-backup-20230229-123456.zip").is_none());
+        assert_eq!(
+            jiff::Timestamp::UNIX_EPOCH
+                .strftime("%Y%m%dT%H%M%SZ")
+                .to_string(),
+            "19700101T000000Z"
+        );
+    }
+
     fn tmp_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
             "mynote_backup_test_{}_{}",
             tag,
-            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            jiff::Timestamp::now().as_nanosecond()
         ));
         fs::create_dir_all(&p).unwrap();
         p

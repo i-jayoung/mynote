@@ -125,7 +125,7 @@ pub(super) struct Guard {
     pub quitting: Option<Instant>,
     pub last_transition_stage: String,
 }
-fn field(
+pub(super) fn field(
     hint: &'static str,
     value: &str,
     secret: bool,
@@ -565,6 +565,14 @@ impl MyNoteApp {
         // Always drain OS session-lock signals so stale macOS notifications cannot lock a
         // vault opened or unlocked later.
         let os_locked = session_locked();
+        #[cfg(target_os = "macos")]
+        let hidden = crate::backend::mac::take_hidden();
+        #[cfg(not(target_os = "macos"))]
+        let hidden = false;
+        if hidden {
+            self.lock_on_tray(window, cx);
+        }
+        self.poll_app_lock(os_locked, window, cx);
         let active = window.is_window_active();
         // Only trigger a catch-up sync on wake-from-sleep or when focusing in non-WS fallback mode;
         // when WebSocket push is connected, do ZERO redundant HTTP syncs on window focus!
@@ -854,6 +862,7 @@ impl MyNoteApp {
                 || gap.as_secs() > 5
                 || (idle > 0 && self.guard.activity.elapsed().as_secs() >= idle as u64 * 60)
                 || os_locked
+                || hidden
             {
                 self.lock_vault(window, cx);
                 return true;

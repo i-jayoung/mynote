@@ -1,7 +1,6 @@
 //! Reusable micro-components, easing curves, and date/time formatting helpers.
 
 use crate::theme as t;
-use chrono::{Local, TimeZone};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Entity, Focusable, InteractiveElement, IntoElement, ParentElement, RenderOnce, Stateful,
@@ -71,15 +70,28 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
+const KBD_SIZE: f32 = 10.5;
+const KBD_PADDING: f32 = 5.;
+
+pub(super) fn kbd_chip_width(window: &Window, text: &str) -> f32 {
+    let run = window.text_style().to_run(text.len());
+    let line = window
+        .text_system()
+        .shape_line(text.to_owned().into(), px(KBD_SIZE), &[run], None);
+    f32::from(line.width).ceil() + 2. * (KBD_PADDING + 1.)
+}
+
 pub fn kbd_chip(text: &str) -> impl IntoElement {
     div()
-        .px(px(5.))
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(KBD_PADDING))
         .py(px(1.))
         .rounded(px(4.))
         .bg(t::bg1())
         .border_1()
         .border_color(t::line2())
-        .text_size(px(10.5))
+        .text_size(px(KBD_SIZE))
         .text_color(t::fg3())
         .child(text.to_string())
 }
@@ -440,24 +452,20 @@ pub fn action_btn(
 }
 
 pub fn fmt_hm(ms: i64) -> String {
-    Local
-        .timestamp_millis_opt(ms)
-        .single()
-        .map(|d| d.format("%H:%M").to_string())
+    mynote_core::clock::local_at(ms)
+        .map(|d| d.strftime("%H:%M").to_string())
         .unwrap_or_default()
 }
 
 pub fn fmt_date(ms: i64) -> String {
-    Local
-        .timestamp_millis_opt(ms)
-        .single()
-        .map(|d| d.format("%Y年%m月%d日 %H:%M").to_string())
+    mynote_core::clock::local_at(ms)
+        .map(|d| d.strftime("%Y年%m月%d日 %H:%M").to_string())
         .unwrap_or_default()
 }
 
 pub fn fmt_rel_time(ms: i64) -> String {
-    let now = chrono::Utc::now().timestamp_millis();
-    let diff = (now - ms).max(0);
+    let now = mynote_core::clock::now_ms();
+    let diff = now.saturating_sub(ms).max(0);
     if diff < 60_000 {
         "刚刚".into()
     } else if diff < 3_600_000 {
@@ -465,10 +473,8 @@ pub fn fmt_rel_time(ms: i64) -> String {
     } else if diff < 86_400_000 {
         format!("今天 {}", fmt_hm(ms))
     } else {
-        Local
-            .timestamp_millis_opt(ms)
-            .single()
-            .map(|d| d.format("%m月%d日").to_string())
+        mynote_core::clock::local_at(ms)
+            .map(|d| d.strftime("%m月%d日").to_string())
             .unwrap_or_default()
     }
 }

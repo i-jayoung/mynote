@@ -1,6 +1,5 @@
 use crate::{Note, NoteSummary, Vault};
 use anyhow::{Result, ensure};
-use chrono::{DateTime, Datelike, Local};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -221,13 +220,12 @@ impl<'a> LinkMap<'a> {
 impl Vault {
     pub fn daily_note(
         &self,
-        day: chrono::NaiveDate,
+        day: jiff::civil::Date,
         append: Option<&str>,
     ) -> Result<(Note, bool, Option<usize>)> {
-        use chrono::TimeZone;
         let _guard = self.write_guard()?;
         let title = day.to_string();
-        let folder = day.format("每日笔记/%Y/%m").to_string();
+        let folder = day.strftime("每日笔记/%Y/%m").to_string();
         let mut custom = None;
         let mut existing = None;
         self.list_with_visitor(&Default::default(), |note| {
@@ -257,15 +255,11 @@ impl Vault {
             }
             return Ok((note, false, None));
         }
-        let now = Local::now();
-        let date = Local
-            .from_local_datetime(&day.and_time(now.time()))
-            .earliest()
-            .or_else(|| {
-                Local
-                    .from_local_datetime(&day.and_hms_opt(12, 0, 0).unwrap())
-                    .earliest()
-            })
+        let zone = jiff::tz::TimeZone::system();
+        let now = zone.to_datetime(jiff::Timestamp::now());
+        let date = [day.to_datetime(now.time()), day.at(12, 0, 0, 0)]
+            .into_iter()
+            .find(|&dt| crate::clock::resolve_local(&zone, dt).is_some())
             .ok_or_else(|| anyhow::anyhow!("本地日期无效"))?;
         let (mut body,cursor)=template(custom.as_deref().unwrap_or("# {{date}} {{weekday}}\n\n## 今日计划\n\n- [ ] {{cursor}}\n\n## 随手记录\n\n## 工作进展\n\n## 今日总结\n\n## 明日计划\n"),&title,date);
         if let Some(text) = append {
@@ -332,17 +326,17 @@ pub fn snippet(body: &str, hit: Range<usize>) -> String {
     body[left..right].replace(['\r', '\n'], " ")
 }
 
-pub fn template(raw: &str, title: &str, now: DateTime<Local>) -> (String, Option<usize>) {
-    let date = now.date_naive();
+pub fn template(raw: &str, title: &str, now: jiff::civil::DateTime) -> (String, Option<usize>) {
+    let date = now.date();
     let weekday =
-        ["一", "二", "三", "四", "五", "六", "日"][now.weekday().num_days_from_monday() as usize];
+        ["一", "二", "三", "四", "五", "六", "日"][now.weekday().to_monday_zero_offset() as usize];
     let replacements = [
         ("date", date.to_string()),
-        ("time", now.format("%H:%M").to_string()),
-        ("datetime", now.format("%Y-%m-%d %H:%M").to_string()),
+        ("time", now.strftime("%H:%M").to_string()),
+        ("datetime", now.strftime("%Y-%m-%d %H:%M").to_string()),
         ("weekday", format!("星期{weekday}")),
-        ("yesterday", date.pred_opt().unwrap_or(date).to_string()),
-        ("tomorrow", date.succ_opt().unwrap_or(date).to_string()),
+        ("yesterday", date.yesterday().unwrap_or(date).to_string()),
+        ("tomorrow", date.tomorrow().unwrap_or(date).to_string()),
         ("title", title.to_owned()),
     ];
     let mut output = String::new();
@@ -462,7 +456,7 @@ mod tests {
             body: Some("{{date}} {{cursor}}{{tomorrow}}".into()),
             ..Default::default()
         })?;
-        let date = chrono::NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+        let date = jiff::civil::Date::new(2024, 2, 29).unwrap();
         let (day, _, cursor) = vault.daily_note(date, None)?;
         assert_eq!(cursor, Some(11));
         assert_eq!(day.body.trim(), "2024-02-29 2024-03-01");
@@ -476,7 +470,11 @@ mod tests {
 
     #[test]
     fn template_does_not_interpret_title_as_code() {
-        let (body, cursor) = template("{{title}} {{cursor}}{{unknown}}", "{{time}}", Local::now());
+        let (body, cursor) = template(
+            "{{title}} {{cursor}}{{unknown}}",
+            "{{time}}",
+            crate::clock::local_now(),
+        );
         assert_eq!(body, "{{time}} {{unknown}}");
         assert_eq!(cursor, Some(9));
     }

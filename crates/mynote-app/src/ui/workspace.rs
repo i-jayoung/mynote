@@ -1,5 +1,4 @@
 use super::state::EditorMode;
-use chrono::{DateTime, Local};
 use mynote_core::Vault;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -46,10 +45,10 @@ pub(super) struct Visit {
 
 impl Visit {
     pub fn group(&self) -> &'static str {
-        let Some(time) = DateTime::from_timestamp_millis(self.time) else {
+        let Some(time) = mynote_core::clock::local_at(self.time) else {
             return "更早";
         };
-        match (Local::now().date_naive() - time.with_timezone(&Local).date_naive()).num_days() {
+        match (mynote_core::clock::local_now().date() - time.date()).get_days() {
             ..=0 => "今天",
             1 => "昨天",
             2..=6 => "最近 7 天",
@@ -101,6 +100,26 @@ impl Workspace {
         }
         self.positions.extend(live.positions);
         self.list_sorts.extend(live.list_sorts);
+        // Older sessions could contain many empty tabs. Keep the selected
+        // home tab (or the first one) without moving the selected note.
+        let mut kept_home = false;
+        let mut index = 0;
+        let active = self.active;
+        let home_active = self.tabs.get(active).is_some_and(|t| t.id.is_none());
+        self.tabs.retain(|tab| {
+            let keep = tab.id.is_some()
+                || if home_active {
+                    index == active
+                } else {
+                    !kept_home
+                };
+            kept_home |= tab.id.is_none();
+            if !keep && index < active {
+                self.active -= 1;
+            }
+            index += 1;
+            keep
+        });
     }
 
     pub fn id(&self) -> Option<&str> {
@@ -146,6 +165,14 @@ impl Workspace {
     }
 
     pub fn home(&mut self) {
+        if let Some(i) = self.tabs.iter().position(|tab| tab.id.is_none()) {
+            self.active = i;
+            return;
+        }
+        self.append_tab();
+    }
+
+    fn append_tab(&mut self) {
         self.active = self.tabs.len();
         self.tabs.push(Tab::default());
     }
@@ -176,7 +203,7 @@ impl Workspace {
             None
         };
         if replace.is_none() {
-            self.home();
+            self.append_tab();
         }
         self.active = replace.unwrap_or(self.active);
         let temporary = !keep;
@@ -261,7 +288,7 @@ impl Workspace {
                     } else {
                         std::mem::take(&mut self.tabs[self.active].forward)
                     };
-                    self.home();
+                    self.append_tab();
                     let target = &mut self.tabs[self.active];
                     if back {
                         target.back = remaining;
@@ -398,6 +425,26 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_reuses_empty_tab_and_preserves_existing_notes() {
+        let mut ws = Workspace::default();
+        ws.open("a", true);
+        ws.home();
+        let key = ws.tabs[1].key.0;
+        ws.active = 0;
+        ws.open("b", true);
+        ws.home();
+        ws.home();
+        assert_eq!(ws.tabs.len(), 3);
+        assert_eq!(ws.tabs[ws.active].key.0, key);
+        assert_eq!(ws.tabs[2].id.as_deref(), Some("b"));
+        ws.append_tab();
+        ws.merge_startup(Workspace::default());
+        assert_eq!(ws.tabs.len(), 3);
+        assert_eq!(ws.active, 2);
+        assert_eq!(ws.id(), None);
+    }
 
     #[test]
     fn startup_preserves_old_tabs_and_selection_before_catalog_completion() {

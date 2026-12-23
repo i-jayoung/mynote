@@ -46,13 +46,8 @@ impl MyNoteApp {
         let prefs = updates.prefs;
         let checked = prefs
             .checked
-            .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
-            .map(|dt| {
-                format!(
-                    "上次检查  {}",
-                    dt.with_timezone(&chrono::Local).format("%m-%d %H:%M")
-                )
-            });
+            .and_then(|s| s.checked_mul(1000).and_then(mynote_core::clock::local_at))
+            .map(|dt| format!("上次检查  {}", dt.strftime("%m-%d %H:%M")));
         let toggle = |id: &'static str,
                       title: &'static str,
                       enabled: bool,

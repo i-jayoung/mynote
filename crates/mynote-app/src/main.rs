@@ -295,32 +295,18 @@ mod tests {
     #[test]
     fn test_encrypt_shortcut_keystroke_parse() {
         let defaults = mynote_core::ShortcutConfig::default();
-        if cfg!(target_os = "macos") {
-            assert_eq!(defaults.quick_capture, "ctrl-alt-q");
-            assert_eq!(defaults.desktop_card, "ctrl-alt-w");
-            assert_eq!(defaults.toggle_window, "ctrl-alt-e");
-            assert_eq!(defaults.encrypt_note, "cmd-shift-s");
-        } else {
-            assert_eq!(defaults.quick_capture, "alt-q");
-            assert_eq!(defaults.desktop_card, "alt-w");
-            assert_eq!(defaults.toggle_window, "alt-e");
-            assert_eq!(defaults.encrypt_note, "ctrl-shift-s");
+        let mut ids = std::collections::HashSet::new();
+        for (spec, _) in crate::backend::hotkeys::bindings(&defaults) {
+            let key = crate::backend::hotkeys::parse_global_hotkey(&spec).unwrap();
+            assert!(ids.insert(key.id()));
         }
-        assert!(crate::backend::hotkeys::parse_global_hotkey(&defaults.quick_capture).is_some());
-        assert!(crate::backend::hotkeys::parse_global_hotkey(&defaults.desktop_card).is_some());
-        assert!(crate::backend::hotkeys::parse_global_hotkey(&defaults.toggle_window).is_some());
-        let spec: &'static str = if cfg!(target_os = "macos") {
-            "cmd-shift-s"
-        } else {
-            "ctrl-shift-s"
-        };
+        assert_eq!(ids.len(), 5);
+        assert!(crate::backend::hotkeys::parse_global_hotkey("n").is_none());
+        let spec = "ctrl-shift-s";
         assert_eq!(defaults.encrypt_note, spec);
         let ks = gpui::Keystroke::parse(spec).expect("valid GPUI keystroke");
-        if cfg!(target_os = "macos") {
-            assert!(ks.modifiers.platform);
-        } else {
-            assert!(ks.modifiers.control);
-        }
+        assert!(ks.modifiers.control);
+        assert!(!ks.modifiers.platform);
         assert!(ks.modifiers.shift);
         assert!(!ks.modifiers.alt);
         assert_eq!(ks.key, "s");

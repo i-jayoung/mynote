@@ -5,6 +5,8 @@ use std::time::Instant;
 
 #[derive(Default)]
 pub(super) struct TabUi {
+    pub sidebar_min_width: f32,
+    pub new_note_badge: String,
     pub passive: bool,
     pub typing: super::typewriter::Follow,
     pub wiki: super::wiki::Links,
@@ -20,7 +22,9 @@ pub(super) struct TabUi {
     pub rail: super::tab_view::Rail,
     pub menu: Option<(Option<usize>, Point<Pixels>)>,
     pub templates: bool,
-    pub calendar: Option<chrono::NaiveDate>,
+    pub calendar: Option<jiff::civil::Date>,
+    // Today's shortcut selects a note without replacing the current list filter.
+    pub today_selection: Option<(jiff::civil::Date, String)>,
     pub knowledge: bool,
     pub knowledge_motion: Option<(Instant, f32)>,
     pub outline_motion: Option<(Instant, f32)>,
@@ -117,7 +121,10 @@ impl MyNoteApp {
 
     pub(super) fn widths(&self) -> [f32; 2] {
         let [sidebar, list] = self.workspace.widths.unwrap_or([232., 304.]);
-        [sidebar.clamp(172., 360.), list.clamp(245., 490.)]
+        [
+            sidebar.clamp(172., 360.).max(self.tab_ui.sidebar_min_width),
+            list.clamp(245., 490.),
+        ]
     }
 
     pub(super) fn divider(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -341,6 +348,7 @@ impl MyNoteApp {
             self.view = "all".into();
             self.passive_select(self.workspace.id().map(String::from), window, cx);
         }
+        self.tab_ui.today_selection = None;
         self.view = "recent".into();
         self.view_switch_seq = self.view_switch_seq.wrapping_add(1);
         self.search_input
@@ -366,8 +374,7 @@ impl MyNoteApp {
             if keep {
                 self.workspace.promote();
             }
-            self.workspace
-                .record(&id, chrono::Utc::now().timestamp_millis());
+            self.workspace.record(&id, mynote_core::clock::now_ms());
             cx.notify();
         }
     }
@@ -468,6 +475,15 @@ impl MyNoteApp {
         }
     }
 
+    pub(super) fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_change(window, cx, Workspace::home);
+        if self.active_note.is_none() && !self.saving {
+            self.tab_ui.reveal = true;
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
     pub(super) fn workspace_key(
         &mut self,
         event: &KeyDownEvent,
@@ -476,31 +492,15 @@ impl MyNoteApp {
     ) -> bool {
         let key = &event.keystroke;
         let mods = key.modifiers;
-        if key.key == "escape" && self.tab_ui.menu.take().is_some() {
-            cx.notify();
-            return true;
-        }
         if !mods.control && !mods.platform && !mods.alt && !key.key.starts_with('f') {
             return false;
         }
-        let chord = format!(
-            "{}{}{}{}{}",
-            if mods.control { "ctrl-" } else { "" },
-            if mods.alt { "alt-" } else { "" },
-            if mods.shift { "shift-" } else { "" },
-            if mods.platform { "cmd-" } else { "" },
-            key.key.to_lowercase()
-        );
-        let Some(command) = ShortcutField::all()
-            .into_iter()
-            .find(|field| self.shortcut_value(*field) == chord)
-            .and_then(|field| {
-                if let ShortcutField::Workspace(index) = field {
-                    Some(index)
-                } else {
-                    None
-                }
-            })
+        let Some(command) = self
+            .config
+            .shortcuts
+            .workspace
+            .iter()
+            .position(|spec| super::state::shortcut_matches(event, spec))
         else {
             return false;
         };
@@ -518,7 +518,7 @@ impl MyNoteApp {
         let len = self.workspace.tabs.len();
         let active = self.workspace.active;
         match command {
-            0 => self.tab_change(window, cx, Workspace::home),
+            0 => self.go_home(window, cx),
             1 if self
                 .workspace
                 .tabs
