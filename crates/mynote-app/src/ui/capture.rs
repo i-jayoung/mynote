@@ -13,7 +13,6 @@ use zeroize::Zeroizing;
 mod attachments;
 mod picker;
 mod save;
-mod selection;
 use super::attachments::{Attachment, with_links};
 use picker::Picker;
 pub(super) use save::Destination;
@@ -25,10 +24,9 @@ pub(super) struct State {
     pub(super) window: Option<AnyWindowHandle>,
     input: Option<Entity<TextareaState>>,
     opening: bool,
-    selecting: bool,
+    #[cfg(all(test, windows))]
     popup: Option<gpui::WeakEntity<Capture>>,
     plan: Option<Rc<RefCell<Plan>>>,
-    notice: Option<&'static str>,
 }
 
 impl State {
@@ -37,12 +35,14 @@ impl State {
             self.draft = Zeroizing::new(input.read(c).value().to_string());
         }
         self.window = None;
-        self.popup = None;
+        #[cfg(all(test, windows))]
+        {
+            self.popup = None;
+        }
     }
 
     pub(super) fn suspend(&mut self, c: &mut App) {
         self.opening = false;
-        self.selecting = false;
         if let Some(handle) = self.window {
             self.stash(c);
             let _ = handle.update(c, |_, w, _| w.remove_window());
@@ -173,6 +173,7 @@ impl MyNoteApp {
                 return popup;
             }
             let weak = popup.downgrade();
+            #[cfg(all(test, windows))]
             let _ = owner.update(c, |a, _| a.capture.popup = Some(weak.clone()));
             w.on_window_should_close(c, move |_, c| {
                 let _ = weak.update(c, |v, c| v.stash(handle, c));
@@ -247,13 +248,9 @@ impl Capture {
     ) -> Self {
         let caret = c.new(|cx| editor::SmoothCaretOverlay::for_textarea(&input, t::bg2(), cx));
         let filter = c.new(|c| InputState::new(w, c).placeholder("输入关键词筛选…"));
-        let (plan, error) = owner
-            .update(c, |a, _| {
-                (
-                    a.capture.plan.clone().unwrap_or_default(),
-                    a.capture.notice.take(),
-                )
-            })
+        let plan = owner
+            .upgrade()
+            .and_then(|a| a.read(c).capture.plan.clone())
             .unwrap_or_default();
         let handle = w.window_handle();
         let popup = c.weak_entity();
@@ -332,7 +329,7 @@ impl Capture {
             owner,
             session,
             caret,
-            error,
+            error: None,
             plan,
             before_todo: None,
             filter,

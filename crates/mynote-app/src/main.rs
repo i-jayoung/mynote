@@ -311,9 +311,9 @@ mod tests {
             let key = crate::backend::hotkeys::parse_global_hotkey(&spec).unwrap();
             assert!(ids.insert(key.id()));
         }
-        assert_eq!(ids.len(), 6);
+        assert_eq!(ids.len(), 5);
         assert!(
-            ids.contains(
+            !ids.contains(
                 &crate::backend::hotkeys::parse_global_hotkey("ctrl-alt-s")
                     .unwrap()
                     .id()

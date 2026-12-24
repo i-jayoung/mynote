@@ -725,7 +725,6 @@ impl MyNoteApp {
                     .await;
 
                 let mut got_capture = false;
-                let mut got_selection = false;
                 let mut got_new = false;
                 let mut got_palette = false;
                 let mut got_desktop_card = false;
@@ -740,7 +739,6 @@ impl MyNoteApp {
                             HotkeySignal::NewNote => got_new = true,
                             HotkeySignal::OpenPalette => got_palette = true,
                             HotkeySignal::QuickCapture => got_capture = true,
-                            HotkeySignal::CaptureSelection => got_selection = true,
                             HotkeySignal::DesktopCard => got_desktop_card = true,
                             HotkeySignal::ToggleWindow => got_toggle = true,
                         }
@@ -798,7 +796,6 @@ impl MyNoteApp {
                             return;
                         }
                         let wake = got_show
-                            || got_selection
                             || got_new
                             || got_palette
                             || got_capture
@@ -878,7 +875,6 @@ impl MyNoteApp {
                             if (got_new
                                 || got_palette
                                 || got_capture
-                                || got_selection
                                 || got_desktop_card
                                 || got_toggle)
                                 && this.recording_shortcut.take().is_some()
@@ -889,8 +885,6 @@ impl MyNoteApp {
                                     this.backend.clone(),
                                     cx,
                                 );
-                            } else if got_selection {
-                                this.capture_selection(window, cx);
                             } else if got_new || got_palette || got_capture {
                                 if got_new || got_palette {
                                     show_current_process_window();
@@ -4179,7 +4173,6 @@ impl MyNoteApp {
         let s = &self.config.shortcuts;
         match field {
             ShortcutField::QuickCapture => &s.quick_capture,
-            ShortcutField::CaptureSelection => &s.capture_selection,
             ShortcutField::DesktopCard => &s.desktop_card,
             ShortcutField::ToggleWindow => &s.toggle_window,
             ShortcutField::NewNote => &s.new_note,
@@ -4306,7 +4299,6 @@ impl MyNoteApp {
         let mut next = prev.clone();
         match field {
             ShortcutField::QuickCapture => next.quick_capture = norm.clone(),
-            ShortcutField::CaptureSelection => next.capture_selection = norm.clone(),
             ShortcutField::DesktopCard => next.desktop_card = norm.clone(),
             ShortcutField::ToggleWindow => next.toggle_window = norm.clone(),
             ShortcutField::NewNote => next.new_note = norm.clone(),

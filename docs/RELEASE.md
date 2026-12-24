@@ -18,7 +18,7 @@
 
 ### 正式发布流程
 
-**V0.6.4 和 V0.6.5 仅发布 Windows x64 和 macOS Apple Silicon。** 这两个标签的构建矩阵与 `scripts/release-targets.json` 对应，包含两份归档、四个独立包和一个 `Desktop` 合集。加上同名校验文件，GitHub Release 共 10 项。更新清单仅列出这四个包。Windows ARM64 与 Intel Mac 仍可从 README 下载 V0.6.3。其他正式版沿用下方默认流程。
+**V0.6.4、V0.6.5 和 V0.6.6 仅发布 Windows x64 和 macOS Apple Silicon。** 这三个标签的构建矩阵与 `scripts/release-targets.json` 对应，包含两份归档、四个独立包和一个 `Desktop` 合集。加上同名校验文件，GitHub Release 共 10 项。更新清单仅列出这四个包。Windows ARM64 与 Intel Mac 仍可从 README 下载 V0.6.3。其他正式版沿用下方默认流程。
 
 1. 更新根目录 `Cargo.toml` 的 `[workspace.package].version`、`Cargo.lock` 及 [CHANGELOG.md](CHANGELOG.md) 中的 `## VX.Y.Z` 小节（UTF-8 纯文本，1 至 2000 字符）。
 2. 运行测试与静态检查，提交并推送到 `origin/main`，确保工作区完全干净。线上 Worker `0.4.4+` 已包含四平台八类包下载白名单；只要文件名规则不变，普通桌面发版无需重新部署 Worker。

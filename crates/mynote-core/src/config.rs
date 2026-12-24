@@ -7,9 +7,6 @@ use std::path::PathBuf;
 fn def_quick_capture() -> String {
     "ctrl-alt-q".into()
 }
-fn def_capture_selection() -> String {
-    "ctrl-alt-s".into()
-}
 fn def_toggle_window() -> String {
     "ctrl-alt-e".into()
 }
@@ -301,8 +298,6 @@ pub struct ShortcutConfig {
     pub keymap_version: u8,
     #[serde(default = "def_quick_capture")]
     pub quick_capture: String,
-    #[serde(default = "def_capture_selection")]
-    pub capture_selection: String,
     #[serde(default = "def_desktop_card")]
     pub desktop_card: String,
     #[serde(default = "def_toggle_window")]
@@ -360,7 +355,6 @@ impl Default for ShortcutConfig {
         Self {
             keymap_version: 1,
             quick_capture: def_quick_capture(),
-            capture_selection: def_capture_selection(),
             desktop_card: def_desktop_card(),
             toggle_window: def_toggle_window(),
             new_note: def_new_note(),
@@ -389,7 +383,6 @@ impl ShortcutConfig {
             }
         };
         fix(&mut self.quick_capture, def_quick_capture);
-        fix(&mut self.capture_selection, def_capture_selection);
         fix(&mut self.desktop_card, def_desktop_card);
         fix(&mut self.toggle_window, def_toggle_window);
         fix(&mut self.new_note, def_new_note);
@@ -410,29 +403,6 @@ impl ShortcutConfig {
         if self.keymap_version == 0 {
             self.migrate_shortcuts();
             self.keymap_version = 1;
-        }
-        // Upgrading must not reassign an existing shortcut to reading external selections.
-        if !self.capture_selection.is_empty()
-            && [
-                &self.quick_capture,
-                &self.desktop_card,
-                &self.toggle_window,
-                &self.new_note,
-                &self.open_palette,
-                &self.cycle_mode,
-                &self.toggle_focus,
-                &self.open_settings,
-                &self.save_now,
-                &self.encrypt_note,
-                &self.lock_app,
-                &self.next_note,
-                &self.prev_note,
-            ]
-            .into_iter()
-            .chain(self.workspace.iter())
-            .any(|key| *key == self.capture_selection)
-        {
-            self.capture_selection.clear();
         }
     }
 
@@ -1007,14 +977,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn selection_capture_never_steals_an_existing_binding() {
-        let mut keys = ShortcutConfig {
-            toggle_window: "Ctrl+Alt+S".into(),
-            ..Default::default()
-        };
+    fn obsolete_selection_binding_is_ignored_without_changing_other_shortcuts() {
+        let mut keys: ShortcutConfig = serde_json::from_value(serde_json::json!({
+            "captureSelection": "Ctrl+Alt+S",
+            "toggleWindow": "Ctrl+Alt+S",
+            "quickCapture": "Ctrl+Alt+M"
+        }))
+        .unwrap();
         keys.normalize_all();
         assert_eq!(keys.toggle_window, "ctrl-alt-s");
-        assert!(keys.capture_selection.is_empty());
+        assert_eq!(keys.quick_capture, "ctrl-alt-m");
+        assert!(
+            serde_json::to_value(keys)
+                .unwrap()
+                .get("captureSelection")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1023,7 +1001,6 @@ mod tests {
             serde_json::from_value(serde_json::json!({"newNote":"Ctrl+Alt+M"})).unwrap();
         shortcuts.normalize_all();
         assert_eq!(shortcuts.new_note, "ctrl-alt-m");
-        assert_eq!(shortcuts.capture_selection, "ctrl-alt-s");
         assert_eq!(shortcuts.workspace, workspace_keys());
         assert_eq!(
             shortcuts
@@ -1123,7 +1100,7 @@ mod tests {
     #[test]
     fn cleared_shortcuts_survive_migration_and_reload() {
         let mut keys: ShortcutConfig = serde_json::from_value(serde_json::json!({
-            "newNote": "", "openPalette": "", "cycleMode": "", "lockApp": "", "captureSelection": ""
+            "newNote": "", "openPalette": "", "cycleMode": "", "lockApp": ""
         }))
         .unwrap();
         keys.workspace[0].clear();
@@ -1133,7 +1110,6 @@ mod tests {
         saved.normalize_all();
         for spec in [
             &saved.new_note,
-            &saved.capture_selection,
             &saved.open_palette,
             &saved.cycle_mode,
             &saved.lock_app,
