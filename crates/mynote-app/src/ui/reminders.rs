@@ -389,7 +389,7 @@ impl MyNoteApp {
         }
         self.open_overlay(ActiveOverlay::Reminders, c)
     }
-    fn persist_alarms(&mut self, c: &mut Context<Self>) {
+    pub(super) fn persist_alarms(&mut self, c: &mut Context<Self>) {
         self.checkpoint_workspace(true, c);
         self.refresh_notifications(c);
     }
@@ -426,7 +426,7 @@ impl MyNoteApp {
         c.notify();
     }
     #[cfg(all(test, windows))]
-    pub(super) fn check_alarm_delivery(&mut self, c: &mut Context<Self>) {
+    pub(super) fn check_alarm_delivery(&mut self, w: &mut Window, c: &mut Context<Self>) {
         self.tab_ui.blocked = true;
         self.save_alarm(c);
         assert!(self.alarms.error.is_some() && self.workspace.reminders.is_empty());
@@ -452,6 +452,11 @@ impl MyNoteApp {
         assert!(self.poll_reminders(false, c));
         self.alarms.last = None;
         assert!(!self.poll_reminders(false, c));
+        let previous = self.workspace.reminders[&id].clone();
+        self.finish_alarm(&id, false, c);
+        assert!(self.workspace.reminders.is_empty());
+        self.undo_last(w, c);
+        assert!(self.workspace.reminders.get(&id) == Some(&previous));
         self.finish_alarm(&id, false, c);
         assert!(self.workspace.reminders.is_empty());
     }
@@ -509,9 +514,54 @@ impl MyNoteApp {
         self.track_change("提醒设置", None);
         self.refresh_notifications(c);
         self.close_overlay(c);
-        self.show_toast("已设置提醒", false, c)
+        self.alarm_undo(key, previous, "已设置提醒", c)
+    }
+    fn alarm_undo(
+        &mut self,
+        id: String,
+        before: Option<Reminder>,
+        message: &str,
+        c: &mut Context<Self>,
+    ) {
+        let after = self.workspace.reminders.get(&id).cloned();
+        if before == after {
+            self.show_toast(message, false, c);
+            return;
+        }
+        self.offer_undo(message, "撤销提醒操作", c, move |a, _, c| {
+            let alarms = &mut a.workspace.reminders;
+            if alarms.get(&id) != after.as_ref()
+                || before.as_ref().is_some_and(|old| {
+                    alarms
+                        .iter()
+                        .any(|(key, r)| key != &id && r.target == old.target)
+                })
+            {
+                a.undo_changed(c);
+                return;
+            }
+            if let Some(old) = before {
+                alarms.insert(id.clone(), old);
+            } else {
+                alarms.remove(&id);
+            }
+            if !a.try_checkpoint_workspace(true, c) {
+                if let Some(saved) = after {
+                    a.workspace.reminders.insert(id, saved);
+                } else {
+                    a.workspace.reminders.remove(&id);
+                }
+                a.show_toast("工作区保存失败，未更改提醒", false, c);
+                return;
+            }
+            a.track_change("提醒设置", None);
+            a.refresh_notifications(c);
+            a.alarms.last = None;
+            a.show_toast("已撤销提醒操作", false, c);
+        });
     }
     fn finish_alarm(&mut self, id: &str, snooze: bool, c: &mut Context<Self>) {
+        let previous = self.workspace.reminders.get(id).cloned();
         if let Some(r) = self.workspace.reminders.get_mut(id) {
             if snooze {
                 r.snooze = Some(now_ms() + 10 * MIN)
@@ -519,7 +569,17 @@ impl MyNoteApp {
                 self.workspace.reminders.remove(id);
             }
         }
-        self.persist_alarms(c)
+        self.persist_alarms(c);
+        self.alarm_undo(
+            id.into(),
+            previous,
+            if snooze {
+                "已推迟提醒"
+            } else {
+                "已处理提醒"
+            },
+            c,
+        )
     }
     fn visit_alarm(&mut self, id: &str, w: &mut Window, c: &mut Context<Self>) {
         let Some(r) = self.workspace.reminders.get(id).cloned() else {
@@ -907,8 +967,9 @@ impl MyNoteApp {
                         .child(
                             action_btn(("alarm-delete", idx), "取消提醒", false).on_click(
                                 c.listener(move |a, _, _, c| {
-                                    a.workspace.reminders.remove(&id);
-                                    a.persist_alarms(c)
+                                    let previous = a.workspace.reminders.remove(&id);
+                                    a.persist_alarms(c);
+                                    a.alarm_undo(id.clone(), previous, "已取消提醒", c)
                                 }),
                             ),
                         ),

@@ -333,14 +333,24 @@ impl MyNoteApp {
                                 .hover(|hover| hover.text_color(t::amber()))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.workspace.paused = !this.workspace.paused;
-                                    this.show_toast(
-                                        if this.workspace.paused {
+                                    let paused = this.workspace.paused;
+                                    this.offer_undo(
+                                        if paused {
                                             "已暂停访问记录"
                                         } else {
                                             "已恢复访问记录"
                                         },
-                                        false,
+                                        "撤销切换",
                                         cx,
+                                        move |a, _, c| {
+                                            if a.workspace.paused != paused {
+                                                a.undo_changed(c);
+                                                return;
+                                            }
+                                            a.workspace.paused = !paused;
+                                            a.checkpoint_workspace(true, c);
+                                            a.show_toast("已恢复访问记录设置", false, c);
+                                        },
                                     );
                                     this.checkpoint_workspace(true, cx);
                                     cx.notify();
@@ -357,9 +367,7 @@ impl MyNoteApp {
                                 .pressable()
                                 .hover(|hover| hover.text_color(t::red()))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.workspace.forget_visits(|_| true);
-                                    this.show_toast("已清空最近访问", false, cx);
-                                    this.checkpoint_workspace(true, cx);
+                                    this.forget_recent(|_| true, "已清空最近访问", cx);
                                     cx.notify();
                                 }))
                                 .child("清空"),
@@ -847,10 +855,11 @@ impl MyNoteApp {
                                                 .hover(|hover| hover.text_color(t::amber()))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    this.workspace
-                                                        .forget_visits(|id| id == remove_id);
-                                                    this.checkpoint_workspace(true, cx);
-                                                    this.show_toast("已从最近访问移除", false, cx);
+                                                    this.forget_recent(
+                                                        |id| id == remove_id,
+                                                        "已从最近访问移除",
+                                                        cx,
+                                                    );
                                                 }))
                                                 .child("移除"),
                                         )

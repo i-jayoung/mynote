@@ -1,9 +1,8 @@
 //! Archive state lives in each note. Animation and undo are local to this window.
 use super::*;
-use std::{path::PathBuf, time::Instant};
+use std::time::Instant;
 
 const EXIT_MS: u64 = 185;
-const UNDO_MS: u64 = 5_000;
 pub(super) struct ArchiveDrag(pub Vec<String>);
 
 #[derive(Clone)]
@@ -18,7 +17,6 @@ pub(super) struct Transition {
     leaving: HashSet<String>,
     entering: HashSet<String>,
     started: Option<Instant>,
-    undo: Option<(PathBuf, Vec<Change>, Instant)>,
 }
 impl Transition {
     pub(super) fn in_motion(&self) -> bool {
@@ -33,18 +31,7 @@ impl Transition {
             ease_out_cubic((start.elapsed().as_secs_f32() * 1000. / EXIT_MS as f32).min(1.))
         })
     }
-    pub(super) fn can_undo(&self, config: &AppConfig) -> bool {
-        !self.undo_remaining(config).is_zero()
-    }
-    pub(super) fn undo_remaining(&self, config: &AppConfig) -> Duration {
-        self.undo
-            .as_ref()
-            .filter(|(root, _, _)| root == &config.vault_path)
-            .map(|(_, _, started)| Duration::from_millis(UNDO_MS).saturating_sub(started.elapsed()))
-            .unwrap_or_default()
-    }
-    pub(super) fn clear_undo(&mut self) {
-        self.undo = None;
+    pub(super) fn clear_entering(&mut self) {
         self.entering.clear();
     }
 }
@@ -73,15 +60,6 @@ impl MyNoteApp {
             .collect();
         self.apply_archive(changes, false, w, c);
     }
-    pub(super) fn undo_archive(&mut self, w: &mut Window, c: &mut Context<Self>) {
-        if self.archive.can_undo(&self.config)
-            && !self.batch_busy
-            && !self.toast_exiting
-            && let Some((_, changes, _)) = self.archive.undo.as_ref()
-        {
-            self.apply_archive(changes.clone(), true, w, c);
-        }
-    }
     fn apply_archive(
         &mut self,
         changes: Vec<Change>,
@@ -102,10 +80,10 @@ impl MyNoteApp {
         let page = self.view.clone();
         let root = self.config.vault_path.clone();
         let backend = self.backend.clone();
-        let owner = backend.clone();
+        let session = self.session.clone();
         let path = root.clone();
         self.batch_busy = true;
-        self.archive.clear_undo();
+        self.archive.clear_entering();
         self.batch = Default::default();
         let motion =
             !c.reduce_motion() && archiving != (page == "archive") && !self.is_trash_view();
@@ -144,10 +122,12 @@ impl MyNoteApp {
                     .await;
             }
             let _ = Self::update_owner(&weak, c, |a, w, c| {
+                if !Arc::ptr_eq(&session, &a.session) {
+                    return;
+                }
                 a.batch_busy = false;
                 a.archive = Default::default();
-                if !Arc::ptr_eq(&owner, &a.backend) || a.config.vault_path != root || a.guard.locked
-                {
+                if a.config.vault_path != root || a.guard.locked {
                     return;
                 }
                 if saved.is_empty() {
@@ -191,7 +171,6 @@ impl MyNoteApp {
                 if saved.len() < count {
                     msg.push_str(&format!("，{} 篇未更改", count - saved.len()));
                 }
-                a.timed_toast(msg, false, if undo { 2700 } else { UNDO_MS }, c);
                 if !c.reduce_motion() && page == a.view && archiving == (page == "archive") {
                     a.archive.entering = saved.iter().map(|s| s.id.clone()).collect();
                 }
@@ -204,7 +183,18 @@ impl MyNoteApp {
                             to: s.from,
                         })
                         .collect();
-                    a.archive.undo = Some((root, inverse, Instant::now()));
+                    a.offer_undo(
+                        msg,
+                        if archiving {
+                            "撤销归档"
+                        } else {
+                            "撤销取消归档"
+                        },
+                        c,
+                        move |a, w, c| a.apply_archive(inverse, true, w, c),
+                    );
+                } else {
+                    a.show_toast(msg, false, c);
                 }
                 c.notify();
             });

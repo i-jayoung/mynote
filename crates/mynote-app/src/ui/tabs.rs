@@ -489,6 +489,46 @@ impl MyNoteApp {
         }
     }
 
+    // Navigation and ordinary typing never produce an operation toast.
+    pub(super) fn edit_tabs(
+        &mut self,
+        w: &mut Window,
+        c: &mut Context<Self>,
+        message: &str,
+        change: impl FnOnce(&mut Workspace),
+    ) {
+        let before = (
+            self.workspace.tabs.clone(),
+            self.workspace.active,
+            self.workspace.closed.clone(),
+        );
+        self.tab_change(w, c, change);
+        let expected = (self.workspace.tabs.clone(), self.workspace.closed.clone());
+        if before.0 == expected.0 && before.2 == expected.1 {
+            return;
+        }
+        self.offer_undo(message, "撤销标签页操作", c, move |a, w, c| {
+            if a.workspace.tabs != expected.0
+                || a.workspace.closed != expected.1
+                || before
+                    .0
+                    .iter()
+                    .filter_map(|t| t.id.as_ref())
+                    .any(|id| !a.notes.iter().any(|n| &n.id == id))
+            {
+                a.undo_changed(c);
+                return;
+            }
+            a.tab_change(w, c, |ws| {
+                ws.tabs = before.0;
+                ws.active = before.1;
+                ws.closed = before.2;
+            });
+            a.tab_ui.reveal = true;
+            a.show_toast("已撤销标签页操作", false, c);
+        });
+    }
+
     pub(super) fn tab_change(
         &mut self,
         window: &mut Window,
@@ -643,17 +683,18 @@ impl MyNoteApp {
             {
                 self.show_toast("请先取消固定标签页", false, cx)
             }
-            1 => self.tab_change(window, cx, |space| space.close(active)),
+            1 => self.edit_tabs(window, cx, "已关闭标签页", |space| {
+                space.close(active)
+            }),
             2 if self.workspace.closed.is_empty() => {
                 self.show_toast("没有可恢复的标签页", false, cx)
             }
             2 => {
-                self.tab_change(window, cx, Workspace::reopen);
-                if self.workspace.tabs.len() > len {
-                    if let Some(id) = self.active_note.as_ref().map(|n| n.id.clone()) {
-                        self.ensure_note_visible_in_list(&id, window, cx);
-                    }
-                    self.show_toast("已重新打开标签页", false, cx);
+                self.edit_tabs(window, cx, "已重新打开标签页", Workspace::reopen);
+                if self.workspace.tabs.len() > len
+                    && let Some(id) = self.active_note.as_ref().map(|n| n.id.clone())
+                {
+                    self.ensure_note_visible_in_list(&id, window, cx);
                 }
             }
             3 | 4 if len > 0 => self.activate_tab(

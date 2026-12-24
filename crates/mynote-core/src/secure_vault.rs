@@ -176,7 +176,10 @@ impl SecureStore {
             .map(|(p, _)| Ok((p.clone(), String::from_utf8(self.read(p)?)?)))
             .collect()
     }
-    pub(crate) fn edit_markdown(&mut self, edit: impl Fn(&str) -> Option<String>) -> Result<usize> {
+    pub(crate) fn edit_markdown(
+        &mut self,
+        mut edit: impl FnMut(&str) -> Option<String>,
+    ) -> Result<usize> {
         let mut next = self.entries.clone();
         let mut count = 0;
         for (path, raw) in self.markdown(false)? {
@@ -555,6 +558,18 @@ impl Vault {
             s.persist(next)
         })
     }
+    pub(crate) fn subtree_versions(&self, path: &Path) -> Result<Vec<(String, Option<String>)>> {
+        let base = self.vpath(path)?;
+        let prefix = format!("{base}/");
+        self.with_store(|s| {
+            Ok(s.entries
+                .iter()
+                .filter(|(key, _)| **key == base || key.starts_with(&prefix))
+                .map(|(key, item)| (key.clone(), item.blob.clone()))
+                .collect())
+        })
+    }
+
     pub(crate) fn virtual_paths(&self) -> Result<Vec<(String, bool)>> {
         self.with_store(|s| {
             Ok(s.entries

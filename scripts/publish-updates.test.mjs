@@ -53,6 +53,7 @@ test("0.6.4 signs both formats for two targets and preserves the previous downlo
   assert.equal(make("0.6.6").packages.size, 4);
   assert.equal(make("0.6.7").packages.size, 4);
   assert.equal(make("0.6.8").packages.size, 4);
+  assert.equal(make("0.7.0").packages.size, 4);
   assert.equal(make("0.6.9").packages.size, 4);
   assert.equal(make("0.6.10").packages.size, 8);
 });

@@ -883,7 +883,23 @@ impl MyNoteApp {
                         .hover(|s| s.text_color(t::amber()))
                         .child("清空历史")
                         .on_click(c.listener(|a, _, w, c| {
-                            a.workspace.searches.clear();
+                            let previous = std::mem::take(&mut a.workspace.searches);
+                            a.offer_undo(
+                                "已清空搜索历史",
+                                "撤销清空",
+                                c,
+                                move |a, w, c| {
+                                    for query in previous {
+                                        if !a.workspace.searches.contains(&query) {
+                                            a.workspace.searches.push(query);
+                                        }
+                                    }
+                                    a.workspace.searches.truncate(12);
+                                    a.checkpoint_workspace(true, c);
+                                    a.reset_finder(w, c);
+                                    a.show_toast("已恢复搜索历史", false, c);
+                                },
+                            );
                             a.finder.history = !a.workspace.smart_searches.is_empty();
                             a.checkpoint_workspace(true, c);
                             a.reset_finder(w, c);
@@ -902,6 +918,7 @@ impl MyNoteApp {
                     .child(if saved { "取消收藏" } else { "收藏" })
                     .on_click(c.listener(move |a, _, w, c| {
                         let saved = &mut a.workspace.smart_searches;
+                        let previous = saved.clone();
                         if saved.contains(&raw) {
                             saved.retain(|s| s != &raw)
                         } else if saved.len() < 12 {
@@ -910,7 +927,28 @@ impl MyNoteApp {
                             a.show_toast("最多收藏 12 项搜索", false, c);
                             return;
                         }
+                        let expected = saved.clone();
+                        let added = expected.len() > previous.len();
                         a.checkpoint_workspace(true, c);
+                        a.offer_undo(
+                            if added {
+                                "已收藏搜索"
+                            } else {
+                                "已取消收藏"
+                            },
+                            "撤销收藏操作",
+                            c,
+                            move |a, w, c| {
+                                if a.workspace.smart_searches != expected {
+                                    a.undo_changed(c);
+                                    return;
+                                }
+                                a.workspace.smart_searches = previous;
+                                a.checkpoint_workspace(true, c);
+                                a.reset_finder(w, c);
+                                a.show_toast("已恢复收藏状态", false, c);
+                            },
+                        );
                         a.reset_finder(w, c)
                     })),
             )

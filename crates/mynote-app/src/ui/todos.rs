@@ -240,9 +240,62 @@ struct Job {
     items: Vec<Delta>,
     notes: Vec<NoteChange>,
     undo: bool,
+    undo_label: &'static str,
+    completing: Vec<(String, Pin)>,
+    restore_links: Option<Box<TaskLinks>>,
     recover: Option<String>,
     keys: Vec<String>,
 }
+// Task identity can move when a Markdown line is removed. Restore only
+// references changed by this write and still matching its result.
+#[derive(Clone)]
+struct TaskLinks {
+    pins: Option<(Vec<Pin>, Vec<Pin>)>,
+    reminders: Vec<(
+        String,
+        super::reminders::Reminder,
+        Option<super::reminders::Reminder>,
+    )>,
+}
+impl TaskLinks {
+    fn restore(self, app: &mut MyNoteApp, out: &Outcome, c: &mut Context<MyNoteApp>) {
+        let saved = |pin: &Pin| match pin {
+            Pin::Item(_) => out.store.is_some(),
+            Pin::Line { id, .. } => out.notes.iter().any(|n| &n.id == id),
+        };
+        if self.pins.is_none() && self.reminders.is_empty() {
+            return;
+        }
+        let ws = &mut app.workspace;
+        if let Some((before, after)) = self.pins
+            && ws.todo.desktop.pins == after
+        {
+            if out.error.is_none() {
+                ws.todo.desktop.pins = before;
+            } else {
+                // Keep failed sources at their post-edit locations.
+                let mut pins = after.into_iter().filter(|p| !saved(p)).collect::<Vec<_>>();
+                for (index, pin) in before.into_iter().enumerate().filter(|(_, p)| saved(p)) {
+                    pins.insert(index.min(pins.len()), pin);
+                }
+                ws.todo.desktop.pins = pins;
+            }
+        }
+        for (key, old, after) in self.reminders {
+            if matches!(&old.target, super::reminders::Target::Task(pin) if saved(pin))
+                && ws.reminders.get(&key) == after.as_ref()
+                && !ws
+                    .reminders
+                    .iter()
+                    .any(|(other, r)| other != &key && r.target == old.target)
+            {
+                ws.reminders.insert(key, old);
+            }
+        }
+        app.persist_alarms(c);
+    }
+}
+
 #[derive(Default)]
 struct Outcome {
     store: Option<TodoStore>,
@@ -339,7 +392,6 @@ pub(super) struct TodoUi {
     form: Form,
     queue: VecDeque<Job>,
     pub busy: bool,
-    undo: Option<(Instant, Job)>,
     pub stamp: Option<(u64, Date, usize, Option<Date>, String, bool)>,
     pub(super) active: bool,
     pub(super) detail: Option<String>,
@@ -728,6 +780,30 @@ impl MyNoteApp {
                 .set_offset(gpui::point(px(0.), px(-(i.saturating_sub(2) as f32 * ROW))));
         }
     }
+    pub(super) fn offer_captured_todos(&mut self, items: Vec<Delta>, c: &mut Context<Self>) {
+        let inverse = Job {
+            keys: items
+                .iter()
+                .filter_map(|(_, item)| item.as_ref().map(|i| i.id.clone()))
+                .collect(),
+            items: items.into_iter().map(|(old, new)| (new, old)).collect(),
+            restore_links: Some(Box::new(TaskLinks {
+                pins: None,
+                reminders: Vec::new(),
+            })),
+            ..Default::default()
+        };
+        self.offer_undo(
+            "已加入今日待办",
+            "撤销新建",
+            c,
+            move |a, w, c| a.enqueue_todos(inverse, w, c),
+        );
+        if let Some(entry) = self.undo.as_mut() {
+            entry.task_change = true;
+        }
+    }
+
     fn enqueue_todos(&mut self, job: Job, w: &mut Window, c: &mut Context<Self>) {
         self.todos.write_generation = self.todos.write_generation.wrapping_add(1);
         let removed: HashSet<_> = job
@@ -772,6 +848,15 @@ impl MyNoteApp {
         let root = self.config.vault_path.clone();
         let keys = std::mem::take(&mut job.keys);
         let recover = job.recover.is_some();
+        let reversing = job.restore_links.is_some();
+        let restore_links = job.restore_links.take();
+        let reversible = job.undo;
+        let completing = std::mem::take(&mut job.completing);
+        let label = if job.undo_label.is_empty() {
+            "撤销待办操作"
+        } else {
+            job.undo_label
+        };
         let retry = job.draft.take();
         let pin_new = job.pin_new.take();
         let pin_epoch = self.todos.card.pin_epoch;
@@ -810,6 +895,8 @@ impl MyNoteApp {
                     error: Some(e.to_string()),
                     ..Default::default()
                 });
+                let before_pins = a.workspace.todo.desktop.pins.clone();
+                let before_alarms = a.workspace.reminders.clone();
                 if out.store.is_some()
                     && a.todos.card.pin_epoch == pin_epoch
                     && let Some(id) = pin_new
@@ -820,7 +907,7 @@ impl MyNoteApp {
                         pins.insert(0, pin)
                     }
                 }
-                if !changes.is_empty() {
+                if !changes.is_empty() && !reversing {
                     let apply_change = |pin: &mut Pin| {
                         if let Some(next) = changes.get(pin) {
                             let saved = match pin {
@@ -844,6 +931,9 @@ impl MyNoteApp {
                 if ok {
                     a.guard.local_change(&a.config, true);
                 }
+                if ok && let Some(links) = restore_links {
+                    links.restore(a, &out, c);
+                }
                 if let Some(store) = out.store
                     && a.todos.queue.is_empty()
                 {
@@ -852,8 +942,7 @@ impl MyNoteApp {
                     a.todos.store = store
                 }
                 if !out.notes.is_empty() {
-                    let updated: HashMap<_, _> =
-                        out.notes.iter().map(|n| (n.id.as_str(), n)).collect();
+                    let updated: HashMap<_, _> = out.notes.iter().map(|n| (n.id.as_str(), n)).collect();
                     for entry in &mut a.notes {
                         if let Some(note) = updated.get(entry.id.as_str()) {
                             *entry = NoteSummary::from(*note);
@@ -882,13 +971,39 @@ impl MyNoteApp {
                     }
                     desktop_card::DesktopCardManager::sync_note(&n.id, c);
                 }
-                if !out.undo.items.is_empty() || !out.undo.notes.is_empty() {
-                    a.todos.undo = Some((Instant::now(), out.undo))
+                let mut inverse = out.undo;
+                if reversible && ok {
+                    // Retire alarms for completed tasks now, so undo can put
+                    // them back even when the next notification poll ran.
+                    let completed: HashSet<_> = completing
+                        .into_iter()
+                        .filter_map(|(key, pin)| (!out.failed.contains(&key)).then_some(pin))
+                        .collect();
+                    a.workspace.reminders.retain(|_,r|!matches!(&r.target,super::reminders::Target::Task(pin) if completed.contains(pin)));
+                    let after = &a.workspace.todo.desktop.pins;
+                    let pins = (&before_pins != after).then(|| (before_pins, after.clone()));
+                    let reminders = before_alarms
+                        .into_iter()
+                        .filter_map(|(id, old)| {
+                            let current = a.workspace.reminders.get(&id);
+                            (current != Some(&old)).then(|| (id, old, current.cloned()))
+                        })
+                        .collect();
+                    let links = TaskLinks { pins, reminders };
+                    if links.pins.is_some() || !links.reminders.is_empty() {
+                        a.persist_alarms(c);
+                    }
+                    inverse.restore_links = Some(Box::new(links));
+                    inverse.keys = keys
+                        .iter()
+                        .filter(|key| !out.failed.contains(key))
+                        .cloned()
+                        .collect();
                 }
                 if recover {
                     a.todos.reload = true
                 }
-                if let Some(error) = out.error {
+                let message = if let Some(error) = out.error {
                     if let Some((mut rows, mut values, date)) = retry {
                         // A standalone copy is written atomically under fresh IDs.
                         // If every write failed, keep the entire original draft.
@@ -911,25 +1026,27 @@ impl MyNoteApp {
                         a.batch.view = a.view.clone();
                         a.batch.ids = out.failed.iter().cloned().collect()
                     }
-                    a.show_toast(
-                        format!(
-                            "成功 {} 项，失败 {} 项 · {error}",
-                            keys.len().saturating_sub(out.failed.len()),
-                            out.failed.len().max(1)
-                        ),
-                        false,
-                        c,
+                    format!(
+                        "成功 {} 项，失败 {} 项 · {error}",
+                        keys.len().saturating_sub(out.failed.len()),
+                        out.failed.len().max(1)
                     )
-                } else if a.todos.undo.is_none() {
-                    a.show_toast(
-                        if keys.len() > 1 {
-                            format!("已更新 {} 项", keys.len())
-                        } else {
-                            "待办已保存".to_owned()
-                        },
-                        false,
-                        c,
-                    )
+                } else if reversing {
+                    "已撤销待办操作".into()
+                } else if keys.len() > 1 {
+                    format!("已更新 {} 项待办", keys.len())
+                } else {
+                    "待办已更新".into()
+                };
+                if !inverse.items.is_empty() || !inverse.notes.is_empty() {
+                    a.offer_undo(message, label, c, move |a, w, c| {
+                        a.enqueue_todos(inverse, w, c)
+                    });
+                    if let Some(entry) = a.undo.as_mut() {
+                        entry.task_change = true;
+                    }
+                } else {
+                    a.show_toast(message, false, c);
                 }
                 a.todos.stamp = None;
                 a.next_todo(w, c);
@@ -1006,11 +1123,8 @@ impl MyNoteApp {
         if t.jump.as_ref().is_some_and(|(key, _, _)| key == id) {
             t.jump = None;
         }
-        if t.undo
-            .as_ref()
-            .is_some_and(|(_, job)| job.notes.iter().any(|n| n.base.id == id))
-        {
-            t.undo = None;
+        if self.undo.as_ref().is_some_and(|u| u.task_change) {
+            self.undo = None;
         }
         if t.form.rows.iter().any(refers) {
             t.form = Form::default();
@@ -1174,7 +1288,23 @@ impl MyNoteApp {
         let deleting = label == "删除";
         let editing = label == "编辑";
         let mut job = Job {
-            undo: deleting,
+            undo: true,
+            completing: if label == "完成" {
+                rows.iter()
+                    .filter(|r| !r.done)
+                    .map(|r| (r.key.clone(), r.pin()))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            undo_label: match label {
+                "删除" => "撤销删除",
+                "编辑" if rows.is_empty() => "撤销新建",
+                "编辑" => "撤销编辑",
+                "完成" => "撤销完成",
+                "取消完成" => "撤销取消完成",
+                _ => "撤销改期",
+            },
             draft: editing.then(|| (rows.clone(), values.clone(), date.unwrap_or_else(today))),
             ..Default::default()
         };
@@ -1379,15 +1509,6 @@ impl MyNoteApp {
             c.notify()
         }
         if self.todos.stamp.as_ref().is_some_and(|s| s.1 != today()) {
-            c.notify()
-        }
-        if self
-            .todos
-            .undo
-            .as_ref()
-            .is_some_and(|(t, _)| t.elapsed().as_secs() >= 6)
-        {
-            self.todos.undo = None;
             c.notify()
         }
         if let Some((pos, start, seq)) = self.todos.highlight {
@@ -2184,38 +2305,6 @@ impl MyNoteApp {
                 .into_any_element(),
         )
     }
-    pub(super) fn todo_notice(&self, c: &mut Context<Self>) -> Option<AnyElement> {
-        self.todos.undo.as_ref()?;
-        Some(
-            h_flex()
-                .absolute()
-                .bottom(px(32.))
-                .left(px(self.widths()[0] + 24.))
-                .gap(px(14.))
-                .items_center()
-                .px(px(14.))
-                .py(px(8.))
-                .rounded(px(8.))
-                .shadow_lg()
-                .bg(t::bg3())
-                .text_size(px(12.))
-                .text_color(t::fg())
-                .child("待办已更新")
-                .child(
-                    action_btn("undo-todo", "撤销", false).on_click(c.listener(|a, _, w, c| {
-                        if a.saving || a.save_inflight.is_some() {
-                            a.show_toast("笔记仍在保存，请稍后再试", false, c);
-                            return;
-                        }
-                        if let Some((_, job)) = a.todos.undo.take() {
-                            a.enqueue_todos(job, w, c)
-                        }
-                    })),
-                )
-                .into_any_element(),
-        )
-    }
-
     fn todo_calendar(&self, c: &mut Context<Self>) -> impl IntoElement + use<> {
         fn day_key(date: Date) -> usize {
             (date.year() + 9999) as usize * 366 + date.day_of_year() as usize
@@ -2756,8 +2845,8 @@ impl MyNoteApp {
             }
             10 => {
                 assert!(self.todos.rows.is_empty());
-                let (_, job) = self.todos.undo.take().unwrap();
-                self.enqueue_todos(job, w, c)
+                assert!(self.undo_label().is_some());
+                self.undo_last(w, c)
             }
             11 => {
                 assert_eq!(self.todos.rows.len(), 1);
@@ -2859,8 +2948,8 @@ impl MyNoteApp {
             }
             22 => {
                 assert!(self.notes.iter().any(|n| n.ignore_tasks));
-                let (_, job) = self.todos.undo.take().unwrap();
-                self.enqueue_todos(job, w, c)
+                assert!(self.undo_label().is_some());
+                self.undo_last(w, c)
             }
             23 => {
                 assert!(self.notes.iter().all(|n| !n.ignore_tasks));
@@ -2870,7 +2959,7 @@ impl MyNoteApp {
                     assert_ne!(home, self.workspace.active);
                     self.tab_change(w, c, |space| space.close(home));
                 }
-                assert!(self.todos.undo.is_none());
+                assert!(self.undo.is_none());
                 self.view = "all".into();
                 self.set_filter(0, c)
             }

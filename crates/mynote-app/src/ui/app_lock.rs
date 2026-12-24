@@ -310,6 +310,9 @@ impl MyNoteApp {
         }
         let clock = cx.global_mut::<Activity>();
         clock.locked = true;
+        self.undo = None;
+        self.toast = None;
+        self.toast_task = None;
         self.app_lock.lock_seq = self.app_lock.lock_seq.wrapping_add(1);
         clock.requested = false;
         self.app_lock.previous_focus = window.focused(cx);

@@ -546,7 +546,11 @@ impl MyNoteApp {
         self.refresh_job = None;
         self.todos = Default::default();
         self.archive = Default::default();
+        self.undo = None;
+        self.toast_task = None;
+        self.toast = None;
         self.batch = Default::default();
+        self.batch_busy = false;
         self.cascade = Default::default();
         self.context_menu = None;
         self.closing_context_menu = None;

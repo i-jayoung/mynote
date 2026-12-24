@@ -232,7 +232,9 @@ impl MyNoteApp {
                         MouseButton::Middle,
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.tab_change(window, cx, |space| space.close(index));
+                            this.edit_tabs(window, cx, "已关闭标签页", |space| {
+                                space.close(index)
+                            });
                         }),
                     )
                     .on_mouse_down(
@@ -299,7 +301,12 @@ impl MyNoteApp {
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             cx.stop_propagation();
-                                            this.tab_change(window, cx, |space| space.close(index));
+                                            this.edit_tabs(
+                                                window,
+                                                cx,
+                                                "已关闭标签页",
+                                                |space| space.close(index),
+                                            );
                                         }))
                                         .child(Icon::new(Symbol::X).size(px(13.))),
                                 )
@@ -596,8 +603,14 @@ impl MyNoteApp {
                         if action == 0 && this.workspace.active == index {
                             this.tab_ui.reveal = true;
                         }
-                        let before = this.workspace.tabs.len();
-                        this.tab_change(window, cx, |space| match action {
+                        let message = match action {
+                            0 if pinned => "已取消固定标签页",
+                            0 => "已固定标签页",
+                            1 => "已保留标签页",
+                            9 => "已重新打开标签页",
+                            _ => "已关闭标签页",
+                        };
+                        this.edit_tabs(window, cx, message, |space| match action {
                             0 => space.pin(index),
                             1 => {
                                 if let Some(tab) = space.tabs.get_mut(index) {
@@ -618,31 +631,6 @@ impl MyNoteApp {
                             9 => space.reopen(),
                             _ => (),
                         });
-                        if this.saving {
-                            return;
-                        }
-                        match action {
-                            0 => this.show_toast(
-                                if pinned {
-                                    "已取消固定标签页"
-                                } else {
-                                    "已固定标签页"
-                                },
-                                false,
-                                cx,
-                            ),
-                            1 => this.show_toast("已保留标签页", false, cx),
-                            6..=8 => {
-                                let n = before.saturating_sub(this.workspace.tabs.len());
-                                if n > 0 {
-                                    this.show_toast(format!("已关闭 {n} 个标签页"), false, cx);
-                                }
-                            }
-                            9 if this.workspace.tabs.len() > before => {
-                                this.show_toast("已重新打开标签页", false, cx)
-                            }
-                            _ => (),
-                        }
                     },
                 )));
             }
@@ -736,6 +724,9 @@ impl MyNoteApp {
         // Make a newly created day visible immediately, even during the startup scan.
         if written || (self.catalog_job.is_some() && self.search.cached(&note.id).is_none()) {
             self.update_catalog_note(&note);
+        }
+        if written {
+            self.offer_creation(&note, "已新建每日笔记", cx);
         }
         let daily_id = note.id.clone();
         self.select_note(Some(note.id), window, cx);

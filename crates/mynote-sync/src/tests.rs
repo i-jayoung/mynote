@@ -616,6 +616,37 @@ fn archive_sync_preserves_concurrent_edits_and_isolates_plain_vault() -> Result<
         }
         assert_eq!(local.get_note(&independent.id)?.archived_at, None);
     }
+    // One device pins and later undoes; the other edits between the two.
+    let original = a.read().unwrap().get_note(&note.id)?;
+    let pinned = a.read().unwrap().update_note(
+        &note.id,
+        mynote_core::UpdateNoteInput {
+            pinned: Some(true),
+            ..Default::default()
+        },
+    )?;
+    let inverse = mynote_core::vault::UndoNote::metadata(&original, &pinned).unwrap();
+    x.run(&a, &p, &cloud, false)?;
+    y.run(&b, &q, &cloud, false)?;
+    assert!(b.read().unwrap().get_note(&note.id)?.pinned);
+    b.read().unwrap().update_note(
+        &note.id,
+        mynote_core::UpdateNoteInput {
+            append: Some("远端修改".into()),
+            ..Default::default()
+        },
+    )?;
+    y.run(&b, &q, &cloud, false)?;
+    x.run(&a, &p, &cloud, false)?;
+    a.read().unwrap().undo_notes(vec![inverse])?;
+    x.run(&a, &p, &cloud, false)?;
+    y.run(&b, &q, &cloud, false)?;
+    for v in [&a, &b] {
+        let current = v.read().unwrap().get_note(&note.id)?;
+        assert!(!current.pinned && current.body.ends_with("远端修改"));
+    }
+    let local_copy = local.get_note(&independent.id)?;
+    assert!(!local_copy.pinned && local_copy.body == "初稿");
     Ok(())
 }
 

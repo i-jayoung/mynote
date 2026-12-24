@@ -11,6 +11,9 @@ use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 use walkdir::WalkDir;
 
+mod undo;
+pub use undo::{RemovalGuard, UndoNote};
+
 pub const DEFAULT_FOLDER: &str = "默认文件夹";
 pub const LEGACY_DEFAULT_FOLDER: &str = "收件箱";
 
@@ -1002,20 +1005,24 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         let _guard = self.write_guard()?;
         let note = self.get_note(id)?;
         anyhow::ensure!(!exact_id || note.id == id, "笔记身份已更改");
+        self.trash_locked(&note)?;
+        Ok(note)
+    }
+
+    fn trash_locked(&self, note: &Note) -> Result<PathBuf> {
         anyhow::ensure!(!note.encrypted, "请先取消笔记加密再删除");
         let path = PathBuf::from(&note.file_path);
-        if self.exists(&path)? {
-            let trash_dir = if note.folder.is_empty() {
-                self.root.join(".trash")
-            } else {
-                self.root.join(".trash").join(&note.folder)
-            };
-            self.mkdir(&trash_dir)?;
-            let dst = self.unique_md_path(&trash_dir, &note.title)?;
-            self.move_or_drop(&path, Some(&dst))?;
-            self.forget_path(&note.id);
-        }
-        Ok(note)
+        anyhow::ensure!(self.exists(&path)?, "笔记已移除");
+        let trash_dir = if note.folder.is_empty() {
+            self.root.join(".trash")
+        } else {
+            self.root.join(".trash").join(&note.folder)
+        };
+        self.mkdir(&trash_dir)?;
+        let dst = self.unique_md_path(&trash_dir, &note.title)?;
+        self.move_or_drop(&path, Some(&dst))?;
+        self.forget_path(&note.id);
+        Ok(dst)
     }
 
     pub fn list_trash(&self) -> Result<Vec<NoteSummary>> {
@@ -1037,7 +1044,10 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
 
     pub fn restore_note(&self, id: &str) -> Result<Note> {
         let _guard = self.write_guard()?;
-        let mut note = self.get_trash_note(id)?;
+        self.restore_locked(self.get_trash_note(id)?)
+    }
+
+    fn restore_locked(&self, mut note: Note) -> Result<Note> {
         let src = PathBuf::from(&note.file_path);
         let target_dir = if note.folder.is_empty() {
             self.root.clone()
@@ -1055,7 +1065,12 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
     }
 
     pub fn purge_note(&self, id: &str) -> Result<Note> {
+        self.purge_note_checked(id, None)
+    }
+
+    pub fn purge_note_checked(&self, id: &str, expected: Option<&RemovalGuard>) -> Result<Note> {
         let _guard = self.write_guard()?;
+        self.verify_removal(None, expected)?;
         let note = self.get_trash_note(id)?;
         anyhow::ensure!(!note.encrypted, "请先恢复笔记并取消加密再删除");
         let path = PathBuf::from(&note.file_path);
@@ -1066,7 +1081,12 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
     }
 
     pub fn empty_trash(&self) -> Result<usize> {
+        self.empty_trash_checked(None)
+    }
+
+    pub fn empty_trash_checked(&self, expected: Option<&RemovalGuard>) -> Result<usize> {
         let _guard = self.write_guard()?;
+        self.verify_removal(None, expected)?;
         let count = if self.secure() {
             let notes = self.virtual_notes(true)?;
             anyhow::ensure!(
@@ -1324,7 +1344,16 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
     }
 
     pub fn delete_folder(&self, folder_path: &str) -> Result<()> {
+        self.delete_folder_checked(folder_path, None)
+    }
+
+    pub fn delete_folder_checked(
+        &self,
+        folder_path: &str,
+        expected: Option<&RemovalGuard>,
+    ) -> Result<()> {
         let _guard = self.write_guard()?;
+        self.verify_removal(Some(folder_path), expected)?;
         let norm = normalize_folder(folder_path);
         if norm.is_empty() {
             return Err(anyhow!("Cannot delete vault root"));
@@ -1423,6 +1452,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             return Err(anyhow!("Tag name cannot be empty"));
         }
         self.rewrite_tag(old_clean, Some(new_clean))
+            .map(|changes| changes.len())
     }
 
     pub fn delete_tag(&self, tag: &str) -> Result<usize> {
@@ -1430,19 +1460,26 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         if clean.is_empty() {
             return Ok(0);
         }
-        self.rewrite_tag(clean, None)
+        self.rewrite_tag(clean, None).map(|changes| changes.len())
     }
 
-    fn rewrite_tag(&self, old: &str, replacement: Option<&str>) -> Result<usize> {
+    pub fn rewrite_tag(&self, old: &str, replacement: Option<&str>) -> Result<Vec<UndoNote>> {
+        let mut changes = Vec::new();
         let _guard = self.write_guard()?;
-        let old = old.to_lowercase();
+        let old = old.trim().trim_start_matches('#').to_lowercase();
+        let replacement = replacement.map(|tag| tag.trim().trim_start_matches('#'));
+        anyhow::ensure!(
+            !old.is_empty() && replacement.is_none_or(|s| !s.is_empty()),
+            "标签不能为空"
+        );
         let updated = ms_to_iso(crate::clock::now_ms());
-        let edit = |raw: &str| -> Option<String> {
+        let mut edit = |raw: &str| -> Option<String> {
             let (fm, body) = parse_markdown(raw);
             let mut fm = fm?;
             if !fm.tags.iter().any(|tag| tag.to_lowercase() == old) {
                 return None;
             }
+            let before = fm.tags.clone();
             fm.tags = clean_tags(
                 fm.tags
                     .into_iter()
@@ -1455,6 +1492,10 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
                     })
                     .collect(),
             );
+            if before == fm.tags {
+                return None;
+            }
+            changes.push(UndoNote::tags(fm.id.clone(), before, fm.tags.clone()));
             fm.updated = updated.clone();
             Some(crate::frontmatter::merge_fields(
                 raw,
@@ -1462,18 +1503,18 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             ))
         };
         if self.secure() {
-            return self.with_store(|s| s.edit_markdown(edit));
+            self.with_store(|s| s.edit_markdown(edit))?;
+            return Ok(changes);
         }
         // Walk once and edit by path. An ID lookup per note would rescan the entire
         // vault, and duplicate IDs in externally copied files could target the wrong file.
-        let mut count = 0;
         for path in self.markdown_paths() {
             if let Some(new) = edit(&fs::read_to_string(&path)?) {
+                anyhow::ensure!(new.len() as u64 <= MAX_NOTE_FILE_BYTES, "笔记过大");
                 self.write_file(&path, new.as_bytes())?;
-                count += 1;
             }
         }
-        Ok(count)
+        Ok(changes)
     }
 
     pub fn list_assets(&self) -> Result<Vec<String>> {

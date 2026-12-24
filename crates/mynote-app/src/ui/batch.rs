@@ -1,5 +1,6 @@
 use super::*;
 use gpui::StatefulInteractiveElement;
+use mynote_core::vault::UndoNote;
 use std::collections::BTreeSet;
 
 #[derive(Default)]
@@ -21,6 +22,25 @@ pub(super) enum Action {
     Restore,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Effect {
+    Delete,
+    Restore,
+    Metadata,
+}
+impl Action {
+    fn description(self) -> (&'static str, &'static str, Effect) {
+        match self {
+            Self::Delete => ("移至回收站", "撤销删除", Effect::Delete),
+            Self::Restore => ("恢复", "撤销恢复", Effect::Restore),
+            Self::Pin => ("置顶", "撤销置顶", Effect::Metadata),
+            Self::Unpin => ("取消置顶", "撤销取消置顶", Effect::Metadata),
+            Self::Move => ("移动", "撤销移动", Effect::Metadata),
+            Self::Untag => ("移除标签", "撤销移除标签", Effect::Metadata),
+            Self::Tag => ("添加标签", "撤销添加标签", Effect::Metadata),
+        }
+    }
+}
 impl MyNoteApp {
     pub(super) fn select_batch(&mut self, id: String, range: bool, cx: &mut Context<Self>) {
         self.batch.enabled = true;
@@ -100,79 +120,152 @@ impl MyNoteApp {
             return;
         }
         self.close_overlay(cx);
-        let mut completed = Vec::new();
+        let (verb, label, effect) = action.description();
         let count = ids.len();
+        self.run_note_ops(
+            effect,
+            count,
+            Some((verb, label)),
+            window,
+            cx,
+            move |vault| {
+                if matches!(action, Action::Restore) {
+                    let receipts = vault.restore_many_with_undo(&ids).unwrap_or_default();
+                    return (
+                        receipts.iter().map(|r| r.id().to_owned()).collect(),
+                        receipts,
+                    );
+                }
+                let mut completed = Vec::new();
+                let mut receipts = Vec::new();
+                for id in ids {
+                    let result = match action {
+                        Action::Delete => vault.recycle_with_undo(&id, false).map(Some),
+                        _ => {
+                            let Ok(note) = vault.get_note(&id) else {
+                                continue;
+                            };
+                            if note.id != id {
+                                continue;
+                            }
+                            let mut input = UpdateNoteInput::default();
+                            match action {
+                                Action::Untag => {
+                                    input.tags = Some(
+                                        note.tags.iter().filter(|s| **s != tag).cloned().collect(),
+                                    )
+                                }
+                                Action::Move => input.folder = Some(value.clone()),
+                                Action::Tag => {
+                                    let mut tags = note.tags.clone();
+                                    if !tags.contains(&value) {
+                                        tags.push(value.clone());
+                                    }
+                                    input.tags = Some(tags);
+                                }
+                                Action::Pin | Action::Unpin => {
+                                    input.pinned = Some(matches!(action, Action::Pin))
+                                }
+                                _ => unreachable!(),
+                            }
+                            if input.pinned == Some(note.pinned)
+                                || input.tags.as_ref() == Some(&note.tags)
+                                || input.folder.as_ref() == Some(&note.folder)
+                            {
+                                continue;
+                            }
+                            vault
+                                .update_from(&id, input, Some(&note), "批量操作")
+                                .map(|updated| UndoNote::metadata(&note, &updated))
+                        }
+                    };
+                    if let Ok(Some(receipt)) = result {
+                        completed.push(id);
+                        receipts.push(receipt);
+                    }
+                }
+                (completed, receipts)
+            },
+        );
+    }
+
+    pub(super) fn offer_note_undo(
+        &mut self,
+        message: impl Into<String>,
+        changes: Vec<UndoNote>,
+        c: &mut Context<Self>,
+    ) {
+        let Some(first) = changes.first() else {
+            self.show_toast(message, false, c);
+            return;
+        };
+        let label = first.label();
+        self.offer_undo(message, label, c, move |a, w, c| {
+            a.reverse_notes(changes, Effect::Metadata, w, c)
+        });
+    }
+
+    pub(super) fn offer_creation(&mut self, note: &Note, message: &str, c: &mut Context<Self>) {
+        let change = UndoNote::created(note);
+        self.offer_undo(message, "撤销新建", c, move |a, w, c| {
+            a.reverse_notes(vec![change], Effect::Delete, w, c)
+        });
+    }
+
+    fn reverse_notes(
+        &mut self,
+        changes: Vec<UndoNote>,
+        effect: Effect,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        self.run_note_ops(effect, changes.len(), None, w, c, move |vault| {
+            let done = vault.undo_notes(changes).unwrap_or_default();
+            (done, Vec::new())
+        });
+    }
+
+    fn run_note_ops(
+        &mut self,
+        effect: Effect,
+        count: usize,
+        operation: Option<(&'static str, &'static str)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&mynote_core::Vault) -> (Vec<String>, Vec<UndoNote>) + Send + 'static,
+    ) {
         self.backend.mark_internal_write();
         self.batch_busy = true;
         let root = self.config.vault_path.clone();
         let backend = self.backend.clone();
-        let backend_check = backend.clone();
+        let session = self.session.clone();
         let page = self.view.clone();
         cx.spawn_in(window, async move |weak, cx| {
-            let completed = cx
+            let (completed, receipts) = cx
                 .background_executor()
                 .spawn(async move {
                     let Ok(vault) = backend.vault.read() else {
-                        return completed;
+                        return Default::default();
                     };
                     if vault.locked() || vault.root() != root {
-                        return completed;
+                        return Default::default();
                     }
-                    for id in ids {
-                        let result = match action {
-                            Action::Restore => vault.restore_note(&id),
-                            Action::Delete => vault.delete_checked(&id, true),
-                            _ => {
-                                let Ok(note) = vault.get_note(&id) else {
-                                    continue;
-                                };
-                                if note.id != id {
-                                    continue;
-                                }
-                                let mut input = UpdateNoteInput::default();
-                                match action {
-                                    Action::Untag => {
-                                        input.tags = Some(
-                                            note.tags
-                                                .iter()
-                                                .filter(|s| **s != tag)
-                                                .cloned()
-                                                .collect(),
-                                        )
-                                    }
-                                    Action::Move => input.folder = Some(value.clone()),
-                                    Action::Tag => {
-                                        let mut tags = note.tags.clone();
-                                        if !tags.contains(&value) {
-                                            tags.push(value.clone());
-                                        }
-                                        input.tags = Some(tags);
-                                    }
-                                    Action::Pin | Action::Unpin => {
-                                        input.pinned = Some(matches!(action, Action::Pin))
-                                    }
-                                    _ => unreachable!(),
-                                }
-                                vault.update_from(&id, input, Some(&note), "批量操作")
-                            }
-                        };
-                        if result.is_ok() {
-                            completed.push(id);
-                        }
-                    }
-                    completed
+                    work(&vault)
                 })
                 .await;
             let _ = Self::update_owner(&weak, cx, |this, window, cx| {
+                if !Arc::ptr_eq(&this.session, &session) {
+                    return;
+                }
                 this.batch_busy = false;
-                if this.guard.locked || !Arc::ptr_eq(&this.backend, &backend_check) {
+                if this.guard.locked {
                     return;
                 }
                 for id in &completed {
                     if this.view == page {
                         this.batch.ids.remove(id);
                     }
-                    if matches!(action, Action::Delete) {
+                    if effect == Effect::Delete {
                         this.backend.remove_unlocked_password(id);
                     }
                     desktop_card::DesktopCardManager::sync_note(id, cx);
@@ -181,9 +274,9 @@ impl MyNoteApp {
                     this.batch = Default::default()
                 }
                 if !completed.is_empty() {
-                    if matches!(action, Action::Restore | Action::Delete) {
+                    if effect != Effect::Metadata {
                         let ids: HashSet<_> = completed.iter().map(String::as_str).collect();
-                        let restoring = matches!(action, Action::Restore);
+                        let restoring = effect == Effect::Restore;
                         if restoring {
                             this.trash_notes.retain(|n| !ids.contains(n.id.as_str()))
                         } else {
@@ -216,15 +309,37 @@ impl MyNoteApp {
                     this.guard.local_change(&this.config, true);
                     this.refresh_vault_async(true, window, cx);
                 }
-                this.show_toast(
-                    format!(
-                        "已完成 {} 篇，未完成 {} 篇",
-                        completed.len(),
-                        count - completed.len()
-                    ),
-                    false,
-                    cx,
-                );
+                let done = completed.len();
+                if done == 0 {
+                    this.show_toast(
+                        if operation.is_some() {
+                            "未更改笔记，请检查笔记状态"
+                        } else {
+                            "未能撤销，笔记或原位置已发生变化"
+                        },
+                        false,
+                        cx,
+                    );
+                    this.refresh_vault_async(true, window, cx);
+                } else {
+                    let verb = operation.map_or("撤销", |op| op.0);
+                    let mut msg = format!("已{verb} {done} 篇笔记");
+                    if done < count {
+                        msg.push_str(&format!("，{} 篇未更改", count - done));
+                    }
+                    if let Some((_, label)) = operation {
+                        let inverse = match effect {
+                            Effect::Delete => Effect::Restore,
+                            Effect::Restore => Effect::Delete,
+                            Effect::Metadata => Effect::Metadata,
+                        };
+                        this.offer_undo(msg, label, cx, move |a, w, c| {
+                            a.reverse_notes(receipts, inverse, w, c)
+                        });
+                    } else {
+                        this.show_toast(msg, false, cx)
+                    }
+                }
                 cx.notify();
             });
         })
@@ -442,9 +557,9 @@ impl MyNoteApp {
                                         c,
                                     );
                                 } else if label == "移除记录" {
-                                    a.workspace.forget_visits(|id| a.batch.ids.contains(id));
+                                    let ids = std::mem::take(&mut a.batch.ids);
                                     a.batch = Default::default();
-                                    a.checkpoint_workspace(true, c);
+                                    a.forget_recent(|id| ids.contains(id), "已移除选中记录", c);
                                     c.notify()
                                 } else {
                                     let action = match label {

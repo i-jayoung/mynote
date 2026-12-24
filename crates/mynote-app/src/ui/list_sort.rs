@@ -139,13 +139,41 @@ impl MyNoteApp {
     }
     fn choose_sort(&mut self, sort: ListSort, cx: &mut Context<Self>) {
         self.close_context_menu(cx);
-        if self.list_sort() == sort {
+        let before = self.list_sort();
+        if before == sort {
             return;
         }
+        let view = self.view.clone();
+        self.set_list_sort(&view, sort, cx);
+        self.offer_undo(
+            "已更改列表排序",
+            "撤销排序",
+            cx,
+            move |a, _, c| {
+                if a.workspace
+                    .list_sorts
+                    .get(&view)
+                    .copied()
+                    .unwrap_or_default()
+                    != sort
+                {
+                    a.undo_changed(c);
+                    return;
+                }
+                a.set_list_sort(&view, before, c);
+                a.show_toast("已恢复列表排序", false, c);
+            },
+        );
+    }
+    fn set_list_sort(&mut self, view: &str, sort: ListSort, cx: &mut Context<Self>) {
         if sort == ListSort::Default {
-            self.workspace.list_sorts.remove(&self.view);
+            self.workspace.list_sorts.remove(view);
         } else {
-            self.workspace.list_sorts.insert(self.view.clone(), sort);
+            self.workspace.list_sorts.insert(view.to_owned(), sort);
+        }
+        self.checkpoint_workspace(true, cx);
+        if self.view != view {
+            return;
         }
         self.prev_selected_idx = None;
         self.view_switch_seq = self.view_switch_seq.wrapping_add(1);

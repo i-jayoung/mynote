@@ -254,14 +254,73 @@ impl MyNoteApp {
                 _ => Err("原笔记已更改，已取消添加附件"),
             }
         };
-        match links {
-            Ok(markdown) if side => input.update(c, |body, c| {
+        let markdown = match links {
+            Ok(markdown) => markdown,
+            Err(error) => return self.show_toast(error, false, c),
+        };
+        if !side && self.mode != EditorMode::Preview {
+            self.ensure_body_input_synced(w, c);
+        }
+        let before = if !side && self.mode == EditorMode::Preview {
+            self.active_note.as_ref().unwrap().body.clone()
+        } else {
+            input.read(c).value().to_string()
+        };
+        if side {
+            input.update(c, |body, c| {
                 body.insert(&markdown, w, c);
                 body.focus(w, c);
-            }),
-            Ok(markdown) => self.insert_markdown_snippet(&markdown, w, c),
-            Err(error) => self.show_toast(error, false, c),
+            });
+        } else {
+            self.insert_markdown_snippet(&markdown, w, c);
         }
+        self.offer_editor_undo(side, before, "已插入附件", "撤销插入", c);
+    }
+
+    // Undo the Markdown edit only. Another note may already refer to the asset.
+    pub(super) fn offer_editor_undo(
+        &mut self,
+        side: bool,
+        before: String,
+        message: &str,
+        label: &'static str,
+        c: &mut Context<Self>,
+    ) {
+        let Some((note, input)) = self.attachment_target(side) else {
+            return;
+        };
+        if note.encrypted {
+            self.show_toast(message, false, c);
+            return;
+        }
+        let id = note.id.clone();
+        let editor = input.entity_id();
+        let expected = compute_content_hash(&id, &input.read(c).value());
+        if expected == compute_content_hash(&id, &before) {
+            return;
+        }
+        self.offer_undo(message, label, c, move |a, w, c| {
+            let Some((note, input)) = a.attachment_target(side) else {
+                return a.undo_changed(c);
+            };
+            if a.is_trash_view()
+                || note.encrypted
+                || note.id != id
+                || input.entity_id() != editor
+                || compute_content_hash(&id, &input.read(c).value()) != expected
+            {
+                return a.undo_changed(c);
+            }
+            input.clone().update(c, |body, c| {
+                body.set_selected_range(0..body.text().len(), c);
+                body.replace(before, w, c);
+                body.focus(w, c);
+            });
+            if !side {
+                a.on_editor_keystroke(false, true, c);
+            }
+            a.show_toast("已撤销编辑", false, c);
+        });
     }
 }
 #[cfg(all(test, windows))]

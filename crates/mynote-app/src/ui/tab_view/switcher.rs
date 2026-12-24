@@ -176,7 +176,7 @@ impl MyNoteApp {
                                 .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
                                 .on_click(c.listener(move |a, _, w, c| {
                                     c.stop_propagation();
-                                    a.tab_change(w, c, |ws| ws.close(i));
+                                    a.edit_tabs(w, c, "已关闭标签页", |ws| ws.close(i));
                                     if !a.saving && !a.workspace.tabs.is_empty() {
                                         a.tab_ui.menu = Some((None, Default::default()));
                                         a.tab_ui.menu_cursor = None;

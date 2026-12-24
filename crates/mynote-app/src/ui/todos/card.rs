@@ -267,6 +267,7 @@ impl MyNoteApp {
         c: &mut Context<Self>,
     ) {
         self.todos.menu = None;
+        let before = self.workspace.todo.desktop.clone();
         let pins = &mut self.workspace.todo.desktop.pins;
         if add {
             let mut existing: HashSet<_> = pins.iter().cloned().collect();
@@ -279,15 +280,41 @@ impl MyNoteApp {
         if add {
             self.show_todo_card(w, c)
         }
-        self.show_toast(
-            if add {
-                "已钉到桌面"
-            } else {
-                "已从桌面移除，原待办保留"
-            },
-            false,
-            c,
-        );
+        let expected = self.workspace.todo.desktop.pins.clone();
+        self.checkpoint_workspace(true, c);
+        if before.pins != expected {
+            self.offer_undo(
+                if add {
+                    "已钉到桌面"
+                } else {
+                    "已从桌面移除，原待办保留"
+                },
+                if add {
+                    "撤销钉到桌面"
+                } else {
+                    "撤销移除"
+                },
+                c,
+                move |a, w, c| {
+                    let current = &mut a.workspace.todo.desktop;
+                    if current.pins != expected {
+                        a.undo_changed(c);
+                        return;
+                    }
+                    current.pins = before.pins;
+                    current.open_empty = before.open_empty;
+                    current.hidden = before.hidden;
+                    if current.hidden || (current.pins.is_empty() && !current.open_empty) {
+                        a.close_todo_card(c)
+                    } else {
+                        a.sync_todo_card(w, c)
+                    }
+                    a.todos.stamp = None;
+                    a.checkpoint_workspace(true, c);
+                    a.show_toast("已撤销桌面待办操作", false, c);
+                },
+            );
+        }
         c.notify()
     }
 

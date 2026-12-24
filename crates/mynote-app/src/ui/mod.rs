@@ -45,6 +45,7 @@ mod table;
 mod tabs;
 mod titlebar;
 mod typewriter;
+mod undo;
 mod updates;
 mod wiki;
 mod workspace;
@@ -209,6 +210,7 @@ pub struct MyNoteApp {
     list_focus: FocusHandle,
     batch_busy: bool,
     archive: archive::Transition,
+    undo: Option<undo::Pending>,
     catalog_started: std::time::Instant,
     pending_refresh: bool,
     open_request: u64,
@@ -1089,6 +1091,7 @@ impl MyNoteApp {
             list_focus: cx.focus_handle(),
             batch_busy: false,
             archive: Default::default(),
+            undo: None,
             backend,
             focus_handle,
             overlay_focus: cx.focus_handle(),
@@ -1697,6 +1700,7 @@ impl MyNoteApp {
         }
         let backend = self.backend.clone();
         let root = self.config.vault_path.clone();
+        let session = self.session.clone();
         let base = self.search.cached(&id).cloned();
         let pin_only = input.pinned.is_some() && input.tags.is_none() && input.folder.is_none();
         if let Some(pinned) = input.pinned
@@ -1719,15 +1723,20 @@ impl MyNoteApp {
                     if original.id != id {
                         return None;
                     }
-                    v.update_from(&id, input, Some(&original), "user").ok()
+                    let updated = v.update_from(&id, input, Some(&original), "user").ok()?;
+                    let change = mynote_core::vault::UndoNote::metadata(&original, &updated);
+                    Some((updated, change))
                 })
                 .await;
             let _ = weak.update(cx, |a, c| {
+                if !Arc::ptr_eq(&a.session, &session) {
+                    return;
+                }
                 a.batch_busy = false;
                 if a.guard.locked {
                     return;
                 }
-                if let Some(n) = saved {
+                if let Some((n, change)) = saved {
                     a.guard.local_change(&a.config, true);
                     a.update_catalog_note(&n);
                     desktop_card::DesktopCardManager::sync_note(&n.id, c);
@@ -1737,7 +1746,7 @@ impl MyNoteApp {
                     {
                         a.apply_active_meta_update(n)
                     }
-                    a.show_toast(message, false, c);
+                    a.offer_note_undo(message, change.into_iter().collect(), c);
                     if pin_only {
                         return;
                     }
@@ -2508,7 +2517,26 @@ impl MyNoteApp {
             next.push(dragged_path.to_string());
         }
 
+        let before = self.config.folder_order.clone();
         self.save_folder_order(next, cx);
+        let expected = self.config.folder_order.clone();
+        if expected != before {
+            self.offer_undo(
+                "已调整文件夹顺序",
+                "撤销排序",
+                cx,
+                move |a, _, c| {
+                    if a.config.folder_order != expected {
+                        a.undo_changed(c);
+                        return;
+                    }
+                    a.save_folder_order(before, c);
+                    if a.config.folder_order != expected {
+                        a.show_toast("已恢复文件夹顺序", false, c);
+                    }
+                },
+            );
+        }
     }
 
     fn save_folder_order(&mut self, next: Vec<String>, cx: &mut Context<Self>) {
@@ -2629,11 +2657,38 @@ impl MyNoteApp {
         if self.saving || !self.flush_desktop_cards(cx) {
             return;
         }
-        let opened =
-            desktop_card::DesktopCardManager::toggle_note(self.backend.clone(), note_id, cx);
-        if !opened {
-            self.show_toast("已从桌面移除卡片", false, cx);
-        }
+        let opened = desktop_card::DesktopCardManager::toggle_note(
+            self.backend.clone(),
+            note_id.clone(),
+            cx,
+        );
+        self.offer_undo(
+            if opened {
+                "笔记已钉到桌面"
+            } else {
+                "已从桌面移除卡片"
+            },
+            if opened {
+                "撤销钉到桌面"
+            } else {
+                "撤销移除"
+            },
+            cx,
+            move |a, _, c| {
+                if a.backend.is_note_on_desktop(&note_id) != opened
+                    || !a.notes.iter().any(|n| n.id == note_id)
+                {
+                    a.undo_changed(c);
+                    return;
+                }
+                desktop_card::DesktopCardManager::toggle_note(
+                    a.backend.clone(),
+                    note_id.clone(),
+                    c,
+                );
+                a.show_toast("已撤销桌面卡片操作", false, c);
+            },
+        );
         cx.notify();
     }
 
@@ -3531,10 +3586,10 @@ impl MyNoteApp {
                 self.mode = EditorMode::Edit;
             }
             self.last_created_id = Some(note.id.clone());
-            self.select_note(Some(note.id), window, cx);
+            self.select_note(Some(note.id.clone()), window, cx);
             self.workspace.promote();
             self.title_input.update(cx, |s, cx| s.focus(window, cx));
-            self.show_toast("已新建笔记", false, cx);
+            self.offer_creation(&note, "已新建笔记", cx);
         } else {
             self.show_toast("新建失败，请检查笔记库写入权限", false, cx);
         }
@@ -3621,9 +3676,20 @@ impl MyNoteApp {
         self.apply_batch(vec![id.to_owned()], batch::Action::Restore, window, cx);
     }
 
-    fn purge_trash_note(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn purge_trash_note(
+        &mut self,
+        id: &str,
+        snapshot: &mynote_core::vault::RemovalGuard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.backend.mark_internal_write();
-        let res = self.backend.vault.read().unwrap().purge_note(id);
+        let res = self
+            .backend
+            .vault
+            .read()
+            .unwrap()
+            .purge_note_checked(id, Some(snapshot));
         if let Ok(note) = res {
             self.backend.remove_unlocked_password(id);
             desktop_card::DesktopCardManager::sync_note(id, cx);
@@ -3649,10 +3715,20 @@ impl MyNoteApp {
         }
     }
 
-    fn empty_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn empty_trash(
+        &mut self,
+        snapshot: &mynote_core::vault::RemovalGuard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let trash_ids: Vec<String> = self.trash_notes.iter().map(|n| n.id.clone()).collect();
         self.backend.mark_internal_write();
-        let res = self.backend.vault.read().unwrap().empty_trash();
+        let res = self
+            .backend
+            .vault
+            .read()
+            .unwrap()
+            .empty_trash_checked(Some(snapshot));
         if let Ok(n) = res {
             for tid in trash_ids {
                 self.backend.remove_unlocked_password(&tid);
@@ -3677,10 +3753,10 @@ impl MyNoteApp {
         self.close_overlay(cx);
         match target {
             DeleteTarget::Note { id, .. } => self.delete_note_by_id(&id, window, cx),
-            DeleteTarget::PurgeNote { id, .. } => self.purge_trash_note(&id, window, cx),
-            DeleteTarget::EmptyTrash(_) => self.empty_trash(window, cx),
+            DeleteTarget::PurgeNote { .. }
+            | DeleteTarget::EmptyTrash(_)
+            | DeleteTarget::Folder(_) => self.defer_removal(target, window, cx),
             DeleteTarget::Batch(ids) => self.apply_batch(ids, batch::Action::Delete, window, cx),
-            DeleteTarget::Folder(path) => self.delete_folder(&path, window, cx),
             DeleteTarget::Tag(tag) => self.delete_tag_global(&tag, window, cx),
         }
         cx.notify();
@@ -4066,10 +4142,25 @@ impl MyNoteApp {
                         self.refresh_vault_data(cx);
                         let first = self.filtered_notes(cx).first().map(|n| n.id.clone());
                         self.select_note(first, window, cx);
-                        self.show_toast(
+                        self.offer_undo(
                             format!("已创建文件夹「{}」", self.folder_names.label(&f.path)),
-                            false,
+                            "撤销新建",
                             cx,
+                            move |a, w, c| {
+                                let result =
+                                    a.backend.vault.read().unwrap().remove_empty_folder(&f.path);
+                                if result.is_err() {
+                                    a.show_toast("文件夹已变更或包含内容，未移除", false, c);
+                                    return;
+                                }
+                                a.remap_folder_settings(&f.path, None, c);
+                                if a.view == format!("f:{}", f.path) {
+                                    a.view = "all".into();
+                                }
+                                a.guard.local_change(&a.config, true);
+                                a.refresh_vault_async(false, w, c);
+                                a.show_toast("已撤销新建文件夹", false, c);
+                            },
                         );
                     }
                     Err(e) => self.show_toast(format!("创建失败：{}", e), false, cx),
@@ -4090,21 +4181,22 @@ impl MyNoteApp {
                 match res {
                     Ok(new_p) => {
                         self.close_overlay(cx);
-                        self.remap_folder_settings(&old, Some(&new_p), cx);
-                        let old_prefix = format!("f:{}/", old);
-                        if self.view == format!("f:{}", old) {
-                            self.view = format!("f:{}", new_p);
-                        } else if let Some(rest) = self.view.strip_prefix(&old_prefix) {
-                            self.view = format!("f:{}/{}", new_p, rest);
-                        }
-                        self.guard.local_change(&self.config, true);
-                        self.refresh_vault_data(cx);
-                        let active_id = self.active_note.as_ref().map(|n| n.id.clone());
-                        self.select_note(active_id, window, cx);
-                        self.show_toast(
+                        self.folder_renamed(&old, &new_p, window, cx);
+                        self.offer_undo(
                             format!("已重命名为「{}」", self.folder_names.label(&new_p)),
-                            false,
+                            "撤销重命名",
                             cx,
+                            move |a, w, c| {
+                                a.backend.mark_internal_write();
+                                let result =
+                                    a.backend.vault.read().unwrap().rename_folder(&new_p, &old);
+                                if let Ok(restored) = result {
+                                    a.folder_renamed(&new_p, &restored, w, c);
+                                    a.show_toast("已恢复文件夹名称", false, c);
+                                } else {
+                                    a.undo_changed(c);
+                                }
+                            },
                         );
                     }
                     Err(e) => self.show_toast(format!("重命名失败：{}", e), false, cx),
@@ -4114,6 +4206,18 @@ impl MyNoteApp {
         cx.notify();
     }
 
+    fn folder_renamed(&mut self, old: &str, new: &str, w: &mut Window, c: &mut Context<Self>) {
+        self.remap_folder_settings(old, Some(new), c);
+        if self.view == format!("f:{old}") {
+            self.view = format!("f:{new}");
+        } else if let Some(rest) = self.view.strip_prefix(&format!("f:{old}/")) {
+            self.view = format!("f:{new}/{rest}");
+        }
+        self.guard.local_change(&self.config, true);
+        self.refresh_vault_data(c);
+        let active_id = self.active_note.as_ref().map(|n| n.id.clone());
+        self.select_note(active_id, w, c);
+    }
     pub(super) fn open_tag_dialog(
         &mut self,
         mode: TagDialogMode,
@@ -4148,9 +4252,14 @@ impl MyNoteApp {
             TagDialogMode::RenameGlobal(old) => {
                 self.flush_save_sync(cx);
                 self.backend.mark_internal_write();
-                let res = self.backend.vault.read().unwrap().rename_tag(&old, &val);
+                let res = self
+                    .backend
+                    .vault
+                    .read()
+                    .unwrap()
+                    .rewrite_tag(&old, Some(&val));
                 match res {
-                    Ok(n) => {
+                    Ok(changes) => {
                         self.close_overlay(cx);
                         if self.view == format!("t:{}", old) {
                             self.view = format!("t:{}", val);
@@ -4159,9 +4268,14 @@ impl MyNoteApp {
                         self.refresh_vault_data(cx);
                         let active_id = self.active_note.as_ref().map(|x| x.id.clone());
                         self.select_note(active_id, window, cx);
-                        self.show_toast(
-                            format!("已将 #{} 重命名为 #{}（更新 {} 篇笔记）", old, val, n),
-                            false,
+                        self.offer_note_undo(
+                            format!(
+                                "已将 #{} 重命名为 #{}（更新 {} 篇笔记）",
+                                old,
+                                val,
+                                changes.len()
+                            ),
+                            changes,
                             cx,
                         );
                     }
@@ -4175,8 +4289,8 @@ impl MyNoteApp {
     fn delete_tag_global(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_save_sync(cx);
         self.backend.mark_internal_write();
-        let res = self.backend.vault.read().unwrap().delete_tag(tag);
-        if let Ok(n) = res {
+        let res = self.backend.vault.read().unwrap().rewrite_tag(tag, None);
+        if let Ok(changes) = res {
             if self.view == format!("t:{}", tag) {
                 self.view = "all".into();
             }
@@ -4184,21 +4298,34 @@ impl MyNoteApp {
             self.refresh_vault_data(cx);
             let active_id = self.active_note.as_ref().map(|x| x.id.clone());
             self.select_note(active_id, window, cx);
-            self.show_toast(
-                format!("已删除标签 #{}（影响 {} 篇笔记）", tag, n),
-                false,
+            self.offer_note_undo(
+                format!("已删除标签 #{}（影响 {} 篇笔记）", tag, changes.len()),
+                changes,
                 cx,
             );
+        } else {
+            self.show_toast("删除标签失败，请刷新后重试", false, cx);
         }
     }
 
-    fn delete_folder(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn delete_folder(
+        &mut self,
+        path: &str,
+        snapshot: &mynote_core::vault::RemovalGuard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.flush_save_sync(cx);
         if self.saving || !self.flush_desktop_cards(cx) {
             return;
         }
         self.backend.mark_internal_write();
-        let res = self.backend.vault.read().unwrap().delete_folder(path);
+        let res = self
+            .backend
+            .vault
+            .read()
+            .unwrap()
+            .delete_folder_checked(path, Some(snapshot));
         if let Err(e) = res {
             self.refresh_vault_async(false, window, cx);
             self.show_toast(format!("删除文件夹失败：{e}"), false, cx);
@@ -4395,11 +4522,34 @@ impl MyNoteApp {
                         mynote_core::format_shortcut_display(&norm)
                     )
                 };
-                self.show_toast(message, false, cx);
+                self.offer_shortcut_undo(message, prev, cx);
             }
             Err(e) => self.show_toast(format!("保存快捷键失败：{}", e), false, cx),
         }
         cx.notify();
+    }
+
+    fn offer_shortcut_undo(&mut self, msg: String, prev: ShortcutConfig, cx: &mut Context<Self>) {
+        let expected = self.config.shortcuts.clone();
+        if expected == prev {
+            self.show_toast(msg, false, cx);
+            return;
+        }
+        self.offer_undo(msg, "撤销快捷键修改", cx, move |a, _, c| {
+            if a.config.shortcuts != expected {
+                return a.undo_changed(c);
+            }
+            match a.backend.update_shortcuts(&a.config.vault_path, prev) {
+                Ok(cfg) => {
+                    a.config.shortcuts = cfg.shortcuts;
+                    a.track_change("快捷键设置", None);
+                    a.guard.local_change(&a.config, true);
+                    bind_app_shortcuts(Some(&expected), &a.config.shortcuts, c);
+                    a.show_toast("已恢复原快捷键", false, c);
+                }
+                Err(_) => a.show_toast("恢复快捷键失败", false, c),
+            }
+        });
     }
 
     pub(super) fn reset_shortcuts(&mut self, cx: &mut Context<Self>) {
@@ -4413,7 +4563,7 @@ impl MyNoteApp {
             self.track_change("快捷键设置", None);
             self.guard.local_change(&self.config, true);
             bind_app_shortcuts(Some(&prev), &defaults, cx);
-            self.show_toast("已恢复全部默认快捷键", false, cx);
+            self.offer_shortcut_undo("已恢复全部默认快捷键".into(), prev, cx);
             cx.notify();
         }
     }
@@ -4448,7 +4598,12 @@ impl MyNoteApp {
             )
         {
             let replacement = if checked { "[x]" } else { "[ ]" };
-            note.body.replace_range(marker_range, replacement);
+            let original = note.body[marker_range.clone()].to_owned();
+            if original == replacement {
+                return;
+            }
+            let id = note.id.clone();
+            note.body.replace_range(marker_range.clone(), replacement);
             self.body_input_synced_hash = compute_content_hash(&note.id, &note.body);
             let new_body = note.body.clone();
             self.suppress_editor_events = true;
@@ -4459,14 +4614,37 @@ impl MyNoteApp {
             self.workspace.promote();
             self.sync_preview_and_stats(true, cx);
             self.schedule_save(cx);
-            self.show_toast(
+            let stamp = self.body_input_synced_hash;
+            self.offer_undo(
                 if checked {
                     "已完成待办"
                 } else {
                     "已重新打开待办"
                 },
-                false,
+                "撤销勾选",
                 cx,
+                move |a, w, c| {
+                    if a.is_trash_view() || a.is_active_note_locked() {
+                        return a.undo_changed(c);
+                    }
+                    let Some(note) = a.active_note.as_mut().filter(|n| {
+                        n.id == id
+                            && compute_content_hash(&n.id, &n.body) == stamp
+                            && n.body.get(marker_range.clone()) == Some(replacement)
+                    }) else {
+                        return a.undo_changed(c);
+                    };
+                    note.body.replace_range(marker_range, &original);
+                    a.body_input_synced_hash = compute_content_hash(&note.id, &note.body);
+                    let body = note.body.clone();
+                    a.suppress_editor_events = true;
+                    a.body_input.update(c, |s, c| s.set_value(body, w, c));
+                    a.suppress_editor_events = false;
+                    a.dirty_body = false;
+                    a.sync_preview_and_stats(true, c);
+                    a.schedule_save(c);
+                    a.show_toast("已撤销勾选", false, c);
+                },
             );
         }
     }
@@ -4666,7 +4844,12 @@ impl MyNoteApp {
         is_api: bool,
         cx: &mut Context<Self>,
     ) {
-        self.timed_toast(msg, is_api, 2700, cx);
+        if self.undo.as_ref().is_some_and(|p| p.removal) {
+            self.undo = None;
+            self.timed_toast(format!("已取消删除 · {}", msg.into()), is_api, 2700, cx);
+        } else {
+            self.timed_toast(msg, is_api, 2700, cx);
+        }
     }
 
     fn timed_toast(
@@ -4676,8 +4859,8 @@ impl MyNoteApp {
         ms: u64,
         cx: &mut Context<Self>,
     ) {
-        // A second notification must not consume the archive undo window.
-        let duration = Duration::from_millis(ms).max(self.archive.undo_remaining(&self.config));
+        // Other notifications must not shorten the current undo window.
+        let duration = Duration::from_millis(ms).max(self.undo_remaining());
         self.toast_seq = self.toast_seq.wrapping_add(1);
         self.toast_exiting = false;
         self.toast = Some(ToastState {
@@ -4702,7 +4885,8 @@ impl MyNoteApp {
                     .timer(Duration::from_millis(240))
                     .await;
                 let _ = weak.update(cx, |this, cx| {
-                    this.archive.clear_undo();
+                    this.undo = None;
+                    this.archive.clear_entering();
                     this.toast = None;
                     this.toast_exiting = false;
                     cx.notify();
@@ -5232,7 +5416,6 @@ impl Render for MyNoteApp {
             .children(self.tab_popup(window, cx))
             .children(self.render_context_menu(window, cx))
             .children(self.todo_menu(window, cx))
-            .children(self.todo_notice(cx))
             .children(self.render_folder_dropdown(window, cx))
             .children(self.slash_popup(window, cx))
             .children(self.alarm_banner(window, cx))
@@ -5240,6 +5423,12 @@ impl Render for MyNoteApp {
             .when_some(self.toast.clone(), |s, toast| {
                 let toast_anim_id: SharedString = format!("toast-anim-{}", self.toast_seq).into();
                 let exiting = self.toast_exiting;
+                let toast_seq = self.toast_seq;
+                let operation = self
+                    .undo
+                    .as_ref()
+                    .filter(|p| self.undo_label().is_some() && p.message != toast.message)
+                    .map(|p| p.message.clone());
                 s.child(
                     deferred(
                         div()
@@ -5268,21 +5457,33 @@ impl Render for MyNoteApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(14.))
-                                    .child(toast.message)
-                                    .when(!exiting && self.archive.can_undo(&self.config), |s| {
+                                    .child(
+                                        v_flex()
+                                            .min_w(px(0.))
+                                            .child(div().truncate().child(toast.message))
+                                            .when_some(operation, |s, msg| {
+                                                s.child(div().truncate().child(msg))
+                                            }),
+                                    )
+                                    .when_some(self.undo_label(), |s, label| {
                                         s.child(
                                             div()
-                                                .id("undo-archive")
+                                                .id("undo-operation")
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
+                                                .hover(|s| s.underline())
                                                 .cursor_pointer()
                                                 .text_color(t::amber())
                                                 .on_mouse_down(
                                                     gpui::MouseButton::Left,
-                                                    cx.listener(|a, _, w, c| {
+                                                    cx.listener(move |a, _, w, c| {
                                                         c.stop_propagation();
-                                                        a.undo_archive(w, c)
+                                                        if a.toast_seq == toast_seq {
+                                                            a.undo_last(w, c)
+                                                        }
                                                     }),
                                                 )
-                                                .child("撤销归档操作"),
+                                                .child(label),
                                         )
                                     })
                                     .with_animation(

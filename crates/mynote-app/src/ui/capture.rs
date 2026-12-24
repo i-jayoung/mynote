@@ -702,6 +702,7 @@ pub(super) async fn check_window(
                 .unwrap()
                 .id
                 .clone();
+            assert_eq!(a.undo_label(), Some("撤销新建"));
             let dest = Destination::Note(id.clone());
             a.commit_capture(
                 "尾行",
@@ -715,6 +716,7 @@ pub(super) async fn check_window(
             .unwrap();
             let n = a.backend.vault.read().unwrap().get_note(&id).unwrap();
             assert!(n.body.contains("[报价单.pdf](assets/") && n.body.ends_with("尾行"));
+            assert_eq!(a.undo_label(), Some("撤销追加"));
             assert_eq!(n.tags, ["客户", "确认"]);
             assert_eq!(n.folder, "代购");
             assert_eq!(a.workspace.capture_destination, dest);
@@ -739,6 +741,7 @@ pub(super) async fn check_window(
                 c,
             )
             .unwrap();
+            assert_eq!(a.undo_label(), Some("撤销新建"));
             let store = a.backend.vault.read().unwrap().load_todos().unwrap();
             assert!(
                 store.items.iter().any(|t| t.text == "第一条")

@@ -2015,7 +2015,7 @@ async fn check_archive(
             })
             .unwrap()
     });
-    for step in 0..4 {
+    for step in 0..7 {
         for _ in 0..150 {
             cx.background_executor()
                 .timer(Duration::from_millis(25))
@@ -2046,9 +2046,9 @@ async fn check_archive(
                                 assert!(!a.filtered_notes(c).iter().any(|n| n.id == id));
                                 assert!(!a.recent_notes("").iter().any(|n| n.id == id));
                                 a.show_toast("另一条通知", false, c);
-                                assert!(a.archive.can_undo(&a.config));
+                                assert_eq!(a.undo_label(), Some("撤销归档"));
                                 a.check_archive_finder(&id, w, c);
-                                a.undo_archive(w, c);
+                                a.undo_last(w, c);
                             }
                             1 => {
                                 assert_eq!(archived(&id), None);
@@ -2061,11 +2061,44 @@ async fn check_archive(
                                 assert_eq!(a.filtered_notes(c).len(), 2);
                                 a.archive_notes(vec![id.clone(), second.clone()], false, w, c);
                             }
-                            _ => {
+                            3 => {
                                 assert_eq!(archived(&id), None);
                                 assert!(a.filtered_notes(c).is_empty());
                                 a.view = "all".into();
                                 assert_eq!(a.filtered_notes(c).len(), total);
+                                a.apply_batch(
+                                    vec![id.clone(), second.clone()],
+                                    batch::Action::Delete,
+                                    w,
+                                    c,
+                                );
+                            }
+                            4 => {
+                                assert_eq!(a.undo_label(), Some("撤销删除"));
+                                assert!(!a.notes.iter().any(|n| n.id == id || n.id == second));
+                                a.undo_last(w, c);
+                            }
+                            5 => {
+                                assert_eq!(a.filtered_notes(c).len(), total);
+                                a.offer_undo("旧操作", "撤销旧操作", c, |_, _, _| {
+                                    panic!("旧操作不能执行")
+                                });
+                                a.offer_undo("最新操作", "撤销最新操作", c, |a, _, c| {
+                                    a.show_toast("已撤销", false, c)
+                                });
+                                assert_eq!(a.undo_label(), Some("撤销最新操作"));
+                                a.undo_last(w, c);
+                                assert_eq!(a.undo_label(), None);
+                                a.defer_removal(
+                                    DeleteTarget::Folder(a.notes[0].folder.clone()),
+                                    w,
+                                    c,
+                                );
+                                assert_eq!(a.undo_label(), Some("取消删除"));
+                                a.undo_last(w, c);
+                                assert!(a.undo.is_none());
+                            }
+                            _ => {
                                 c.notify();
                             }
                         }
@@ -2668,7 +2701,7 @@ fn check_new_features(view: &Entity<MyNoteApp>, id: &str, w: &mut Window, c: &mu
         }
     }
     view.update(c, |a, c| {
-        a.check_alarm_delivery(c);
+        a.check_alarm_delivery(w, c);
         a.open_reminders(None, w, c);
     });
     w.draw(c).clear(c);

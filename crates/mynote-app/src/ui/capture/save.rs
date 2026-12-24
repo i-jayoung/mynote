@@ -18,8 +18,13 @@ pub(super) struct Plan {
     pub files: Vec<Attachment>,
 }
 
+enum Saved {
+    Note(Box<Note>, Option<mynote_core::vault::UndoNote>),
+    Todos(Vec<mynote_core::todos::Delta>),
+}
+
 impl Plan {
-    fn write(&self, a: &MyNoteApp, text: &str) -> Result<Option<Note>, &'static str> {
+    fn write(&self, a: &MyNoteApp, text: &str) -> Result<Saved, &'static str> {
         // Keep the daily note lookup and append serialized with other modifications.
         #[allow(clippy::readonly_write_lock)]
         let vault = a.backend.vault.write().unwrap();
@@ -57,7 +62,7 @@ impl Plan {
                 vault
                     .change_todos(&changes)
                     .map_err(|_| "待办保存失败，内容已保留")?;
-                Ok(None)
+                Ok(Saved::Todos(changes))
             }
             Destination::Note(id) => {
                 let current = vault.get_note(id).map_err(|_| "原笔记已移除，请重新选择")?;
@@ -90,16 +95,26 @@ impl Plan {
                     vault.update_checked(id, input, Some(&current))
                 }
                 .map_err(|_| "笔记有变化或无法写入，请重新确认后重试")?;
-                Ok(Some(note))
+                let change = mynote_core::vault::UndoNote::content(current, &note, "撤销追加");
+                Ok(Saved::Note(Box::new(note), change))
             }
             Destination::Today => {
                 let now = mynote_core::clock::local_now();
                 let record = format!("{} · {text}", now.strftime("%H:%M"));
                 let files = super::super::attachments::asset_inputs(&self.files);
+                let mut previous = None;
                 let (note, _, _) = vault
-                    .daily_note_with_assets(now.date(), Some(&record), &self.tags, &files)
+                    .daily_note_recording_previous(
+                        now.date(),
+                        Some(&record),
+                        &self.tags,
+                        &files,
+                        &mut previous,
+                    )
                     .map_err(|_| "无法追加，请检查今日笔记是否已加密或只读")?;
-                Ok(Some(note))
+                let change = previous
+                    .and_then(|old| mynote_core::vault::UndoNote::content(old, &note, "撤销追加"));
+                Ok(Saved::Note(Box::new(note), change))
             }
             Destination::New | Destination::Folder(_) => {
                 let folder = if let Destination::Folder(path) = &self.target {
@@ -134,7 +149,7 @@ impl Plan {
                         tags: Some(self.tags.clone()),
                         ..Default::default()
                     })
-                    .map(Some)
+                    .map(|note| Saved::Note(Box::new(note), None))
                     .map_err(|_| "保存失败，内容已保留，请重试")
             }
         }
@@ -159,16 +174,27 @@ impl MyNoteApp {
         }
         let result = plan.write(self, text)?;
         self.guard.local_change(&self.config, true);
-        if let Some(note) = result {
-            if note.encrypted {
-                self.backend
-                    .cache_decrypted_body(&note.id, note.updated, note.body.clone());
+        match result {
+            Saved::Note(note, change) => {
+                if note.encrypted {
+                    self.backend
+                        .cache_decrypted_body(&note.id, note.updated, note.body.clone());
+                }
+                self.update_catalog_note(&note);
+                self.refresh_vault_data(c);
+                desktop_card::DesktopCardManager::sync_note(&note.id, c);
+                if let Some(change) = change {
+                    self.offer_note_undo("已追加快速记录", vec![change], c);
+                } else if !note.encrypted {
+                    self.offer_creation(&note, "已保存快速记录", c);
+                } else {
+                    self.show_toast("已追加至加密笔记", false, c);
+                }
             }
-            self.update_catalog_note(&note);
-            self.refresh_vault_data(c);
-            desktop_card::DesktopCardManager::sync_note(&note.id, c);
-        } else {
-            self.load_todos(c);
+            Saved::Todos(items) => {
+                self.load_todos(c);
+                self.offer_captured_todos(items, c);
+            }
         }
         self.workspace.capture_destination = plan.target.clone();
         self.checkpoint_workspace(true, c);

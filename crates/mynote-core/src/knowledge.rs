@@ -242,6 +242,18 @@ impl Vault {
         tags: &[String],
         files: &[(&str, &[u8], bool)],
     ) -> Result<(Note, bool, Option<usize>)> {
+        self.daily_note_recording_previous(day, append, tags, files, &mut None)
+    }
+
+    pub fn daily_note_recording_previous(
+        &self,
+        day: jiff::civil::Date,
+        append: Option<&str>,
+        tags: &[String],
+        files: &[(&str, &[u8], bool)],
+        previous: &mut Option<Note>,
+    ) -> Result<(Note, bool, Option<usize>)> {
+        *previous = None;
         let _guard = self.write_guard()?;
         let title = day.to_string();
         let folder = day.strftime("每日笔记/%Y/%m").to_string();
@@ -284,6 +296,7 @@ impl Vault {
                     Some(&note),
                     "每日追加",
                 )?;
+                *previous = Some(note);
                 return Ok((updated, true, None));
             }
             return Ok((note, false, None));

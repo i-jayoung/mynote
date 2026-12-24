@@ -254,17 +254,25 @@ impl MyNoteApp {
                 self.guard.local_change(&self.config, true);
                 self.refresh_vault_data(cx);
                 desktop_card::DesktopCardManager::sync_note(&note.id, cx);
-                self.select_note(Some(note.id), window, cx);
+                self.select_note(Some(note.id.clone()), window, cx);
                 self.workspace.promote();
-                self.show_toast(
-                    if copy {
-                        "已创建历史副本"
-                    } else {
-                        "已恢复该版本"
-                    },
-                    false,
-                    cx,
-                );
+                if copy && !note.encrypted {
+                    self.offer_creation(&note, "已创建历史副本", cx);
+                } else if let Some(change) =
+                    mynote_core::vault::UndoNote::content(base, &note, "撤销版本恢复")
+                {
+                    self.offer_note_undo("已恢复该版本", vec![change], cx);
+                } else {
+                    self.show_toast(
+                        if copy {
+                            "已创建历史副本"
+                        } else {
+                            "已恢复该版本"
+                        },
+                        false,
+                        cx,
+                    );
+                }
             }
             Err(_) => self.show_toast("恢复未完成，请检查原文变化及写入权限", false, cx),
         }

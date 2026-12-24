@@ -452,6 +452,7 @@ impl MyNoteApp {
             self.show_toast("链接已变化或目标路径不受支持", false, cx);
             return;
         };
+        let before = note.body.clone();
         if self.mode == EditorMode::Preview {
             self.set_editor_mode(EditorMode::Edit, window, cx);
         }
@@ -464,7 +465,7 @@ impl MyNoteApp {
         self.on_editor_keystroke(false, true, cx);
         self.flush_save_sync(cx);
         if !self.saving {
-            self.show_toast("已更新本文中的链接", false, cx);
+            self.offer_editor_undo(false, before, "已更新本文中的链接", "撤销链接修改", cx);
         }
     }
 
