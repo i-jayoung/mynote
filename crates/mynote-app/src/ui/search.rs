@@ -60,9 +60,12 @@ impl StartupCatalog {
                         for n in &notes {
                             index.add_metadata(n);
                         }
-                        let active = last
-                            .as_deref()
-                            .or_else(|| notes.first().map(|n| n.id.as_str()));
+                        let active = last.as_deref().or_else(|| {
+                            notes
+                                .iter()
+                                .find(|n| n.archived_at.is_none())
+                                .map(|n| n.id.as_str())
+                        });
                         if let Some(n) = active.and_then(|id| v.known_note(id)) {
                             index.update(&n)
                         }
@@ -112,7 +115,10 @@ impl StartupCatalog {
                     }
                     notes.sort_by_key(|n| std::cmp::Reverse((n.pinned, n.updated)));
                     let tags = mynote_core::Vault::count_tags(
-                        notes.iter().flat_map(|n| n.tags.iter().cloned()),
+                        notes
+                            .iter()
+                            .filter(|n| n.archived_at.is_none())
+                            .flat_map(|n| n.tags.iter().cloned()),
                     );
                     let cache = (!v.secure()).then(|| notes.clone());
                     let data = Catalog {
@@ -262,6 +268,12 @@ impl Index {
     }
     pub fn files(&self, id: &str) -> &[(String, String)] {
         self.documents.get(id).map_or(&[], |d| d.files.as_slice())
+    }
+    pub fn set_archived(&mut self, id: &str, at: Option<i64>) {
+        if let Some(note) = self.documents.get_mut(id).and_then(|doc| doc.note.as_mut()) {
+            std::sync::Arc::make_mut(note).archived_at = at;
+        }
+        self.revision += 1;
     }
     pub fn cached(&self, id: &str) -> Option<&Note> {
         self.documents.get(id)?.note.as_deref()

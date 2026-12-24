@@ -172,6 +172,31 @@ fn exercise_worker(url: &str, init: &str, password: &str, master: &str) -> Resul
         a.read().unwrap().export_tree()?,
         b.read().unwrap().export_tree()?
     );
+    // A metadata-only operation must sync even though the edit timestamp stays fixed.
+    let note = a
+        .read()
+        .unwrap()
+        .create_note(mynote_core::CreateNoteInput {
+            title: Some("归档往返".into()),
+            body: Some("原文".into()),
+            ..Default::default()
+        })?;
+    x.run(&a, &p, &ra, false)?;
+    y.run(&b, &q, &rb, false)?;
+    a.read()
+        .unwrap()
+        .set_archived_at(&note.id, None, Some(1000))?;
+    assert_eq!(x.run(&a, &p, &ra, false)?.sent, 1);
+    assert!(y.run(&b, &q, &rb, false)?.changed);
+    let archived = b.read().unwrap().get_note(&note.id)?;
+    assert_eq!(archived.archived_at, Some(1000));
+    assert_eq!(archived.updated, note.updated);
+    b.read()
+        .unwrap()
+        .set_archived_at(&note.id, Some(1000), None)?;
+    assert_eq!(y.run(&b, &q, &rb, false)?.sent, 1);
+    assert!(x.run(&a, &p, &ra, false)?.changed);
+    assert_eq!(a.read().unwrap().get_note(&note.id)?.archived_at, None);
     use mynote_core::{backup::BackupProvider, snapshot};
     let v = a.read().unwrap();
     let tree = v.export_tree()?;
@@ -543,6 +568,54 @@ fn damaged_inbox_refetches_after_restart() -> Result<()> {
         b.read().unwrap().export_tree()?,
         a.read().unwrap().export_tree()?
     );
+    Ok(())
+}
+
+#[test]
+fn archive_sync_preserves_concurrent_edits_and_isolates_plain_vault() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let (key, _) = KeyManager::create(VaultMode::Secure, "unit-test-passphrase")?;
+    let id = key.header.id.clone();
+    let p = t.path().join("a");
+    let q = t.path().join("b");
+    let b = RwLock::new(Vault::create_secure(
+        &q,
+        key.header.unlock("unit-test-passphrase")?,
+        &Tree::new(),
+    )?);
+    let a = RwLock::new(Vault::create_secure(&p, key, &Tree::new())?);
+    let local = Vault::open(t.path().join("local"))?;
+    let input = mynote_core::CreateNoteInput {
+        title: Some("客户资料".into()),
+        body: Some("初稿".into()),
+        ..Default::default()
+    };
+    let independent = local.create_note(input.clone())?;
+    let note = a.read().unwrap().create_note(input)?;
+    let cloud = Cloud::default();
+    let mut x = SyncEngine::open(&t.path().join("x"), &id)?;
+    let mut y = SyncEngine::open(&t.path().join("y"), &id)?;
+    x.run(&a, &p, &cloud, false)?;
+    y.run(&b, &q, &cloud, false)?;
+    for (from, to, body) in [(None, Some(123), "补充一"), (Some(123), None, "补充二")] {
+        a.read().unwrap().set_archived_at(&note.id, from, to)?;
+        b.read().unwrap().update_note(
+            &note.id,
+            mynote_core::UpdateNoteInput {
+                append: Some(body.into()),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(x.run(&a, &p, &cloud, false)?.sent, 1);
+        assert_eq!(y.run(&b, &q, &cloud, false)?.conflicts, 0);
+        assert_eq!(x.run(&a, &p, &cloud, false)?.conflicts, 0);
+        for vault in [&a, &b] {
+            let merged = vault.read().unwrap().get_note(&note.id)?;
+            assert_eq!(merged.archived_at, to);
+            assert!(merged.body.ends_with(body));
+        }
+        assert_eq!(local.get_note(&independent.id)?.archived_at, None);
+    }
     Ok(())
 }
 

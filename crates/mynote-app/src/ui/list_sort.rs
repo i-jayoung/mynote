@@ -208,6 +208,7 @@ impl MyNoteApp {
             .map(|(i, sort)| {
                 let selected = sort == self.list_sort();
                 let hint = match sort {
+                    ListSort::Default if self.view == "archive" => "最新在前",
                     ListSort::Modified | ListSort::Created => "最新在前",
                     ListSort::Title => "拼音",
                     _ => "",
@@ -230,7 +231,13 @@ impl MyNoteApp {
                     } else {
                         ""
                     }))
-                    .child(div().flex_1().child(sort.label()))
+                    .child(div().flex_1().child(
+                        if sort == ListSort::Default && self.view == "archive" {
+                            "归档时间"
+                        } else {
+                            sort.label()
+                        },
+                    ))
                     .child(div().text_color(t::fg2()).text_size(px(10.5)).child(hint))
                     .into_any_element()
             })
@@ -258,6 +265,7 @@ mod tests {
             updated,
             pinned: false,
             encrypted: false,
+            archived_at: None,
             ignore_tasks: false,
             word_count: 0,
             snippet: String::new(),

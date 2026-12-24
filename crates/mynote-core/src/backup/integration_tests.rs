@@ -78,6 +78,32 @@ fn snapshot_failure_or_file_conflict_preserves_existing_notes() {
 }
 
 #[test]
+fn archive_survives_backup_without_trash() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let safety = tempdir()?;
+    let v = crate::Vault::open(dir.path().to_owned())?;
+    let asset = v.save_asset("sample.txt", b"archive fixture")?;
+    let n = v.create_note(crate::CreateNoteInput {
+        title: Some("归档备份".into()),
+        folder: Some("资料/项目".into()),
+        body: Some(format!("[sample]({asset})")),
+        ..Default::default()
+    })?;
+    v.set_archived_at(&n.id, None, Some(555))?;
+    let (_, bytes, _) = create_backup_archive(dir.path(), false)?;
+    v.set_archived_at(&n.id, Some(555), None)?;
+    drop(v);
+    restore_with_rollback(&bytes, dir.path(), safety.path())?;
+    let restored = crate::Vault::open(dir.path().to_owned())?.get_note(&n.id)?;
+    assert_eq!(restored.archived_at, Some(555));
+    assert_eq!(restored.updated, n.updated);
+    assert_eq!(restored.rel_path, n.rel_path);
+    assert_eq!(restored.body, n.body);
+    assert_eq!(fs::read(dir.path().join(asset))?, b"archive fixture");
+    Ok(())
+}
+
+#[test]
 fn trash_scope_and_local_safety_copy() {
     let vault = tempdir().unwrap();
     let root = vault.path();

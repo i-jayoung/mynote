@@ -445,7 +445,7 @@ impl MyNoteApp {
             .recent
             .iter()
             .filter_map(|visit| notes.get(&visit.id).copied())
-            .filter(|note| self.search_note(note, query))
+            .filter(|note| note.archived_at.is_none() && self.search_note(note, query))
             .collect()
     }
 

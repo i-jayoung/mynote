@@ -23,6 +23,8 @@ actions!(mynote_app, [HideApp, AppQuit]);
 gpui_kit_assets::icon_assets!(
     ExtraIcons,
     [
+        Archive,
+        ArchiveRestore,
         Lock,
         LockOpen,
         KeyRound,
@@ -74,6 +76,13 @@ fn logo_png() -> &'static [u8] {
 }
 
 struct AppAssets;
+
+#[test]
+fn archive_icons_are_bundled() {
+    for path in ["icons/archive.svg", "icons/archive-restore.svg"] {
+        assert!(AppAssets.load(path).unwrap().is_some(), "{path}");
+    }
+}
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
@@ -210,6 +219,7 @@ fn main() {
         let opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(titlebar),
+            app_owns_titlebar_drag: cfg!(target_os = "macos"),
             ..Default::default()
         };
 

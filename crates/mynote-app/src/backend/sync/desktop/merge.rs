@@ -62,8 +62,46 @@ fn map(base: &Value, local: &Value, remote: &Value) -> Value {
     Value::Object(out)
 }
 
+// Both devices start from the same checkpoint. Combine only their new opens,
+// even when they independently reached the same count. Clearing history wins
+// over a concurrent increment. An older client can omit the entire map.
+fn merge_usage(base: &Value, local: &Value, remote: &Value) -> Value {
+    let Some(left) = local.as_object() else {
+        return remote.clone();
+    };
+    let Some(right) = remote.as_object() else {
+        return local.clone();
+    };
+    let mut result = right.clone();
+    if let Some(old) = base.as_object() {
+        for id in old.keys() {
+            if !left.contains_key(id) {
+                result.remove(id);
+            }
+        }
+    }
+    for (id, count) in left {
+        let previous = base.get(id).and_then(Value::as_u64);
+        let Some(theirs) = right.get(id).and_then(Value::as_u64) else {
+            if previous.is_none() {
+                result.insert(id.clone(), count.clone());
+            }
+            continue;
+        };
+        let Some(ours) = count.as_u64() else { continue };
+        let old = previous.unwrap_or_default();
+        let merged = if ours < old || theirs < old {
+            ours.min(theirs)
+        } else {
+            ours.saturating_add(theirs - old)
+        };
+        result.insert(id.clone(), Value::from(merged));
+    }
+    Value::Object(result)
+}
+
 pub(crate) fn workspace(base: &Value, local: &Value, remote: &Value) -> Value {
-    // A v0.6.6 checkpoint omits these keys entirely. Only an explicit empty
+    // Older checkpoints may omit these keys entirely. Only an explicit empty
     // map/list in a newer checkpoint can clear them.
     let mut out = merge_fields(base, local, remote);
     // Concurrent first saves use independent IDs. Reconcile by target, retaining the
@@ -81,6 +119,13 @@ pub(crate) fn workspace(base: &Value, local: &Value, remote: &Value) -> Value {
         }
     }
     if local.is_object() && remote.is_object() && out.is_object() {
+        if local.get("open_counts").is_some() || remote.get("open_counts").is_some() {
+            out["open_counts"] = merge_usage(
+                &base["open_counts"],
+                &local["open_counts"],
+                &remote["open_counts"],
+            );
+        }
         for key in ["reminders", "searches", "smart_searches"] {
             if out.get(key).is_none()
                 && let Some(saved) = local.get(key).or_else(|| remote.get(key))
@@ -117,19 +162,17 @@ fn merge_fields(base: &Value, local: &Value, remote: &Value) -> Value {
         return out;
     }
     for key in ["list_sorts", "positions", "todo", "reminders"] {
-        if base[key].is_object() && local[key].is_object() && remote[key].is_object() {
-            out[key] = map(&base[key], &local[key], &remote[key]);
+        if local[key].is_object() && remote[key].is_object() {
+            if base[key].is_object() {
+                out[key] = map(&base[key], &local[key], &remote[key]);
+            } else if base.get(key).is_none() && key == "reminders" {
+                out[key] = map(
+                    &Value::Object(Default::default()),
+                    &local[key],
+                    &remote[key],
+                );
+            }
         }
-    }
-    if base.get("reminders").is_none()
-        && local["reminders"].is_object()
-        && remote["reminders"].is_object()
-    {
-        out["reminders"] = map(
-            &Value::Object(Default::default()),
-            &local["reminders"],
-            &remote["reminders"],
-        );
     }
     for (key, field) in [("recent", "id"), ("collapsed", ""), ("smart_searches", "")] {
         if local[key].is_array()
@@ -185,6 +228,35 @@ pub(crate) fn canonical_workspace(workspace: &mut Value) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn concurrent_usage_counts_deltas_and_respects_clearing() {
+        let before = json!({"open_counts":{"n":5}});
+        let once = json!({"open_counts":{"n":6}});
+        let more = json!({"open_counts":{"n":8}});
+        let cleared = json!({"open_counts":{}});
+        assert_eq!(workspace(&before, &once, &once)["open_counts"]["n"], 7);
+        assert_eq!(workspace(&before, &more, &once)["open_counts"]["n"], 9);
+        assert_eq!(workspace(&before, &once, &more)["open_counts"]["n"], 9);
+        assert_eq!(workspace(&before, &cleared, &more), cleared);
+        assert_eq!(workspace(&before, &more, &cleared), cleared);
+        assert_eq!(workspace(&before, &before, &more), more);
+    }
+
+    #[test]
+    fn note_usage_merges_per_note_and_survives_older_clients() {
+        let old = json!({"active":0});
+        let a = json!({"active":0,"open_counts":{"a":2}});
+        let b = json!({"active":0,"open_counts":{"b":3}});
+        let both = workspace(&old, &a, &b);
+        assert_eq!(both["open_counts"], json!({"a":2,"b":3}));
+        assert_eq!(
+            workspace(&a, &both, &old)["open_counts"],
+            both["open_counts"]
+        );
+        let more = json!({"active":0,"open_counts":{"a":5,"b":3}});
+        assert_eq!(workspace(&both, &a, &more)["open_counts"], json!({"a":5}));
+    }
 
     #[test]
     fn one_alarm_per_target_after_offline_creation() {

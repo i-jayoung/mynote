@@ -5,8 +5,35 @@ use gpui::{AnyElement, HighlightStyle, StatefulInteractiveElement, StyledText};
 use gpui_component::Icon;
 use gpui_component::scroll::Scrollbar;
 use gpui_kit_assets::IconName as I;
+use jiff::civil::Date;
+use mynote_core::todos::{dates, valid_date};
 use pinyin::ToPinyin;
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, cmp::Reverse, rc::Rc};
+
+const RESULT_LIMIT: usize = 10;
+
+// Keep the best matches across the entire vault, creating task labels only
+// for candidates that make the cut. Equal ranks preserve source order.
+fn offer<K: Ord, T>(best: &mut Vec<(K, T)>, limit: usize, key: K, make: impl FnOnce() -> T) {
+    let at = best.partition_point(|(other, _)| *other <= key);
+    if at < limit {
+        if best.len() == limit {
+            best.pop();
+        }
+        best.insert(at, (key, make()));
+    }
+}
+
+fn nearest_task_date(today: Date, text: &str, heading: Option<Date>) -> Option<Date> {
+    dates(text)
+        .chain(heading)
+        .min_by_key(|&d| ((d - today).get_days().unsigned_abs(), Reverse(d)))
+}
+
+fn task_order(today: Date, date: Option<Date>, done: bool, exact: bool) -> impl Ord {
+    let distance = date.map_or(u32::MAX, |d| (d - today).get_days().unsigned_abs());
+    (!exact, distance, done, Reverse(date))
+}
 
 const ACTIONS: [&str; 10] = [
     "新建笔记",
@@ -78,6 +105,13 @@ fn fuzzy(text: &str, q: &str) -> bool {
     q.chars().all(|ch| it.any(|next| next == ch))
 }
 
+fn task_query(raw: &str) -> Option<&str> {
+    raw.strip_prefix("待办:")
+        .or_else(|| raw.strip_prefix("待办："))
+        .or_else(|| raw.strip_prefix("todo:"))
+        .map(str::trim_start)
+}
+
 #[derive(Default)]
 struct Query {
     text: String,
@@ -87,10 +121,13 @@ impl Query {
     fn new(raw: &str) -> Self {
         let mut q = Self::default();
         let mut words = vec![];
-        let lower = raw.to_lowercase();
+        let lower = task_query(raw).unwrap_or(raw).to_lowercase();
         for word in lower.split_whitespace() {
             if (word.len() > 1 && word.starts_with(['#', '@']))
-                || matches!(word, "is:pinned" | "is:encrypted" | "has:file" | "has:todo")
+                || matches!(
+                    word,
+                    "is:pinned" | "is:archived" | "is:encrypted" | "has:file" | "has:todo"
+                )
                 || word.starts_with("after:")
             {
                 q.filters.push(word.to_string())
@@ -104,6 +141,7 @@ impl Query {
     fn accepts(&self, n: &NoteSummary, a: &MyNoteApp) -> bool {
         self.filters.iter().all(|s| match s.as_str() {
             "is:pinned" => n.pinned,
+            "is:archived" => n.archived_at.is_some(),
             "is:encrypted" => n.encrypted,
             "has:file" => !n.encrypted && !a.search.files(&n.id).is_empty(),
             "has:todo" => {
@@ -167,6 +205,7 @@ fn row_layout(hits: &[Hit]) -> (Vec<RowLayout>, f32) {
                 0 if hit.meta == "智能搜索" => "收藏搜索",
                 0 => "最近搜索",
                 1 => "笔记",
+                5 => "待办事项",
                 6 => "命令",
                 _ => "其他结果",
             };
@@ -189,7 +228,7 @@ struct Key(String, bool, bool, u64, usize, usize, u64);
 pub(super) struct Finder {
     pub(super) history: bool,
     last_pointer: Option<gpui::Point<gpui::Pixels>>,
-    index: usize,
+    index: Option<usize>,
     scroll: ScrollHandle,
     cache: RefCell<Option<(Key, Rc<Vec<Hit>>)>>,
 }
@@ -212,11 +251,33 @@ fn mark(text: String, q: &str) -> StyledText {
     }))
 }
 impl MyNoteApp {
-    pub(super) fn reset_finder(&mut self, c: &mut Context<Self>) {
-        self.finder.index = 0;
+    pub(super) fn reset_finder(&mut self, w: &Window, c: &mut Context<Self>) {
+        self.finder.index = None;
+        self.finder.last_pointer = Some(w.mouse_position());
         self.finder.scroll.set_offset(Default::default());
         self.finder.invalidate();
         c.notify()
+    }
+    #[cfg(all(test, windows))]
+    pub(super) fn check_archive_finder(&mut self, id: &str, w: &mut Window, c: &mut Context<Self>) {
+        self.open_palette(w, c);
+        assert!(!self.finder_contains(id, c));
+        self.fill_query("is:archived".into(), w, c);
+        assert!(
+            self.hits(c)
+                .iter()
+                .any(|h| matches!(&h.target,Target::Note{id:note,..} if note==id)
+                    && h.meta.contains("已归档"))
+        );
+        self.fill_query("待办: is:archived 任务".into(), w, c);
+        let results = self.hits(c);
+        assert_eq!(results.len(), 1);
+        assert!(
+            matches!(&results[0].target, Target::Task(todos::Pin::Line{id:note,..}) if note==id)
+        );
+        self.choose_result(false, w, c);
+        assert_eq!(self.view, "tasks");
+        assert_eq!(self.active_note.as_ref().map(|n| n.id.as_str()), Some(id));
     }
     #[cfg(all(test, windows))]
     pub(super) fn finder_contains(&self, id: &str, c: &App) -> bool {
@@ -245,8 +306,10 @@ impl MyNoteApp {
         let q = Query::new(&raw);
         let text = &q.text;
         let related = !pick && !raw.is_empty();
+        let tasks_only = !pick && task_query(&raw).is_some();
         let matches = |s: &str| {
-            s.to_lowercase().contains(text)
+            text.is_empty()
+                || s.to_lowercase().contains(text)
                 || (!text.is_empty() && aliases(s).contains(text))
                 || fuzzy(&s.to_lowercase(), text)
         };
@@ -265,15 +328,27 @@ impl MyNoteApp {
                     });
                 }
             }
-        } else {
+        } else if !tasks_only {
             let mut ordered = Vec::new();
+            let recent: std::collections::HashMap<_, _> = self
+                .workspace
+                .recent
+                .iter()
+                .map(|v| (v.id.as_str(), v.time))
+                .collect();
+            let limit = if pick { 100 } else { RESULT_LIMIT };
             for n in &self.notes {
-                if (pick && (self.workspace.id() == Some(&n.id) || !self.split_eligible(n)))
+                if (raw.is_empty() && n.archived_at.is_some())
+                    || (pick && (self.workspace.id() == Some(&n.id) || !self.split_eligible(n)))
                     || !q.accepts(n, self)
                 {
                     continue;
                 }
-                let title = n.title.to_lowercase();
+                let title = if text.is_empty() {
+                    String::new()
+                } else {
+                    n.title.to_lowercase()
+                };
                 let rank = if text.is_empty() || title == *text {
                     0
                 } else if title.contains(text) {
@@ -287,20 +362,36 @@ impl MyNoteApp {
                 } else {
                     continue;
                 };
-                ordered.push((rank, n));
-                if text.is_empty() && ordered.len() == 100 {
+                let usage = (!pick).then(|| {
+                    (
+                        Reverse(
+                            self.workspace
+                                .open_counts
+                                .get(&n.id)
+                                .copied()
+                                .unwrap_or_default(),
+                        ),
+                        Reverse(recent.get(n.id.as_str()).copied()),
+                        Reverse(n.updated),
+                    )
+                });
+                offer(&mut ordered, limit, (rank, usage), || n);
+                if pick && text.is_empty() && ordered.len() == limit {
                     break;
                 }
             }
-            ordered.sort_by_key(|p| p.0);
-            for (_, n) in ordered.into_iter().take(100) {
+            for (_, n) in ordered {
                 out.push(Hit {
                     name: if n.title.is_empty() {
                         "无标题".into()
                     } else {
                         n.title.clone()
                     },
-                    meta: self.folder_names.label(&n.folder),
+                    meta: if n.archived_at.is_some() {
+                        format!("已归档 · {}", self.folder_names.label(&n.folder))
+                    } else {
+                        self.folder_names.label(&n.folder)
+                    },
                     kind: 1,
                     target: Target::Note {
                         id: n.id.clone(),
@@ -309,7 +400,7 @@ impl MyNoteApp {
                 })
             }
         }
-        if related && q.filters.is_empty() {
+        if related && !tasks_only && q.filters.is_empty() {
             for f in self.ordered_folders() {
                 let name = self.folder_names.label(&f.path);
                 if matches(&name) {
@@ -333,71 +424,109 @@ impl MyNoteApp {
                 }
             }
         }
-        if related {
-            if q.filters.is_empty() {
-                for item in self
-                    .todos
-                    .store
-                    .items
-                    .iter()
-                    .filter(|i| matches(&i.text))
-                    .take(100)
-                {
-                    out.push(Hit {
-                        name: item.text.clone(),
-                        meta: format!(
-                            "{} · {}",
-                            if item.done { "已完成" } else { "待办" },
-                            item.date
-                        ),
-                        kind: 5,
-                        target: Target::Task(todos::Pin::Item(item.id.clone())),
-                    })
+        if !pick && !history {
+            let today = mynote_core::clock::local_now().date();
+            let exact = |s: &str| !text.is_empty() && s.to_lowercase() == *text;
+            let mut tasks = Vec::new();
+            let mut files = Vec::new();
+            let pending = q.filters.iter().any(|s| s == "has:todo");
+            // Search the entire task store, independent of the middle pane's date,
+            // status, scroll and text filters. Note-only filters exclude standalone tasks.
+            if q.filters.iter().all(|s| s == "has:todo") {
+                for item in &self.todos.store.items {
+                    if pending && item.done || !matches(&item.text) {
+                        continue;
+                    }
+                    offer(
+                        &mut tasks,
+                        RESULT_LIMIT,
+                        task_order(today, valid_date(&item.date), item.done, exact(&item.text)),
+                        || Hit {
+                            name: item.text.clone(),
+                            meta: format!(
+                                "{} · {}",
+                                if item.done {
+                                    "已完成"
+                                } else {
+                                    "独立待办"
+                                },
+                                item.date
+                            ),
+                            kind: 5,
+                            target: Target::Task(todos::Pin::Item(item.id.clone())),
+                        },
+                    );
                 }
             }
             for n in &self.notes {
                 if n.encrypted || !q.accepts(n, self) {
                     continue;
                 }
-                for (name, path) in self
-                    .search
-                    .files(&n.id)
-                    .iter()
-                    .filter(|(name, _)| matches(name))
-                    .take(100)
-                {
-                    out.push(Hit {
-                        name: name.clone(),
-                        meta: n.title.clone(),
-                        kind: 4,
-                        target: Target::File {
-                            id: n.id.clone(),
-                            path: path.clone(),
-                        },
-                    })
-                }
-                if !n.ignore_tasks
-                    && let Some(d) = self.search.knowledge.get(&n.id)
-                {
-                    for task in d.tasks.iter().filter(|t| matches(&t.text)).take(100) {
-                        out.push(Hit {
-                            name: task.text.clone(),
-                            meta: format!(
-                                "{} · {}",
-                                if task.checked { "已完成" } else { "待办" },
-                                n.title
-                            ),
-                            kind: 5,
-                            target: Target::Task(todos::Pin::line(&n.id, task)),
-                        })
+                if related && !tasks_only && files.len() < 100 {
+                    for (name, path) in self
+                        .search
+                        .files(&n.id)
+                        .iter()
+                        .filter(|(name, _)| matches(name))
+                        .take(100 - files.len())
+                    {
+                        files.push(Hit {
+                            name: name.clone(),
+                            meta: if n.archived_at.is_some() {
+                                format!("已归档 · {}", n.title)
+                            } else {
+                                n.title.clone()
+                            },
+                            kind: 4,
+                            target: Target::File {
+                                id: n.id.clone(),
+                                path: path.clone(),
+                            },
+                        });
                     }
                 }
-                if out.len() > 450 {
-                    break;
+                if !n.ignore_tasks
+                    && let Some(doc) = self.search.knowledge.get(&n.id)
+                    && !doc.tasks.is_empty()
+                {
+                    let heading = valid_date(&n.title);
+                    for task in &doc.tasks {
+                        if pending && task.checked || !matches(&task.text) {
+                            continue;
+                        }
+                        let status = if task.checked {
+                            "已完成"
+                        } else {
+                            "笔记待办"
+                        };
+                        let source = if n.archived_at.is_some() {
+                            "已归档 · "
+                        } else {
+                            ""
+                        };
+                        let date = nearest_task_date(today, &task.text, heading);
+                        offer(
+                            &mut tasks,
+                            RESULT_LIMIT,
+                            task_order(today, date, task.checked, exact(&task.text)),
+                            || Hit {
+                                name: task.text.clone(),
+                                meta: format!(
+                                    "{status} · {source}{} · 第 {} 行",
+                                    n.title, task.line
+                                ),
+                                kind: 5,
+                                target: Target::Task(todos::Pin::line(&n.id, task)),
+                            },
+                        );
+                    }
                 }
             }
+            let first = out.iter().take_while(|h| h.kind == 1).count();
+            out.splice(first..first, tasks.into_iter().map(|(_, hit)| hit));
+            out.extend(files);
         }
-        if !pick && !history && q.filters.is_empty() {
+        if !pick && !history && !tasks_only && q.filters.is_empty() {
             for (i, name) in ACTIONS.iter().enumerate() {
                 // A partial search followed by Enter must never write an API sample.
                 if matches(name) && (i != 6 || text.is_empty() || text == &name.to_lowercase()) {
@@ -410,7 +539,7 @@ impl MyNoteApp {
                 }
             }
         }
-        if !pick && !text.is_empty() && q.filters.is_empty() {
+        if !pick && !tasks_only && !text.is_empty() && q.filters.is_empty() {
             out.push(Hit {
                 name: format!("新建「{raw}」"),
                 meta: "创建笔记".into(),
@@ -429,21 +558,24 @@ impl MyNoteApp {
             i.set_value(s, w, c);
             i.focus(w, c)
         });
-        self.reset_finder(c)
+        self.reset_finder(w, c)
     }
     pub(super) fn choose_result(&mut self, keep: bool, w: &mut Window, c: &mut Context<Self>) {
         if self.overlay != ActiveOverlay::Palette {
             return;
         }
         let result = self.hits(c);
-        let Some(hit) = result.get(self.finder.index.min(result.len().saturating_sub(1))) else {
+        let q = self.palette_input.read(c).value().trim().to_owned();
+        if self.finder.index.is_none() && q.is_empty() && !self.tab_ui.pick_side {
+            return;
+        }
+        let Some(hit) = result.get(self.finder.index.unwrap_or(0)) else {
             return;
         };
         if let Target::Search(s) = &hit.target {
             self.fill_query(s.clone(), w, c);
             return;
         }
-        let q = self.palette_input.read(c).value().trim().to_owned();
         if !self.tab_ui.pick_side && !q.is_empty() && q.len() <= 256 && !self.workspace.paused {
             let list = &mut self.workspace.searches;
             list.retain(|s| s != &q);
@@ -511,17 +643,18 @@ impl MyNoteApp {
         if count == 0 {
             return false;
         }
-        let idx = self.finder.index.min(count - 1);
-        self.finder.index = match ev.keystroke.key.as_str() {
-            "down" => (idx + 1) % count,
-            "up" => (idx + count - 1) % count,
+        let current = self.finder.index.filter(|&i| i < count);
+        let idx = match ev.keystroke.key.as_str() {
+            "down" => current.map_or(0, |i| (i + 1) % count),
+            "up" => current.map_or(count - 1, |i| (i + count - 1) % count),
             _ => return false,
         };
+        self.finder.index = Some(idx);
         let scroll = &self.finder.scroll;
         let (rows, _) = row_layout(&hits);
-        let y = rows[self.finder.index].top;
+        let y = rows[idx].top;
         let h = f32::from(scroll.bounds().size.height).max(HEIGHT);
-        let top = if self.finder.index == 0 {
+        let top = if idx == 0 {
             0.
         } else {
             (-f32::from(scroll.offset().y)).clamp((y + HEIGHT - h).max(0.), y)
@@ -539,7 +672,6 @@ impl MyNoteApp {
         let width = (vp.width - px(32.)).min(px(580.));
         let max_height = (vp.height - px(if pick { 210. } else { 180. })).clamp(px(108.), px(380.));
         let hits = self.hits(c);
-        let idx = self.finder.index.min(hits.len().saturating_sub(1));
         let scroll = &self.finder.scroll;
         let (rows, total) = row_layout(&hits);
         let height = if hits.is_empty() {
@@ -561,6 +693,8 @@ impl MyNoteApp {
         if hits.is_empty() {
             list = list.child(div().p(px(16.)).text_color(t::fg3()).child(if pick {
                 "没有匹配的其他笔记"
+            } else if task_query(&raw).is_some() {
+                "没有匹配的待办事项"
             } else {
                 "没有匹配项"
             }));
@@ -584,7 +718,7 @@ impl MyNoteApp {
                 );
             }
             cursor = row_layout.top + HEIGHT;
-            let chosen = i == idx;
+            let chosen = self.finder.index == Some(i);
             let snippet = match &hit.target {
                 Target::Note {
                     id,
@@ -612,7 +746,7 @@ impl MyNoteApp {
                 .items_center()
                 .gap(px(10.))
                 .rounded(px(7.))
-                .list_feedback(chosen)
+                .cursor_pointer()
                 .when(chosen, |s| s.bg(t::amber_bg()))
                 .child(
                     Icon::new(result_icon(hit))
@@ -628,13 +762,13 @@ impl MyNoteApp {
                     if a.finder.last_pointer.replace(e.position) == Some(e.position) {
                         return;
                     }
-                    if e.pressed_button.is_none() && a.finder.index != i {
-                        a.finder.index = i;
+                    if e.pressed_button.is_none() && a.finder.index != Some(i) {
+                        a.finder.index = Some(i);
                         c.notify()
                     }
                 }))
                 .on_click(c.listener(move |a, _, w, c| {
-                    a.finder.index = i;
+                    a.finder.index = Some(i);
                     a.choose_result(false, w, c)
                 }))
                 .child(
@@ -664,7 +798,11 @@ impl MyNoteApp {
                 .when((1..=5).contains(&hit.kind), |row| {
                     row.child(
                         div()
-                            .max_w(px(100.))
+                            .max_w(if hit.kind == 5 {
+                                width * 0.42
+                            } else {
+                                px(100.)
+                            })
                             .truncate()
                             .text_size(px(11.5))
                             .text_color(t::fg3())
@@ -731,7 +869,7 @@ impl MyNoteApp {
                     })
                     .on_click(c.listener(|a, _, w, c| {
                         a.finder.history = !a.finder.history;
-                        a.reset_finder(c);
+                        a.reset_finder(w, c);
                         a.palette_input.update(c, |i, c| i.focus(w, c));
                     })),
             );
@@ -748,7 +886,7 @@ impl MyNoteApp {
                             a.workspace.searches.clear();
                             a.finder.history = !a.workspace.smart_searches.is_empty();
                             a.checkpoint_workspace(true, c);
-                            a.reset_finder(c);
+                            a.reset_finder(w, c);
                             a.palette_input.update(c, |i, c| i.focus(w, c));
                         })),
                 );
@@ -762,7 +900,7 @@ impl MyNoteApp {
                     .text_color(if saved { t::amber() } else { t::fg3() })
                     .hover(|s| s.text_color(t::amber()))
                     .child(if saved { "取消收藏" } else { "收藏" })
-                    .on_click(c.listener(move |a, _, _, c| {
+                    .on_click(c.listener(move |a, _, w, c| {
                         let saved = &mut a.workspace.smart_searches;
                         if saved.contains(&raw) {
                             saved.retain(|s| s != &raw)
@@ -773,7 +911,7 @@ impl MyNoteApp {
                             return;
                         }
                         a.checkpoint_workspace(true, c);
-                        a.reset_finder(c)
+                        a.reset_finder(w, c)
                     })),
             )
         }
@@ -817,14 +955,30 @@ pub(super) fn check_navigation(view: &Entity<MyNoteApp>, w: &mut Window, c: &mut
         bounds.size.width > px(260.) && bounds.size.width <= px(581.),
         "{bounds:?}"
     );
+    let hits = view.read(c).hits(c);
+    let (suggestions, commands) = hits.split_at(hits.partition_point(|hit| hit.kind != 6));
+    assert_eq!(commands.len(), ACTIONS.len());
+    assert!(suggestions.iter().all(|hit| matches!(hit.kind, 1 | 5)));
+    for (i, hit) in commands.iter().enumerate() {
+        assert_eq!(hit.name, ACTIONS[i]);
+        assert!(matches!(hit.target, Target::Cmd(index) if index == i));
+    }
     assert!(
         view.read(c)
-            .hits(c)
-            .iter()
-            .all(|hit| matches!(hit.kind, 1 | 6))
+            .palette_input
+            .read(c)
+            .focus_handle(c)
+            .is_focused(w)
     );
-    let count = view.read(c).hits(c).len();
-    assert!(count > 1);
+    assert_eq!(view.read(c).finder.index, None);
+    view.update(c, |a, c| {
+        a.choose_result(false, w, c);
+        assert!(a.overlay == ActiveOverlay::Palette);
+    });
+    for kind in [1, 5] {
+        assert!(suggestions.iter().filter(|h| h.kind == kind).count() <= RESULT_LIMIT);
+    }
+    let count = hits.len();
     w.dispatch_event(
         gpui::PlatformInput::KeyDown(KeyDownEvent {
             keystroke: gpui::Keystroke::parse("up").unwrap(),
@@ -834,7 +988,7 @@ pub(super) fn check_navigation(view: &Entity<MyNoteApp>, w: &mut Window, c: &mut
         c,
     );
     w.draw(c).clear(c);
-    assert_eq!(view.read(c).finder.index, count - 1);
+    assert_eq!(view.read(c).finder.index, Some(count - 1));
     w.dispatch_event(
         gpui::PlatformInput::KeyDown(KeyDownEvent {
             keystroke: gpui::Keystroke::parse("down").unwrap(),
@@ -844,11 +998,39 @@ pub(super) fn check_navigation(view: &Entity<MyNoteApp>, w: &mut Window, c: &mut
         c,
     );
     w.draw(c).clear(c);
-    assert_eq!(view.read(c).finder.index, 0);
+    assert_eq!(view.read(c).finder.index, Some(0));
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn suggestions_take_the_best_ten_even_late_in_the_list() {
+        let mut best = vec![];
+        for opens in 0..150 {
+            offer(&mut best, RESULT_LIMIT, Reverse(opens), || opens);
+        }
+        assert_eq!(
+            best.into_iter().map(|(_, n)| n).collect::<Vec<_>>(),
+            (140..150).rev().collect::<Vec<_>>()
+        );
+    }
+    #[test]
+    fn tasks_prefer_nearby_dates_and_exact_matches() {
+        let today = valid_date("2026-12-31").unwrap();
+        assert_eq!(
+            nearest_task_date(today, "2026-12-01 和 2026-12-31", None),
+            Some(today)
+        );
+        assert_eq!(
+            nearest_task_date(today, "2027-01-04", Some(today)),
+            Some(today)
+        );
+        let key = |day: &str, done| task_order(today, valid_date(day), done, false);
+        assert!(key("2026-12-31", false) < key("2026-12-31", true));
+        assert!(key("2027-01-01", false) < key("2026-12-29", false));
+        assert!(key("2026-12-29", false) < key("", false));
+        assert!(task_order(today, None, false, true) < key("2026-12-31", false));
+    }
     #[test]
     fn compact_snippet_requires_a_match_and_stays_on_one_line() {
         let body = format!("{}\n测试查找\r\n更多", "前文".repeat(400));
@@ -869,9 +1051,9 @@ mod tests {
         let (rows, total) = row_layout(&hits);
         assert_eq!(
             rows.iter().filter_map(|r| r.heading).collect::<Vec<_>>(),
-            ["笔记", "其他结果", "命令"]
+            ["笔记", "其他结果", "待办事项", "命令"]
         );
-        assert_eq!(rows[4].top, 6. + 3. * HEADING + 4. * (HEIGHT + GAP));
+        assert_eq!(rows[4].top, 6. + 4. * HEADING + 4. * (HEIGHT + GAP));
         assert_eq!(total, rows[4].top + HEIGHT + 6.);
     }
     #[test]
@@ -879,6 +1061,10 @@ mod tests {
         let q = Query::new(" @代购 #客户 has:todo after:2026-01-01 报价 USD ");
         assert_eq!(q.text, "报价 usd");
         assert_eq!(q.filters.len(), 4);
+        assert_eq!(terms("待办：#客户 项目"), "项目");
+        assert_eq!(terms("todo: 采购"), "采购");
+        assert_eq!(terms("待办: "), "");
+        assert_eq!(terms("is:archived 报价"), "报价");
         assert_eq!(aliases("客户计划"), "kehujihua\nkhjh");
         assert!(fuzzy("客户内容计划", "客计"));
         assert!(!fuzzy("客户", "户客"));

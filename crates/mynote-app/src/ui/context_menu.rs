@@ -16,6 +16,21 @@ use gpui_component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName as LucideIcon;
 use std::time::Duration;
 
+// Keep action icons independent of the label, including on hover and in submenus.
+pub(super) fn menu_icon(name: impl Into<Icon>, destructive: bool) -> Icon {
+    Icon::new(name)
+        .xsmall()
+        .text_color(if destructive { t::red() } else { t::fg2() })
+}
+
+fn archive_item(archive: bool) -> gpui::Stateful<gpui::Div> {
+    if archive {
+        super::cascade::item("归档笔记", LucideIcon::Archive, false)
+    } else {
+        super::cascade::item("取消归档", LucideIcon::ArchiveRestore, false)
+    }
+}
+
 pub(super) fn label_width(w: &Window, text: &str) -> f32 {
     let s = text.lines().next().unwrap_or_default();
     f32::from(
@@ -46,7 +61,7 @@ impl MyNoteApp {
         let local_storage = super::show_local_storage(&self.config);
         use super::batch::Action;
         use super::cascade::{item, split};
-        let limit = (((f32::from(bounds.height) - if local_storage { 448. } else { 382. }) / 32.)
+        let limit = (((f32::from(bounds.height) - if local_storage { 480. } else { 414. }) / 32.)
             as usize)
             .clamp(2, 6);
         let measured = |label: &str| (label_width(window, label) + 58.).max(121.);
@@ -141,10 +156,10 @@ impl MyNoteApp {
                         .iter()
                         .filter(|n| n.pinned && self.batch.ids.contains(&n.id))
                         .count();
-                    if pinned < count {
+                    if self.view != "archive" && pinned < count {
                         actions.push(("置顶笔记", LucideIcon::Star, Action::Pin))
                     }
-                    if pinned > 0 {
+                    if self.view != "archive" && pinned > 0 {
                         actions.push(("取消置顶", LucideIcon::PinOff, Action::Unpin))
                     }
                     if self.view.starts_with("t:") {
@@ -184,6 +199,20 @@ impl MyNoteApp {
                     }
                     rows.push(split());
                     add_row(&mut est_h, 7.);
+                    let archive = self.view != "archive";
+                    rows.push(
+                        archive_item(archive)
+                            .on_click(cx.listener(move |a, _, w, c| {
+                                a.archive_notes(
+                                    a.batch.ids.iter().cloned().collect(),
+                                    archive,
+                                    w,
+                                    c,
+                                )
+                            }))
+                            .into_any_element(),
+                    );
+                    add_row(&mut est_h, 30.);
                     rows.push(
                         item("删除笔记", LucideIcon::X, true)
                             .on_click(cx.listener(|a, _, w, c| {
@@ -218,11 +247,7 @@ impl MyNoteApp {
                         .text_color(t::fg())
                         .hover(|s| s.bg(t::bg3()))
                         .gap(px(8.))
-                        .child(
-                            Icon::new(LucideIcon::SquareCheck)
-                                .xsmall()
-                                .text_color(t::fg2()),
-                        )
+                        .child(menu_icon(LucideIcon::SquareCheck, false))
                         .child("多选")
                         .on_click(cx.listener(move |a, _, w, c| {
                             a.context_menu = None;
@@ -277,6 +302,10 @@ impl MyNoteApp {
                             .into_any_element(),
                     );
                 } else {
+                    let archived = self
+                        .notes
+                        .iter()
+                        .any(|n| &n.id == note_id && n.archived_at.is_some());
                     let reminder_id = note_id.clone();
                     let id_open = note_id.clone();
                     let id_pin = note_id.clone();
@@ -311,7 +340,7 @@ impl MyNoteApp {
                                 this.context_menu = None;
                                 this.select_note(Some(id_open.clone()), window, cx);
                             }))
-                            .child(Icon::new(IconName::File).xsmall().text_color(t::fg3()))
+                            .child(menu_icon(IconName::File, false))
                             .child("打开笔记")
                             .into_any_element(),
                     );
@@ -336,59 +365,62 @@ impl MyNoteApp {
                                     c,
                                 );
                             }))
-                            .child(Icon::new(LucideIcon::Bell).xsmall().text_color(t::fg3()))
+                            .child(menu_icon(LucideIcon::Bell, false))
                             .child("设置提醒")
                             .into_any_element(),
                     );
-                    rows.push(
-                        h_flex()
-                            .id("ctx-pin")
-                            .h(px(30.))
-                            .flex_shrink_0()
-                            .px(px(10.))
-                            .gap(px(8.))
-                            .items_center()
-                            .rounded(px(6.))
-                            .text_size(px(12.5))
-                            .text_color(t::fg())
-                            .hover(|s| s.bg(t::bg3()))
-                            .active(|a| a.bg(t::bg4()))
-                            .pressable()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                this.toggle_pin_by_id(&id_pin, cx);
-                            }))
-                            .child(Icon::new(IconName::Star).xsmall().text_color(t::amber()))
-                            .child(pin_label)
-                            .into_any_element(),
-                    );
-                    rows.push(
-                        h_flex()
-                            .id("ctx-desktop-card")
-                            .h(px(30.))
-                            .flex_shrink_0()
-                            .px(px(10.))
-                            .gap(px(8.))
-                            .items_center()
-                            .rounded(px(6.))
-                            .text_size(px(12.5))
-                            .text_color(t::fg())
-                            .hover(|s| s.bg(t::bg3()))
-                            .active(|a| a.bg(t::bg4()))
-                            .pressable()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                this.open_note_desktop_card(id_desk.clone(), cx);
-                            }))
-                            .child(Icon::new(LucideIcon::Pin).xsmall().text_color(t::amber()))
-                            .child(if is_on_desktop {
-                                "聚焦桌面卡片"
-                            } else {
-                                "钉到桌面"
-                            })
-                            .into_any_element(),
-                    );
-                    add_row(&mut est_h, 30.0);
+                    if !archived {
+                        rows.push(
+                            h_flex()
+                                .id("ctx-pin")
+                                .h(px(30.))
+                                .flex_shrink_0()
+                                .px(px(10.))
+                                .gap(px(8.))
+                                .items_center()
+                                .rounded(px(6.))
+                                .text_size(px(12.5))
+                                .text_color(t::fg())
+                                .hover(|s| s.bg(t::bg3()))
+                                .active(|a| a.bg(t::bg4()))
+                                .pressable()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.toggle_pin_by_id(&id_pin, cx);
+                                }))
+                                .child(menu_icon(IconName::Star, false))
+                                .child(pin_label)
+                                .into_any_element(),
+                        );
+                        rows.push(
+                            h_flex()
+                                .id("ctx-desktop-card")
+                                .h(px(30.))
+                                .flex_shrink_0()
+                                .px(px(10.))
+                                .gap(px(8.))
+                                .items_center()
+                                .rounded(px(6.))
+                                .text_size(px(12.5))
+                                .text_color(t::fg())
+                                .hover(|s| s.bg(t::bg3()))
+                                .active(|a| a.bg(t::bg4()))
+                                .pressable()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.open_note_desktop_card(id_desk.clone(), cx);
+                                }))
+                                .child(menu_icon(LucideIcon::Pin, false))
+                                .child(if is_on_desktop {
+                                    "聚焦桌面卡片"
+                                } else {
+                                    "钉到桌面"
+                                })
+                                .into_any_element(),
+                        );
+                        add_row(&mut est_h, 30.0);
+                        add_row(&mut est_h, 30.);
+                    }
                     if is_on_desktop {
                         rows.push(
                             h_flex()
@@ -408,7 +440,7 @@ impl MyNoteApp {
                                     this.context_menu = None;
                                     this.toggle_note_desktop_card(id_desk_close.clone(), cx);
                                 }))
-                                .child(Icon::new(LucideIcon::PinOff).xsmall().text_color(t::fg3()))
+                                .child(menu_icon(LucideIcon::PinOff, false))
                                 .child("关闭桌面卡片")
                                 .into_any_element(),
                         );
@@ -441,7 +473,7 @@ impl MyNoteApp {
                                         cx,
                                     );
                                 }))
-                                .child(Icon::new(LucideIcon::Lock).xsmall().text_color(t::amber()))
+                                .child(menu_icon(LucideIcon::Lock, false))
                                 .child("加密笔记")
                                 .into_any_element(),
                         );
@@ -467,9 +499,7 @@ impl MyNoteApp {
                                         this.context_menu = None;
                                         this.lock_note(&id_lock, window, cx);
                                     }))
-                                    .child(
-                                        Icon::new(LucideIcon::Lock).xsmall().text_color(t::amber()),
-                                    )
+                                    .child(menu_icon(LucideIcon::Lock, false))
                                     .child("立即锁定")
                                     .into_any_element(),
                             );
@@ -493,11 +523,7 @@ impl MyNoteApp {
                                         this.context_menu = None;
                                         this.select_note(Some(id_unlock.clone()), window, cx);
                                     }))
-                                    .child(
-                                        Icon::new(LucideIcon::LockOpen)
-                                            .xsmall()
-                                            .text_color(t::unlocked()),
-                                    )
+                                    .child(menu_icon(LucideIcon::LockOpen, false))
                                     .child("解锁笔记")
                                     .into_any_element(),
                             );
@@ -528,11 +554,7 @@ impl MyNoteApp {
                                         cx,
                                     );
                                 }))
-                                .child(
-                                    Icon::new(LucideIcon::KeyRound)
-                                        .xsmall()
-                                        .text_color(t::fg3()),
-                                )
+                                .child(menu_icon(LucideIcon::KeyRound, false))
                                 .child("修改密码")
                                 .into_any_element(),
                         );
@@ -562,11 +584,7 @@ impl MyNoteApp {
                                         cx,
                                     );
                                 }))
-                                .child(
-                                    Icon::new(LucideIcon::LockOpen)
-                                        .xsmall()
-                                        .text_color(t::fg3()),
-                                )
+                                .child(menu_icon(LucideIcon::LockOpen, false))
                                 .child("取消加密")
                                 .into_any_element(),
                         );
@@ -590,7 +608,7 @@ impl MyNoteApp {
                                     this.context_menu = None;
                                     this.copy_str(fp_copy.clone(), "文件路径已复制", cx);
                                 }))
-                                .child(Icon::new(IconName::Copy).xsmall().text_color(t::fg3()))
+                                .child(menu_icon(IconName::Copy, false))
                                 .child("复制文件路径")
                                 .into_any_element(),
                         );
@@ -613,11 +631,7 @@ impl MyNoteApp {
                                     open_in_explorer(&fp_open);
                                     cx.notify();
                                 }))
-                                .child(
-                                    Icon::new(IconName::ExternalLink)
-                                        .xsmall()
-                                        .text_color(t::fg3()),
-                                )
+                                .child(menu_icon(IconName::ExternalLink, false))
                                 .child(if cfg!(target_os = "macos") {
                                     "在访达中显示"
                                 } else {
@@ -647,6 +661,15 @@ impl MyNoteApp {
                     add_row(&mut est_h, 7.0); // divider
                     add_row(&mut est_h, 30.0); // delete
                     rows.push(div().h(px(1.)).my(px(3.)).bg(t::line()).into_any_element());
+                    let id_archive = note_id.clone();
+                    rows.push(
+                        archive_item(!archived)
+                            .on_click(cx.listener(move |a, _, w, c| {
+                                a.archive_notes(vec![id_archive.clone()], !archived, w, c)
+                            }))
+                            .into_any_element(),
+                    );
+                    add_row(&mut est_h, 30.);
                     rows.push(
                         h_flex()
                             .id("ctx-delete")
@@ -664,7 +687,7 @@ impl MyNoteApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.request_delete_note(id_del.clone(), title_del.clone(), cx);
                             }))
-                            .child(Icon::new(IconName::Delete).xsmall().text_color(t::red()))
+                            .child(menu_icon(IconName::Delete, true))
                             .child("删除笔记")
                             .into_any_element(),
                     );
@@ -694,7 +717,7 @@ impl MyNoteApp {
                             this.context_menu = None;
                             this.create_new_note(None, None, Some(p_note.clone()), window, cx);
                         }))
-                        .child(Icon::new(IconName::File).xsmall().text_color(t::amber()))
+                        .child(menu_icon(IconName::File, false))
                         .child("在此新建笔记")
                         .into_any_element(),
                 );
@@ -719,7 +742,7 @@ impl MyNoteApp {
                                 cx,
                             );
                         }))
-                        .child(Icon::new(IconName::Plus).xsmall().text_color(t::amber()))
+                        .child(menu_icon(IconName::Plus, false))
                         .child("新建子文件夹")
                         .into_any_element(),
                 );
@@ -745,7 +768,7 @@ impl MyNoteApp {
                                 cx,
                             );
                         }))
-                        .child(Icon::new(IconName::Folder).xsmall().text_color(t::fg3()))
+                        .child(menu_icon(IconName::Folder, false))
                         .child("新建顶级文件夹")
                         .into_any_element(),
                 );
@@ -771,13 +794,7 @@ impl MyNoteApp {
                                 cx,
                             );
                         }))
-                        .child(
-                            div()
-                                .w(px(14.))
-                                .text_size(px(12.))
-                                .text_color(t::fg3())
-                                .child(Icon::new(LucideIcon::Pencil).xsmall()),
-                        )
+                        .child(menu_icon(LucideIcon::Pencil, false))
                         .child("重命名文件夹")
                         .into_any_element(),
                 );
@@ -799,7 +816,7 @@ impl MyNoteApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.request_delete_folder(p_del.clone(), cx);
                             }))
-                            .child(Icon::new(IconName::Delete).xsmall().text_color(t::red()))
+                            .child(menu_icon(IconName::Delete, true))
                             .child("删除文件夹")
                             .into_any_element(),
                     );
@@ -827,7 +844,7 @@ impl MyNoteApp {
                                 cx,
                             );
                         }))
-                        .child(Icon::new(IconName::Plus).xsmall().text_color(t::amber()))
+                        .child(menu_icon(IconName::Plus, false))
                         .child("新建文件夹")
                         .into_any_element(),
                 );
@@ -856,13 +873,7 @@ impl MyNoteApp {
                                 cx,
                             );
                         }))
-                        .child(
-                            div()
-                                .w(px(14.))
-                                .text_size(px(12.))
-                                .text_color(t::fg3())
-                                .child(Icon::new(LucideIcon::Pencil).xsmall()),
-                        )
+                        .child(menu_icon(LucideIcon::Pencil, false))
                         .child("重命名标签")
                         .into_any_element(),
                 );
@@ -883,7 +894,7 @@ impl MyNoteApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.request_delete_tag(t_del.clone(), cx);
                         }))
-                        .child(Icon::new(IconName::Delete).xsmall().text_color(t::red()))
+                        .child(menu_icon(IconName::Delete, true))
                         .child("删除标签")
                         .into_any_element(),
                 );
@@ -904,9 +915,9 @@ impl MyNoteApp {
                 add_row(&mut est_h, 30.0);
             }
             ContextMenuKind::Note { encrypted, .. } => {
-                // open + pin + (1 encrypt OR 3 encrypted actions) + (2 local path actions if local)
+                // Multi-select, open, reminder, labels, crypto and optional local path actions.
                 let action_rows =
-                    5 + if *encrypted { 3 } else { 1 } + if local_storage { 2 } else { 0 };
+                    4 + if *encrypted { 3 } else { 1 } + if local_storage { 2 } else { 0 };
                 for _ in 0..action_rows {
                     add_row(&mut est_h, 30.0);
                 }

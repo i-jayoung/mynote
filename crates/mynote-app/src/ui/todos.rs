@@ -2150,31 +2150,23 @@ impl MyNoteApp {
                                     ))
                                 })
                                 .child({
-                                    use gpui_component::Sizable as _;
                                     use gpui_kit_assets::IconName as I;
-                                    gpui_component::Icon::new(match label {
-                                        "编辑" => I::Pencil,
-                                        "设置提醒" => I::Bell,
-                                        "完成" => I::SquareCheck,
-                                        "取消完成" => I::Circle,
-                                        "移至今天" => I::Calendar,
-                                        "移至明天" => I::ArrowRight,
-                                        "钉到桌面" => I::Pin,
-                                        "从桌面移除" => I::PinOff,
-                                        "多选" => I::SquareCheck,
-                                        "忽略此笔记的待办" => I::EyeOff,
-                                        "删除" => I::X,
-                                        _ => I::CalendarDays,
-                                    })
-                                    .xsmall()
-                                    .text_color(
-                                        if label == "钉到桌面" {
-                                            t::amber()
-                                        } else if label == "删除" {
-                                            t::red()
-                                        } else {
-                                            t::fg2()
+                                    super::context_menu::menu_icon(
+                                        match label {
+                                            "编辑" => I::Pencil,
+                                            "设置提醒" => I::Bell,
+                                            "完成" => I::SquareCheck,
+                                            "取消完成" => I::Circle,
+                                            "移至今天" => I::Calendar,
+                                            "移至明天" => I::ArrowRight,
+                                            "钉到桌面" => I::Pin,
+                                            "从桌面移除" => I::PinOff,
+                                            "多选" => I::SquareCheck,
+                                            "忽略此笔记的待办" => I::EyeOff,
+                                            "删除" => I::X,
+                                            _ => I::CalendarDays,
                                         },
+                                        label == "删除",
                                     )
                                 })
                                 .child(if label == "完成" {
@@ -2699,7 +2691,11 @@ impl MyNoteApp {
                     .clone();
                 self.workspace.todo.selected.clear();
                 let saved_note = self.workspace.id().map(str::to_owned);
-                self.click_todo(&r, false, w, c);
+                self.open_palette(w, c);
+                self.palette_input
+                    .update(c, |i, c| i.set_value(LONG_TASK, w, c));
+                self.reset_finder(w, c);
+                self.choose_result(false, w, c);
                 assert!(self.active_note.is_none() && self.workspace.id().is_none());
                 assert_eq!(self.view, "tasks");
                 if let Some(id) = saved_note {

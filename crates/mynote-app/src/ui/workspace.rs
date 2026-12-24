@@ -89,6 +89,8 @@ pub(super) struct Workspace {
     pub active: usize,
     pub closed: Vec<Tab>,
     pub recent: Vec<Visit>,
+    // Per-workspace statistics, independent of the 100-entry recent list.
+    pub open_counts: HashMap<String, u64>,
     pub paused: bool,
     pub typewriter: bool,
     pub positions: HashMap<String, Position>,
@@ -144,8 +146,14 @@ impl Workspace {
             self.active = self.tabs.len() + live.active.min(live.tabs.len() - 1);
             self.tabs.append(&mut live.tabs);
         }
-        for visit in live.recent.into_iter().rev() {
-            self.record(&visit.id, visit.time);
+        if !self.paused {
+            for (id, count) in live.open_counts {
+                let saved = self.open_counts.entry(id).or_default();
+                *saved = saved.saturating_add(count);
+            }
+            for visit in live.recent.into_iter().rev() {
+                self.remember_visit(&visit.id, visit.time);
+            }
         }
         self.positions.extend(live.positions);
         self.list_sorts.extend(live.list_sorts);
@@ -190,6 +198,17 @@ impl Workspace {
         if self.paused {
             return;
         }
+        let count = self.open_counts.entry(id.to_owned()).or_default();
+        *count = count.saturating_add(1);
+        self.remember_visit(id, time);
+    }
+
+    pub fn forget_visits(&mut self, forget: impl Fn(&str) -> bool) {
+        self.recent.retain(|v| !forget(&v.id));
+        self.open_counts.retain(|id, _| !forget(id));
+    }
+
+    fn remember_visit(&mut self, id: &str, time: i64) {
         self.recent.retain(|visit| visit.id != id);
         self.recent.insert(
             0,
@@ -220,7 +239,7 @@ impl Workspace {
             tab.forward.retain(|id| keep(id));
         }
         self.active = before.min(self.tabs.len().saturating_sub(1));
-        self.recent.retain(|visit| keep(&visit.id));
+        self.forget_visits(|id| !keep(id));
         self.positions.retain(|id, _| keep(id));
     }
 
@@ -556,8 +575,29 @@ mod tests {
         workspace.record("6", 105);
         assert_eq!(workspace.recent[0].id, "5");
         workspace.open("6", true);
-        workspace.recent.clear();
+        assert_eq!(workspace.open_counts["5"], 2);
+        assert_eq!(workspace.open_counts["6"], 1);
+        assert_eq!(workspace.open_counts["0"], 1);
+        workspace.forget_visits(|_| true);
+        assert!(workspace.recent.is_empty() && workspace.open_counts.is_empty());
         assert_eq!(workspace.id(), Some("6"));
+    }
+
+    #[test]
+    fn startup_combines_counts_without_recounting_recent_rows() {
+        let mut saved: Workspace = serde_json::from_str("{}").unwrap();
+        saved.record("a", 1);
+        let mut live = Workspace::default();
+        live.record("a", 2);
+        live.record("a", 3);
+        live.record("b", 4);
+        saved.merge_startup(live);
+        assert_eq!(saved.open_counts["a"], 3);
+        assert_eq!(saved.recent.len(), 2);
+        saved.forget_visits(|id| id == "b");
+        assert!(!saved.open_counts.contains_key("b"));
+        saved.retain_notes(|_| false);
+        assert!(saved.open_counts.is_empty());
     }
 
     #[test]

@@ -12,6 +12,8 @@ pub struct Note {
     pub encrypted: bool,
     #[serde(default)]
     pub ignore_tasks: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<i64>,
     pub source: String, // "user" | "api" | "mcp"
     pub tags: Vec<String>,
     pub created: i64, // unix ms
@@ -32,6 +34,8 @@ pub struct NoteSummary {
     pub encrypted: bool,
     #[serde(default)]
     pub ignore_tasks: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<i64>,
     pub source: String,
     pub tags: Vec<String>,
     pub created: i64,
@@ -58,6 +62,7 @@ impl From<&Note> for NoteSummary {
             snippet,
             pinned: n.pinned,
             encrypted: n.encrypted,
+            archived_at: n.archived_at,
             ignore_tasks: n.ignore_tasks,
             source: n.source.clone(),
             tags: n.tags.clone(),

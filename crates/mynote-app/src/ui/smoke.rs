@@ -354,6 +354,7 @@ fn run_window(
                             return;
                         }
                         if !stress {
+                            check_archive(&view, handle.into(), cx).await;
                             cx.update(|c| {
                                 c.update_window(handle.into(), |_, w, c| {
                                     check_list_header(&view, w, c);
@@ -1989,14 +1990,111 @@ fn check_row_slide(
     );
     eprintln!("todo selection glides independently of row layout");
 }
+async fn check_archive(
+    view: &Entity<MyNoteApp>,
+    handle: gpui::AnyWindowHandle,
+    cx: &mut gpui::AsyncApp,
+) {
+    let (id, second, total) = cx.update(|c| {
+        handle
+            .update(c, |_, w, c| {
+                w.draw(c).clear(c);
+                let app = view.read(c);
+                let list = app.filtered_notes(c);
+                let id = list[0].id.clone();
+                let second = list[1].id.clone();
+                let total = list.len();
+                let target = app.folder_tree.nav_probe.borrow()["archive"].0.center();
+                let source = app.note_list_follow.card_center(0);
+                mouse_gesture(source, target, Default::default(), w, c);
+                assert!(
+                    view.read(c).batch_busy,
+                    "drop onto archive should start a metadata write"
+                );
+                (id, second, total)
+            })
+            .unwrap()
+    });
+    for step in 0..4 {
+        for _ in 0..150 {
+            cx.background_executor()
+                .timer(Duration::from_millis(25))
+                .await;
+            let ready = cx.update(|c| {
+                handle
+                    .update(c, |_, w, c| {
+                        w.draw(c).clear(c);
+                        let a = view.read(c);
+                        !a.batch_busy && a.refresh_job.is_none() && !a.pending_refresh
+                    })
+                    .unwrap()
+            });
+            if ready {
+                break;
+            }
+        }
+        cx.update(|c| {
+            handle
+                .update(c, |_, w, c| {
+                    view.update(c, |a, c| {
+                        assert!(!a.batch_busy);
+                        let archived =
+                            |id: &str| a.notes.iter().find(|n| n.id == id).unwrap().archived_at;
+                        match step {
+                            0 => {
+                                assert!(archived(&id).is_some());
+                                assert!(!a.filtered_notes(c).iter().any(|n| n.id == id));
+                                assert!(!a.recent_notes("").iter().any(|n| n.id == id));
+                                a.show_toast("另一条通知", false, c);
+                                assert!(a.archive.can_undo(&a.config));
+                                a.check_archive_finder(&id, w, c);
+                                a.undo_archive(w, c);
+                            }
+                            1 => {
+                                assert_eq!(archived(&id), None);
+                                a.view = "all".into();
+                                a.archive_notes(vec![id.clone(), second.clone()], true, w, c);
+                            }
+                            2 => {
+                                assert!(archived(&id).is_some() && archived(&second).is_some());
+                                a.view = "archive".into();
+                                assert_eq!(a.filtered_notes(c).len(), 2);
+                                a.archive_notes(vec![id.clone(), second.clone()], false, w, c);
+                            }
+                            _ => {
+                                assert_eq!(archived(&id), None);
+                                assert!(a.filtered_notes(c).is_empty());
+                                a.view = "all".into();
+                                assert_eq!(a.filtered_notes(c).len(), total);
+                                c.notify();
+                            }
+                        }
+                    });
+                    w.draw(c).clear(c);
+                })
+                .unwrap()
+        });
+    }
+    eprintln!("archive drop, task search, undo and bulk restore passed");
+}
+
 fn check_sidebar_colors(view: &Entity<MyNoteApp>, w: &mut Window, c: &mut App) {
     let rows = view.read(c).folder_tree.nav_probe.clone();
     w.draw(c).clear(c);
+    // Move off the selected item before changing views, as in a real click.
+    // Otherwise a stale layout hover can be hidden by the new pointer event.
     for (selected, hovered) in [
         ("all", "tasks"),
         ("all", "pinned"),
         ("pinned", "pinned"),
-        ("pinned", "tasks"),
+        ("pinned", "recent"),
+        ("recent", "recent"),
+        ("recent", "archive"),
+        ("archive", "archive"),
+        ("archive", "trash"),
+        ("trash", "trash"),
+        ("trash", "tasks"),
+        ("tasks", "tasks"),
         ("tasks", "pinned"),
         ("all", "all"),
     ] {
@@ -2013,13 +2111,17 @@ fn check_sidebar_colors(view: &Entity<MyNoteApp>, w: &mut Window, c: &mut App) {
             c.notify();
         });
         w.draw(c).clear(c);
-        for name in ["all", "tasks", "pinned"] {
+        for name in [
+            "all", "tasks", "pinned", "today", "recent", "api", "archive", "trash",
+        ] {
             let expected = if selected == name {
                 t::list_selected_text()
             } else if hovered == name || name == "all" {
                 t::fg()
-            } else {
+            } else if matches!(name, "pinned" | "tasks") {
                 t::fg2()
+            } else {
+                t::fg2().opacity(0.82)
             };
             assert_eq!(
                 rows.borrow()[name].1,

@@ -382,9 +382,11 @@ impl MyNoteApp {
         } else if self.is_trash_view() {
             vec!["恢复"]
         } else if self.view == "recent" {
-            vec!["移除记录", "移动", "置顶", "删除"]
+            vec!["移除记录", "移动", "置顶", "归档", "删除"]
+        } else if self.view == "archive" {
+            vec!["移动", "标签", "取消归档", "删除"]
         } else if self.view.starts_with("t:") {
-            vec!["移除标签", "标签", "移动", "删除"]
+            vec!["移除标签", "标签", "移动", "归档", "删除"]
         } else {
             vec![
                 "移动",
@@ -394,6 +396,7 @@ impl MyNoteApp {
                 } else {
                     "置顶"
                 },
+                "归档",
                 "删除",
             ]
         };
@@ -431,8 +434,15 @@ impl MyNoteApp {
                                     a.delete_selection(w, c)
                                 } else if tasks {
                                     a.todo_action(label, w, c)
+                                } else if matches!(label, "归档" | "取消归档") {
+                                    a.archive_notes(
+                                        a.batch.ids.iter().cloned().collect(),
+                                        label == "归档",
+                                        w,
+                                        c,
+                                    );
                                 } else if label == "移除记录" {
-                                    a.workspace.recent.retain(|v| !a.batch.ids.contains(&v.id));
+                                    a.workspace.forget_visits(|id| a.batch.ids.contains(id));
                                     a.batch = Default::default();
                                     a.checkpoint_workspace(true, c);
                                     c.notify()

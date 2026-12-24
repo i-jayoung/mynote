@@ -1,6 +1,7 @@
 //! Root GPUI view (`MyNoteApp`), keyboard actions, and core state/CRUD orchestration.
 
 mod app_lock;
+mod archive;
 mod assets;
 mod attachments;
 mod backup;
@@ -207,6 +208,7 @@ pub struct MyNoteApp {
     todos: todos::TodoUi,
     list_focus: FocusHandle,
     batch_busy: bool,
+    archive: archive::Transition,
     catalog_started: std::time::Instant,
     pending_refresh: bool,
     open_request: u64,
@@ -353,7 +355,7 @@ impl MyNoteApp {
         });
         let tag_input = cx.new(|cx| InputState::new(window, cx).placeholder("+ 标签"));
         let palette_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索笔记，或输入命令…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索笔记、待办，或输入命令…"));
         let link_picker_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索要关联的笔记标题、路径或标签...")
         });
@@ -604,7 +606,7 @@ impl MyNoteApp {
             |this, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
                     this.finder.history = false;
-                    this.reset_finder(cx)
+                    this.reset_finder(window, cx)
                 }
                 InputEvent::PressEnter { secondary, .. }
                     if this.overlay == ActiveOverlay::Palette =>
@@ -1086,6 +1088,7 @@ impl MyNoteApp {
             todos: Default::default(),
             list_focus: cx.focus_handle(),
             batch_busy: false,
+            archive: Default::default(),
             backend,
             focus_handle,
             overlay_focus: cx.focus_handle(),
@@ -1345,7 +1348,12 @@ impl MyNoteApp {
                 if self.active_note.is_none() && !self.is_trash_view() && !self.saving {
                     let initial = self.workspace.id().map(str::to_owned).or_else(|| {
                         (self.workspace.tabs.is_empty() && self.workspace.closed.is_empty())
-                            .then(|| self.notes.first().map(|n| n.id.clone()))
+                            .then(|| {
+                                self.notes
+                                    .iter()
+                                    .find(|n| n.archived_at.is_none())
+                                    .map(|n| n.id.clone())
+                            })
                             .flatten()
                     });
                     if let Some(id) = initial
@@ -1435,7 +1443,10 @@ impl MyNoteApp {
                             .ok()?;
                         notes.sort_by_key(|n| std::cmp::Reverse((n.pinned, n.updated)));
                         let tags = mynote_core::Vault::count_tags(
-                            notes.iter().flat_map(|n| n.tags.iter().cloned()),
+                            notes
+                                .iter()
+                                .filter(|n| n.archived_at.is_none())
+                                .flat_map(|n| n.tags.iter().cloned()),
                         );
                         if !vault.secure() {
                             let _ = vault.index_catalog(&notes);
@@ -1516,6 +1527,16 @@ impl MyNoteApp {
                     .is_some_and(|id| this.catalog_edits.contains(id));
                 this.merge_catalog_edits(&mut notes, &mut index, true);
                 this.notes = notes;
+                // A remote archive changes only metadata. Do not reload the editor
+                // or displace its caret when this is the only difference.
+                for live in [&mut this.active_note, &mut this.active_note_base]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(summary) = this.notes.iter().find(|n| n.id == live.id) {
+                        live.archived_at = summary.archived_at;
+                    }
+                }
                 this.search = index;
                 this.finder.invalidate();
                 this.todos.stamp = None;
@@ -1612,7 +1633,11 @@ impl MyNoteApp {
                     && this.active_note.is_none()
                     && this.workspace.tabs.is_empty()
                     && !this.is_trash_view()
-                    && let Some(first_id) = this.notes.first().map(|n| n.id.clone())
+                    && let Some(first_id) = this
+                        .notes
+                        .iter()
+                        .find(|n| n.archived_at.is_none())
+                        .map(|n| n.id.clone())
                 {
                     this.passive_select(Some(first_id), window, cx);
                 }
@@ -2506,8 +2531,11 @@ impl MyNoteApp {
     }
 
     pub(super) fn filtered_notes(&self, cx: &App) -> Vec<&NoteSummary> {
-        let rows = self.matching_notes(cx);
+        let mut rows = self.matching_notes(cx);
         let sort = self.list_sort();
+        if self.view == "archive" && sort == list_sort::ListSort::Default {
+            rows.sort_by_key(|n| std::cmp::Reverse(n.archived_at));
+        }
         if sort == list_sort::ListSort::Default || rows.len() < 2 {
             return rows;
         }
@@ -2547,6 +2575,9 @@ impl MyNoteApp {
         self.notes
             .iter()
             .filter(|n| {
+                if n.archived_at.is_some() != (v == "archive") {
+                    return false;
+                }
                 if v == "pinned" && !n.pinned {
                     return false;
                 }
@@ -2576,6 +2607,7 @@ impl MyNoteApp {
             "tasks" => "待办事项".into(),
             "pinned" => "置顶笔记".into(),
             "api" => "来自 AI / API".into(),
+            "archive" => "已归档".into(),
             "trash" => "回收站".into(),
             v if v.starts_with("f:") => self.folder_names.label(&v[2..]),
             v if v.starts_with("t:") => format!("#{}", &v[2..]),
@@ -2673,7 +2705,16 @@ impl MyNoteApp {
                 || self.view == "recent"
                 || !self.filtered_notes(cx).iter().any(|n| n.id == id);
             if still_missing {
-                self.view = "all".into();
+                self.view = if self
+                    .notes
+                    .iter()
+                    .any(|n| n.id == id && n.archived_at.is_some())
+                {
+                    "archive"
+                } else {
+                    "all"
+                }
+                .into();
                 self.view_switch_seq = self.view_switch_seq.wrapping_add(1);
                 self.prev_selected_idx = None;
                 self.note_list_follow.reset();
@@ -3523,11 +3564,11 @@ impl MyNoteApp {
     pub(super) fn request_delete_folder(&mut self, path: String, cx: &mut Context<Self>) {
         self.context_menu = None;
         let prefix = format!("{path}/");
-        if self
-            .notes
-            .iter()
-            .any(|note| note.encrypted && (note.folder == path || note.folder.starts_with(&prefix)))
-        {
+        if self.notes.iter().any(|note| {
+            note.encrypted
+                && note.archived_at.is_none()
+                && (note.folder == path || note.folder.starts_with(&prefix))
+        }) {
             self.show_toast("文件夹包含加密笔记，请先取消加密再删除", false, cx);
             return;
         }
@@ -3973,7 +4014,8 @@ impl MyNoteApp {
         self.tab_ui.pick_first = None;
         self.palette_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.finder = Default::default();
+        self.finder.history = false;
+        self.reset_finder(window, cx);
         self.open_overlay(ActiveOverlay::Palette, cx);
         self.palette_input.update(cx, |s, cx| s.focus(window, cx));
     }
@@ -4158,12 +4200,15 @@ impl MyNoteApp {
         self.backend.mark_internal_write();
         let res = self.backend.vault.read().unwrap().delete_folder(path);
         if let Err(e) = res {
+            self.refresh_vault_async(false, window, cx);
             self.show_toast(format!("删除文件夹失败：{e}"), false, cx);
         } else {
             self.remap_folder_settings(path, None, cx);
             let prefix = format!("{path}/");
             for note in &self.notes {
-                if note.folder == path || note.folder.starts_with(&prefix) {
+                if note.archived_at.is_none()
+                    && (note.folder == path || note.folder.starts_with(&prefix))
+                {
                     self.backend.remove_unlocked_password(&note.id);
                     desktop_card::DesktopCardManager::sync_note(&note.id, cx);
                 }
@@ -4177,7 +4222,7 @@ impl MyNoteApp {
             let first = self.filtered_notes(cx).first().map(|n| n.id.clone());
             self.select_note(first, window, cx);
             let message = if self.config.secure {
-                format!("已删除文件夹「{path}」，其中的笔记已移入应用回收站")
+                format!("已删除文件夹「{path}」，未归档笔记已移入应用回收站")
             } else if cfg!(target_os = "macos") {
                 format!("已将文件夹「{path}」移入废纸篓")
             } else {
@@ -4581,7 +4626,12 @@ impl MyNoteApp {
                             self.notes.iter().any(|n| &n.id == id)
                                 || self.trash_notes.iter().any(|n| &n.id == id)
                         })
-                        .or_else(|| self.notes.first().map(|n| n.id.clone()));
+                        .or_else(|| {
+                            self.notes
+                                .iter()
+                                .find(|n| n.archived_at.is_none())
+                                .map(|n| n.id.clone())
+                        });
                     self.select_note(target_id, window, cx);
 
                     let msg = if report.moved_files > 0 || report.moved_dirs > 0 {
@@ -4616,6 +4666,18 @@ impl MyNoteApp {
         is_api: bool,
         cx: &mut Context<Self>,
     ) {
+        self.timed_toast(msg, is_api, 2700, cx);
+    }
+
+    fn timed_toast(
+        &mut self,
+        msg: impl Into<String>,
+        is_api: bool,
+        ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        // A second notification must not consume the archive undo window.
+        let duration = Duration::from_millis(ms).max(self.archive.undo_remaining(&self.config));
         self.toast_seq = self.toast_seq.wrapping_add(1);
         self.toast_exiting = false;
         self.toast = Some(ToastState {
@@ -4624,9 +4686,7 @@ impl MyNoteApp {
         });
         cx.notify();
         self.toast_task = Some(cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(2700))
-                .await;
+            cx.background_executor().timer(duration).await;
             let keep = weak.update(cx, |this, cx| {
                 if this.toast.is_some() {
                     this.toast_exiting = true;
@@ -4642,6 +4702,7 @@ impl MyNoteApp {
                     .timer(Duration::from_millis(240))
                     .await;
                 let _ = weak.update(cx, |this, cx| {
+                    this.archive.clear_undo();
                     this.toast = None;
                     this.toast_exiting = false;
                     cx.notify();
@@ -5204,7 +5265,26 @@ impl Render for MyNoteApp {
                                     })
                                     .text_size(px(12.5))
                                     .text_color(t::fg())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(14.))
                                     .child(toast.message)
+                                    .when(!exiting && self.archive.can_undo(&self.config), |s| {
+                                        s.child(
+                                            div()
+                                                .id("undo-archive")
+                                                .cursor_pointer()
+                                                .text_color(t::amber())
+                                                .on_mouse_down(
+                                                    gpui::MouseButton::Left,
+                                                    cx.listener(|a, _, w, c| {
+                                                        c.stop_propagation();
+                                                        a.undo_archive(w, c)
+                                                    }),
+                                                )
+                                                .child("撤销归档操作"),
+                                        )
+                                    })
                                     .with_animation(
                                         toast_anim_id,
                                         Animation::new(Duration::from_millis(if exiting {

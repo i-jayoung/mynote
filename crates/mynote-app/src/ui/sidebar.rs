@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 fn navigation_accent(view: &str) -> gpui::Hsla {
     match view {
         "api" => t::violet(),
+        "archive" => t::archive_green(),
         "trash" => t::red(),
         _ => t::amber(),
     }
@@ -31,6 +32,9 @@ fn navigation_row(row: gpui::Stateful<gpui::Div>, active: bool) -> gpui::Statefu
     if active {
         row.bg(t::list_selected())
             .text_color(t::list_selected_text())
+            // Keep GPUI tracking pointer exits while selected. Otherwise the
+            // next text layout can reuse hover from before the click.
+            .hover(|s| s)
     } else {
         row.hover(|s| s.bg(t::list_hover()).text_color(t::fg()))
     }
@@ -52,6 +56,23 @@ struct FolderMotion {
 type NavProbe = std::rc::Rc<
     std::cell::RefCell<HashMap<&'static str, (gpui::Bounds<gpui::Pixels>, gpui::Hsla)>>,
 >;
+
+// Text runs are shaped during layout, before the row background is painted.
+#[cfg(all(test, windows))]
+#[derive(IntoElement)]
+struct NavLabelProbe {
+    rows: NavProbe,
+    key: &'static str,
+    label: &'static str,
+}
+
+#[cfg(all(test, windows))]
+impl gpui::RenderOnce for NavLabelProbe {
+    fn render(self, window: &mut Window, _: &mut gpui::App) -> impl IntoElement {
+        self.rows.borrow_mut().entry(self.key).or_default().1 = window.text_style().color;
+        self.label
+    }
+}
 
 #[derive(Default)]
 pub(super) struct FolderTree {
@@ -177,8 +198,17 @@ impl MyNoteApp {
         let compact_footer = self.widths()[0] < 210.;
         let (sync_label, sync_dot) =
             super::security::sync_indicator(self.guard.display_status(), cx.reduce_motion());
-        let total = self.notes.len();
-        let pinned = self.notes.iter().filter(|n| n.pinned).count();
+        let archived = self
+            .notes
+            .iter()
+            .filter(|n| n.archived_at.is_some())
+            .count();
+        let total = self.notes.len() - archived;
+        let pinned = self
+            .notes
+            .iter()
+            .filter(|n| n.pinned && n.archived_at.is_none())
+            .count();
         let trash_cnt = self.trash_notes.len();
         let selected = if self
             .tab_ui
@@ -203,13 +233,13 @@ impl MyNoteApp {
         // Track the spring target as we lay out the rows, including group spacing.
         let mut next_y = 0.;
         let mut active_sidebar_target = None;
-        let mut nav_rows = Vec::with_capacity(9);
+        let mut nav_rows = Vec::with_capacity(10);
         let mut add_nav = |id: &'static str,
                            view_key: &'static str,
                            label: &'static str,
                            icon: Icon,
                            count: usize| {
-            if matches!(view_key, "today" | "trash") {
+            if matches!(view_key, "today" | "archive") {
                 nav_rows.push(
                     v_flex()
                         .h(px(DIVIDER_HEIGHT))
@@ -234,8 +264,13 @@ impl MyNoteApp {
                 _ if active => (t::list_selected_text(), navigation_accent(view_key)),
                 "all" => (t::fg(), t::fg2()),
                 "pinned" | "tasks" => (t::fg2(), t::fg3()),
-                "trash" => (t::fg3(), t::fg3().opacity(0.85)),
                 _ => (t::fg2().opacity(0.82), t::fg3().opacity(0.85)),
+            };
+            #[cfg(all(test, windows))]
+            let label = NavLabelProbe {
+                rows: self.folder_tree.nav_probe.clone(),
+                key: view_key,
+                label,
             };
             let row = h_flex()
                 .id(id)
@@ -257,6 +292,32 @@ impl MyNoteApp {
                 .text_color(text_color)
                 .when(primary && !active, |s| s.bg(t::bg2()))
                 .map(|row| navigation_row(row, active))
+                .when(view_key == "archive", |row| {
+                    row.drag_over::<super::split::ListDrag>(|s, _, _, _| s.bg(t::list_selected()))
+                        .drag_over::<super::archive::ArchiveDrag>(|s, _, _, _| {
+                            s.bg(t::list_selected())
+                        })
+                        .drag_over::<super::tab_view::TabBadge>(|s, _, _, _| {
+                            s.bg(t::list_selected())
+                        })
+                        .on_drop(cx.listener(|a, data: &super::split::ListDrag, w, c| {
+                            a.archive_notes(vec![data.0.clone()], true, w, c)
+                        }))
+                        .on_drop(cx.listener(|a, data: &super::archive::ArchiveDrag, w, c| {
+                            a.archive_notes(data.0.clone(), true, w, c)
+                        }))
+                        .on_drop(cx.listener(|a, data: &super::tab_view::TabBadge, w, c| {
+                            if let Some(id) = a
+                                .workspace
+                                .tabs
+                                .iter()
+                                .find(|tab| tab.key.0 == data.0)
+                                .and_then(|tab| tab.id.clone())
+                            {
+                                a.archive_notes(vec![id], true, w, c);
+                            }
+                        }))
+                })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.flush_save_sync(cx);
                     if this.saving {
@@ -317,10 +378,8 @@ impl MyNoteApp {
                 row.child(
                     gpui::canvas(
                         |_, _, _| (),
-                        move |bounds, (), window, _| {
-                            probe
-                                .borrow_mut()
-                                .insert(view_key, (bounds, window.text_style().color));
+                        move |bounds, (), _, _| {
+                            probe.borrow_mut().entry(view_key).or_default().0 = bounds;
                         },
                     )
                     .absolute()
@@ -371,6 +430,13 @@ impl MyNoteApp {
             "来自 AI / API",
             Icon::new(IconName::Bot),
             0,
+        );
+        add_nav(
+            "nav-archive",
+            "archive",
+            "已归档",
+            Icon::new(Symbol::Archive),
+            archived,
         );
         add_nav(
             "nav-trash",
@@ -599,6 +665,7 @@ impl MyNoteApp {
                         s.bg(t::amber_bg())
                             .border_color(t::amber())
                             .text_color(t::amber())
+                            .hover(|s| s) // Track pointer exits as in navigation_row.
                     })
                     .when(!active, |s| {
                         s.bg(t::bg1())

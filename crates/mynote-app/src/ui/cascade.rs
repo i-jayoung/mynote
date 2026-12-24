@@ -1,9 +1,9 @@
 //! Lazy, independently scrolling branches shared by single-note and selection menus.
 use super::batch::Action;
-use super::context_menu::label_width;
+use super::context_menu::{label_width, menu_icon};
 use super::*;
 use gpui::{AnyElement, Bounds, Pixels, StatefulInteractiveElement, canvas};
-use gpui_component::{Icon, Sizable as _, scroll::Scrollbar};
+use gpui_component::scroll::Scrollbar;
 use gpui_kit_assets::IconName as I;
 use std::{cell::Cell, rc::Rc};
 
@@ -85,11 +85,7 @@ pub(super) fn item(name: &'static str, icon: I, red: bool) -> gpui::Stateful<gpu
         .text_size(px(12.5))
         .text_color(if red { t::red() } else { t::fg() })
         .hover(move |s| s.bg(if red { t::red_bg() } else { t::bg4() }))
-        .child(
-            Icon::new(icon)
-                .xsmall()
-                .text_color(if red { t::red() } else { t::fg2() }),
-        )
+        .child(menu_icon(icon, red))
         .child(name)
 }
 impl MyNoteApp {
@@ -280,7 +276,7 @@ impl MyNoteApp {
         self.branch_row(
             item("添加标签", I::Tag, false)
                 .child(div().flex_1())
-                .child(Icon::new(I::ChevronRight).xsmall()),
+                .child(menu_icon(I::ChevronRight, false)),
             anchor.clone(),
             Some(Branch::Tags),
             0,
@@ -360,7 +356,7 @@ impl MyNoteApp {
                     })
                     .text_color(if here { t::amber() } else { t::fg2() })
                     .hover(|s| s.bg(t::bg4()).text_color(t::fg()))
-                    .child(Icon::new(I::Folder).xsmall())
+                    .child(menu_icon(I::Folder, false))
                     .child(
                         div()
                             .flex_1()
@@ -377,7 +373,7 @@ impl MyNoteApp {
                                 .p(px(2.))
                                 .rounded(px(4.))
                                 .hover(|s| s.bg(t::bg3()))
-                                .child(Icon::new(I::ChevronRight).xsmall())
+                                .child(menu_icon(I::ChevronRight, false))
                                 .on_click(c.listener(move |a, _, _, c| {
                                     c.stop_propagation();
                                     a.cascade.hover = None;
@@ -597,7 +593,7 @@ impl MyNoteApp {
                     .hover(|r| r.bg(t::bg4()))
                     .text_color(t::fg())
                     .text_size(px(12.5))
-                    .child(Icon::new(I::Tag).xsmall())
+                    .child(menu_icon(I::Tag, false))
                     .child(
                         div()
                             .flex_1()

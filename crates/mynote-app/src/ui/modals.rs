@@ -809,12 +809,17 @@ impl MyNoteApp {
             ),
             DeleteTarget::Folder(path) => (
                 format!("确认删除文件夹「{}」？", self.folder_names.label(path)),
-                if self.config.secure {
-                    "该文件夹将被删除，其中的笔记将移入左侧「回收站」。".to_string()
-                } else if cfg!(target_os = "macos") {
-                    "该文件夹及其中的所有笔记都将移入废纸篓。".to_string()
-                } else {
-                    "该文件夹及其中的所有笔记都将移入系统回收站。".to_string()
+                {
+                    let destination = if self.config.secure {
+                        "左侧「回收站」"
+                    } else if cfg!(target_os = "macos") {
+                        "废纸篓"
+                    } else {
+                        "系统回收站"
+                    };
+                    format!(
+                        "文件夹及未归档笔记将移入{destination}。已归档笔记会保留在默认文件夹，归档状态不变。"
+                    )
                 },
             ),
             DeleteTarget::Tag(tag) => (

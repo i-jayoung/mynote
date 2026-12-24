@@ -13,7 +13,7 @@ impl MyNoteApp {
         for (index, note) in self
             .notes
             .iter()
-            .filter(|note| !note.encrypted && note.folder == "模板")
+            .filter(|note| note.archived_at.is_none() && !note.encrypted && note.folder == "模板")
             .enumerate()
         {
             let id = note.id.clone();
@@ -202,9 +202,9 @@ impl MyNoteApp {
                             .text_size(px(14.))
                             .text_color(t::fg2())
                             .child(if width < 340. {
-                                "搜索笔记或命令"
+                                "搜索笔记、待办或命令"
                             } else {
-                                "搜索笔记、文件夹或命令"
+                                "搜索笔记、待办、文件夹或命令"
                             }),
                     )
                     .when(show_hint, |s| s.child(kbd_chip(&shortcut))),
@@ -281,7 +281,7 @@ impl MyNoteApp {
         let mut notes = self
             .notes
             .iter()
-            .filter(|n| n.pinned)
+            .filter(|n| n.archived_at.is_none() && n.pinned)
             .take(count)
             .peekable();
         notes.peek()?;
@@ -384,7 +384,11 @@ impl MyNoteApp {
         );
         let mut count = 0usize;
         for visit in &self.workspace.recent {
-            let Some(note) = self.notes.iter().find(|n| n.id == visit.id) else {
+            let Some(note) = self
+                .notes
+                .iter()
+                .find(|n| n.id == visit.id && n.archived_at.is_none())
+            else {
                 continue;
             };
             let id = note.id.clone();

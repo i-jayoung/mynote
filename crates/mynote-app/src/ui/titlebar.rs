@@ -15,6 +15,26 @@ use gpui::{
 };
 use gpui_component::{Icon, IconName, Sizable as _, h_flex};
 
+// macOS ignores GPUI's window-control hitboxes. Keep native dragging and
+// zoom confined to empty titlebar space, away from the search and bell buttons.
+fn titlebar_drag_area(area: gpui::Div) -> gpui::Div {
+    if cfg!(target_os = "macos") {
+        area.on_mouse_down(gpui::MouseButton::Left, |event, window, cx| {
+            if window.is_fullscreen() {
+                return;
+            }
+            cx.stop_propagation();
+            match event.click_count {
+                1 => window.start_window_move(),
+                2 => window.zoom_window(),
+                _ => {}
+            }
+        })
+    } else {
+        area.window_control_area(WindowControlArea::Drag)
+    }
+}
+
 fn titlebar_left_padding(window: &Window) -> Pixels {
     titlebar_padding(cfg!(target_os = "macos"), window)
 }
@@ -75,7 +95,7 @@ impl MyNoteApp {
                             .flex_1()
                             .min_w(px(12.))
                             .h_full()
-                            .window_control_area(WindowControlArea::Drag),
+                            .map(titlebar_drag_area),
                     ),
             )
             .when(!cfg!(target_os = "macos"), |row| {
@@ -207,9 +227,7 @@ impl MyNoteApp {
                             .flex_1()
                             .min_w(px(12.))
                             .h_full()
-                            .when(!has_popup, |s| {
-                                s.window_control_area(WindowControlArea::Drag)
-                            }),
+                            .when(!has_popup, titlebar_drag_area),
                     ),
             )
             // Center: strictly centered clickable Command Palette Search Bar
@@ -235,7 +253,7 @@ impl MyNoteApp {
                         this.open_palette(window, cx);
                     }))
                     .child(Icon::new(IconName::Search).xsmall())
-                    .child(div().flex_1().child("搜索笔记、文件夹或命令"))
+                    .child(div().flex_1().child("搜索笔记、待办、文件夹或命令"))
                     .when(!self.config.shortcuts.open_palette.is_empty(), |bar| {
                         bar.child(kbd_chip(&mynote_core::format_shortcut_display(
                             &self.config.shortcuts.open_palette,
@@ -255,9 +273,7 @@ impl MyNoteApp {
                             .flex_1()
                             .min_w(px(if mac { 0. } else { 12. }))
                             .h_full()
-                            .when(!has_popup, |s| {
-                                s.window_control_area(WindowControlArea::Drag)
-                            }),
+                            .when(!has_popup, titlebar_drag_area),
                     )
                     .child(
                         bell.flex_shrink_0()

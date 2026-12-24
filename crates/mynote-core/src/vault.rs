@@ -440,6 +440,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         let file_path = self.unique_md_path(&dir, &title)?;
         let fm = Frontmatter {
             kind: None,
+            archived_at: None,
             ignore_tasks: false,
             id: id.clone(),
             title: title.clone(),
@@ -459,6 +460,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         let rel_path = make_rel_path(&self.root, &file_path);
         self.remember_path(&id, &file_path);
         let note = Note {
+            archived_at: None,
             ignore_tasks: false,
             id,
             title,
@@ -644,6 +646,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
 
         let fm = Frontmatter {
             kind: None,
+            archived_at: note.archived_at,
             ignore_tasks: note.ignore_tasks,
             id: note.id.clone(),
             title: note.title.clone(),
@@ -693,6 +696,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
 
         let fm = Frontmatter {
             kind: None,
+            archived_at: note.archived_at,
             ignore_tasks: note.ignore_tasks,
             id: note.id.clone(),
             title: note.title.clone(),
@@ -841,6 +845,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         self.remember_verified_cipher(&note.id, &ciphertext, password);
         let fm = Frontmatter {
             kind: None,
+            archived_at: note.archived_at,
             ignore_tasks: note.ignore_tasks,
             id: note.id.clone(),
             title: note.title.clone(),
@@ -889,6 +894,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
 
         let fm = Frontmatter {
             kind: None,
+            archived_at: note.archived_at,
             ignore_tasks: note.ignore_tasks,
             id: note.id.clone(),
             title: note.title.clone(),
@@ -927,6 +933,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
 
         let fm = Frontmatter {
             kind: None,
+            archived_at: note.archived_at,
             ignore_tasks: note.ignore_tasks,
             id: note.id.clone(),
             title: note.title.clone(),
@@ -945,6 +952,44 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             return Err(error);
         }
         note.body = plain_body;
+        self.cache_summary(&note);
+        Ok(note)
+    }
+
+    /// Change only archive metadata. A stale undo must not undo another device's edit.
+    pub fn set_archived_at(
+        &self,
+        id: &str,
+        expected: Option<i64>,
+        at: Option<i64>,
+    ) -> Result<Note> {
+        let _guard = self.write_guard()?;
+        let mut note = self.get_note(id)?;
+        anyhow::ensure!(
+            note.id == id && note.archived_at == expected,
+            "笔记归档状态已变化"
+        );
+        if at == expected {
+            return Ok(note);
+        }
+        note.archived_at = at;
+        let fm = Frontmatter {
+            kind: None,
+            archived_at: at,
+            ignore_tasks: note.ignore_tasks,
+            id: note.id.clone(),
+            title: note.title.clone(),
+            created: ms_to_iso(note.created),
+            updated: ms_to_iso(note.updated),
+            pinned: note.pinned,
+            source: note.source.clone(),
+            tags: note.tags.clone(),
+            encrypted: note.encrypted,
+        };
+        self.write_markdown(
+            Path::new(&note.file_path),
+            &serialize_markdown(&fm, &note.body),
+        )?;
         self.cache_summary(&note);
         Ok(note)
     }
@@ -1035,7 +1080,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             if !root.exists() {
                 return Ok(0);
             }
-            self.check_plain_deletion(&root)?
+            self.check_plain_deletion(&root, None)?
         };
         let trash_root = self.root.join(".trash");
         if self.exists(&trash_root)? {
@@ -1091,7 +1136,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
                     && !crate::todos::reserved(&p)
                     && !self
                         .bytes(&p)
-                        .is_ok_and(|raw| std::str::from_utf8(&raw).is_ok_and(crate::todos::marked))
+                        .is_ok_and(|raw| std::str::from_utf8(&raw).is_ok_and(hidden_from_counts))
                 {
                     *counts.entry(parent_folder(&p)).or_default() += 1;
                 }
@@ -1119,7 +1164,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
                     let mut header = vec![];
                     if let Ok(file) = fs::File::open(path) {
                         let _ = file.take(8192).read_to_end(&mut header);
-                        if crate::todos::marked(&String::from_utf8_lossy(&header)) {
+                        if hidden_from_counts(&String::from_utf8_lossy(&header)) {
                             continue;
                         }
                     }
@@ -1249,7 +1294,11 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         Ok(new_norm)
     }
 
-    fn check_plain_deletion(&self, dir: &Path) -> Result<usize> {
+    fn check_plain_deletion(
+        &self,
+        dir: &Path,
+        mut preserve: Option<&mut Vec<Note>>,
+    ) -> Result<usize> {
         let mut count = 0;
         for entry in WalkDir::new(dir).min_depth(1).follow_links(false) {
             let entry = entry?;
@@ -1262,6 +1311,12 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
                 continue;
             }
             let note = self.read_note_file(entry.path())?;
+            if let Some(keep) = &mut preserve
+                && note.archived_at.is_some()
+            {
+                keep.push(note);
+                continue;
+            }
             anyhow::ensure!(!note.encrypted, "包含加密笔记，请先取消加密再删除");
             count += 1;
         }
@@ -1282,15 +1337,69 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         if self.secure() {
             return self.trash_secure_folder(&target);
         }
-        self.check_plain_deletion(&target)?;
-        trash::delete(&target).context("无法移入系统回收站，已取消删除")?;
+        self.trash_plain_folder(&target, |dir| {
+            trash::delete(dir).context("无法移入系统回收站，已取消删除")
+        })
+    }
+
+    fn trash_plain_folder(
+        &self,
+        target: &Path,
+        trash_folder: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
+        let mut archived = Vec::new();
+        self.check_plain_deletion(target, Some(&mut archived))?;
+        if archived.is_empty() {
+            return trash_folder(target);
+        }
+        let dest = self.safe_join(self.default_folder())?;
+        anyhow::ensure!(!dest.starts_with(target), "无法删除默认文件夹");
+        self.mkdir(&dest)?;
+        // Keep the original paths and delay updating the catalog until the
+        // system accepts the folder. A failed move must also undo prior moves.
+        let mut moved = Vec::new();
+        let result = (|| -> Result<()> {
+            for note in archived {
+                let path = self.unique_md_path(&dest, &note.title)?;
+                self.move_or_drop(Path::new(&note.file_path), Some(&path))?;
+                moved.push((note, path));
+            }
+            trash_folder(target)
+        })();
+        if let Err(error) = result {
+            let mut stranded = 0;
+            for (note, path) in moved.into_iter().rev() {
+                let original = Path::new(&note.file_path);
+                if !matches!(original.try_exists(), Ok(false))
+                    || fs::rename(&path, original).is_err()
+                {
+                    self.remember_path(&note.id, &path);
+                    stranded += 1;
+                }
+            }
+            anyhow::ensure!(
+                stranded == 0,
+                "有 {stranded} 篇归档笔记未能移回原目录，请检查默认文件夹"
+            );
+            return Err(error);
+        }
+        for (mut note, path) in moved {
+            note.folder = self.default_folder().into();
+            note.rel_path = make_rel_path(&self.root, &path);
+            note.file_path = path.to_string_lossy().into();
+            self.remember_path(&note.id, &path);
+            self.cache_summary(&note);
+        }
         Ok(())
     }
 
     pub fn list_tags(&self) -> Result<Vec<TagInfo>> {
         let notes = self.scan_all_notes()?;
         Ok(Self::count_tags(
-            notes.into_iter().flat_map(|note| note.tags),
+            notes
+                .into_iter()
+                .filter(|n| n.archived_at.is_none())
+                .flat_map(|note| note.tags),
         ))
     }
 
@@ -1508,7 +1617,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
                 }
             }
             for note in self.virtual_notes(false)? {
-                if !note.folder.is_empty() {
+                if note.archived_at.is_none() && !note.folder.is_empty() {
                     *counts.entry(note.folder.clone()).or_default() += 1;
                 }
                 if !visit(&note) {
@@ -1614,6 +1723,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
                         folder: s.folder,
                         body,
                         pinned: s.pinned,
+                        archived_at: s.archived_at,
                         ignore_tasks: s.ignore_tasks,
                         encrypted: false,
                         source: s.source,
@@ -1645,7 +1755,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             if !visit(&note) {
                 return Ok(vec![]);
             }
-            if !note.folder.is_empty() {
+            if note.archived_at.is_none() && !note.folder.is_empty() {
                 *counts.entry(note.folder.clone()).or_default() += 1;
             }
             paths.entry(note.id.clone()).or_insert(path);
@@ -1774,6 +1884,10 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
                 merged = merged.replace("\r\n", "\n").replace('\n', "\r\n");
             }
         }
+        anyhow::ensure!(
+            self.secure() || merged.len() as u64 <= MAX_NOTE_FILE_BYTES,
+            "保存后笔记将超过 16 MB，已保留原文件"
+        );
         self.write_file(path, merged.as_bytes())?;
         if !self.secure() {
             *self.last_markdown.lock().unwrap() = Some((
@@ -1850,6 +1964,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         let now = crate::clock::now_ms();
         let fm = Frontmatter {
             kind: None,
+            archived_at: note.archived_at,
             ignore_tasks: note.ignore_tasks,
             id: new_id(),
             title: note.title,
@@ -1889,6 +2004,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         if let Some(fm) = fm_opt {
             let encrypted = fm.encrypted || is_encrypted_payload(&body);
             Ok(Note {
+                archived_at: fm.archived_at,
                 ignore_tasks: fm.ignore_tasks,
                 id: fm.id,
                 title: fm.title,
@@ -1909,6 +2025,7 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             let encrypted = is_encrypted_payload(&body);
             Ok(Note {
                 id,
+                archived_at: None,
                 ignore_tasks: false,
                 title: stem,
                 folder,
@@ -2102,6 +2219,14 @@ fn make_rel_path(root: &Path, path: &Path) -> String {
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/")
+}
+
+fn hidden_from_counts(raw: &str) -> bool {
+    crate::todos::marked(raw)
+        || (raw.contains("archived_at:")
+            && crate::frontmatter::parse_markdown(raw)
+                .0
+                .is_some_and(|fm| fm.archived_at.is_some()))
 }
 
 fn parent_folder(rel: &str) -> String {
@@ -2393,6 +2518,108 @@ fn unique_migrated_path(target: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_folder_trash_restores_archived_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let v = Vault::open(temp.path().to_owned())?;
+        let mut notes = vec![];
+        for folder in ["project", "project/sub"] {
+            let n = v.create_note(CreateNoteInput {
+                title: Some("same".into()),
+                folder: Some(folder.into()),
+                ..Default::default()
+            })?;
+            v.set_archived_at(&n.id, None, Some(123))?;
+            notes.push(n);
+        }
+        let target = v.safe_join("project")?;
+        let result = v.trash_plain_folder(&target, |_| {
+            assert!(notes.iter().all(|n| !Path::new(&n.file_path).exists()));
+            Err(anyhow!("trash unavailable"))
+        });
+        assert_eq!(result.unwrap_err().to_string(), "trash unavailable");
+        for n in notes {
+            let restored = v.get_note(&n.id)?;
+            assert_eq!(restored.rel_path, n.rel_path);
+            assert_eq!(restored.archived_at, Some(123));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn archive_refuses_to_make_plain_note_unreadable() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let v = Vault::open(temp.path().to_owned())?;
+        let n = v.create_note(CreateNoteInput {
+            body: Some("body".into()),
+            ..Default::default()
+        })?;
+        let mut raw = fs::read(&n.file_path)?;
+        raw.resize(MAX_NOTE_FILE_BYTES as usize, b'x');
+        fs::write(&n.file_path, &raw)?;
+        assert!(
+            v.set_archived_at(&n.id, None, Some(123))
+                .unwrap_err()
+                .to_string()
+                .contains("16 MB")
+        );
+        assert!(fs::read(&n.file_path)? == raw);
+        Ok(())
+    }
+
+    #[test]
+    fn archive_is_vault_scoped_preserves_content_and_survives_trash() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let v = Vault::open(temp.path().to_owned())?;
+        let n = v.create_note(CreateNoteInput {
+            title: Some("资料".into()),
+            body: Some("- [ ] 未完成\n![图](assets/a.png)".into()),
+            folder: Some("项目/资料".into()),
+            pinned: Some(true),
+            tags: Some(vec!["资料".into()]),
+            ..Default::default()
+        })?;
+        let saved = v.set_archived_at(&n.id, None, Some(123))?;
+        assert_eq!(saved.updated, n.updated);
+        assert_eq!(saved.rel_path, n.rel_path);
+        assert_eq!(v.get_note(&n.id)?.body, n.body);
+        assert!(v.list_tags()?.iter().all(|t| t.name != "资料"));
+        assert!(
+            v.list_folders()?
+                .iter()
+                .filter(|f| f.path.starts_with("项目"))
+                .all(|f| f.note_count == 0)
+        );
+        assert!(v.set_archived_at(&n.id, Some(124), None).is_err());
+        v.update_note(
+            &n.id,
+            UpdateNoteInput {
+                append: Some("补充".into()),
+                ..Default::default()
+            },
+        )?;
+        v.delete_note(&n.id)?;
+        assert_eq!(v.restore_note(&n.id)?.archived_at, Some(123));
+        v.set_archived_at(&n.id, Some(123), None)?;
+        let active = v.get_note(&n.id)?;
+        assert_eq!(active.archived_at, None);
+        assert!(active.pinned && active.body.ends_with("补充") && active.tags == n.tags);
+        v.encrypt_note(&n.id, "archive-pass")?;
+        let protected = v.get_note(&n.id)?;
+        v.set_archived_at(&n.id, None, Some(456))?;
+        let archived = v.get_note(&n.id)?;
+        assert_eq!(protected.body, archived.body);
+        assert!(archived.encrypted);
+        assert_eq!(
+            v.decrypt_note_content(&n.id, "archive-pass", false)?.body,
+            active.body
+        );
+        assert!(v.delete_note(&n.id).is_err());
+        assert_eq!(v.empty_trash()?, 0);
+        assert_eq!(v.get_note(&n.id)?.archived_at, Some(456));
+        Ok(())
+    }
 
     #[test]
     fn default_folder_is_seeded_and_protected() -> Result<()> {

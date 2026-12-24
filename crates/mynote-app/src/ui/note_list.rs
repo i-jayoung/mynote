@@ -357,7 +357,7 @@ impl MyNoteApp {
                                 .pressable()
                                 .hover(|hover| hover.text_color(t::red()))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.workspace.recent.clear();
+                                    this.workspace.forget_visits(|_| true);
                                     this.show_toast("已清空最近访问", false, cx);
                                     this.checkpoint_workspace(true, cx);
                                     cx.notify();
@@ -437,7 +437,11 @@ impl MyNoteApp {
         let active_bar_color = active_idx
             .map(|i| {
                 let n = list[i];
-                note_accent(trash, &n.source, &n.folder, &n.title)
+                if self.view == "archive" {
+                    t::archive_green()
+                } else {
+                    note_accent(trash, &n.source, &n.folder, &n.title)
+                }
             })
             .unwrap_or_else(t::amber);
         let active_bar = || {
@@ -448,9 +452,13 @@ impl MyNoteApp {
                 .bg(active_bar_color)
         };
 
-        let frame = frame.filter(|_| !recent && !self.batch.enabled);
+        let removing = self.archive.in_motion();
+        if removing {
+            window.request_animation_frame();
+        }
+        let frame = frame.filter(|_| !recent && !self.batch.enabled && !removing);
         let sliding_indicator: Option<AnyElement> = active_idx
-            .filter(|_| !recent && !self.batch.enabled)
+            .filter(|_| !recent && !self.batch.enabled && !removing)
             .map(|curr| {
                 let to_y = curr as f32 * STRIDE;
                 let indicator = div()
@@ -556,14 +564,41 @@ impl MyNoteApp {
                             )
                         },
                     )
-                    .when(recent && is_active && !self.batch.enabled, |row| {
-                        row.relative().bg(t::list_selected()).child(
-                            active_bar()
-                                .absolute()
-                                .left(px(5.))
-                                .top(px((CARD_HEIGHT - 32.) / 2.)),
-                        )
-                    })
+                    .when(
+                        !trash
+                            && n.archived_at.is_none()
+                            && ((!self.batch.enabled && !self.split_eligible(n))
+                                || self.batch.ids.contains(&n.id)),
+                        |card| {
+                            let ids = if self.batch.enabled {
+                                self.batch.ids.iter().cloned().collect()
+                            } else {
+                                vec![n.id.clone()]
+                            };
+                            let drag_title = if self.batch.enabled {
+                                format!("{} 篇笔记", self.batch.ids.len())
+                            } else {
+                                n.title.clone()
+                            };
+                            card.on_drag(
+                                super::archive::ArchiveDrag(ids),
+                                move |_, offset, _, cx| {
+                                    cx.new(|_| super::split::DragLabel(offset, drag_title.clone()))
+                                },
+                            )
+                        },
+                    )
+                    .when(
+                        (recent || removing) && is_active && !self.batch.enabled,
+                        |row| {
+                            row.relative().bg(t::list_selected()).child(
+                                active_bar()
+                                    .absolute()
+                                    .left(px(5.))
+                                    .top(px((CARD_HEIGHT - 32.) / 2.)),
+                            )
+                        },
+                    )
                     .when(self.batch.enabled, |row| {
                         row.child(self.pick_box(self.batch.ids.contains(&n.id), idx))
                     })
@@ -768,10 +803,16 @@ impl MyNoteApp {
                                             } else {
                                                 t::fg3()
                                             })
-                                            .child(visit.map_or_else(
-                                                || fmt_rel_time(n.updated),
-                                                |visit| fmt_rel_time(visit.time),
-                                            ))
+                                            .child(
+                                                if let Some(at) = n.archived_at.filter(|_| !trash) {
+                                                    format!("{}归档", fmt_rel_time(at))
+                                                } else {
+                                                    visit.map_or_else(
+                                                        || fmt_rel_time(n.updated),
+                                                        |visit| fmt_rel_time(visit.time),
+                                                    )
+                                                },
+                                            )
                                             .child(self.folder_names.label(&n.folder))
                                             .when(n.source == "api", |s| {
                                                 s.child(
@@ -807,8 +848,7 @@ impl MyNoteApp {
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     this.workspace
-                                                        .recent
-                                                        .retain(|entry| entry.id != remove_id);
+                                                        .forget_visits(|id| id == remove_id);
                                                     this.checkpoint_workspace(true, cx);
                                                     this.show_toast("已从最近访问移除", false, cx);
                                                 }))
@@ -831,6 +871,19 @@ impl MyNoteApp {
                             ),
                     );
 
+                if let Some(progress) = self.archive.progress(&n.id) {
+                    return Some(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .h(px(CARD_HEIGHT * (1. - progress)))
+                            .mb(px(-GAP * progress))
+                            .overflow_hidden()
+                            .opacity(1. - progress)
+                            .child(card.relative().left(px(-18. * progress)))
+                            .into_any_element(),
+                    );
+                }
                 if let Some(frame) = frame {
                     if is_active {
                         // Keep a slot in the layout, painting the moving card above its neighbors.
@@ -853,7 +906,7 @@ impl MyNoteApp {
                         return Some(card.relative().top(px(shift)).into_any_element());
                     }
                 }
-                Some(if is_just_created {
+                Some(if is_just_created || self.archive.entering(&n.id) {
                     let create_anim_id: SharedString = format!("new-card-{}", n.id).into();
                     card.with_animation(
                         create_anim_id,
@@ -1077,57 +1130,97 @@ impl MyNoteApp {
                                         .pt(px(visible.start as f32 * STRIDE))
                                         .pb(px(24. + (list_len - visible.end) as f32 * STRIDE))
                                         .children(background)
-                                        .when(items.is_empty(), |s| {
-                                            s.child(
-                                                v_flex()
-                                                    .flex_shrink_0()
-                                                    .py(px(48.))
-                                                    .items_center()
-                                                    .gap(px(12.))
-                                                    .text_color(t::fg3())
-                                                    .text_size(px(12.5))
-                                                    .child(if self.catalog_job.is_some() {
-                                                        if self
-                                                            .catalog_started
-                                                            .elapsed()
-                                                            .as_millis()
-                                                            > 300
-                                                        {
-                                                            "正在读取笔记…"
+                                        .when(
+                                            items.is_empty()
+                                                && self.view == "archive"
+                                                && self.catalog_job.is_none(),
+                                            |s| {
+                                                s.child(
+                                                    v_flex()
+                                                        .w_full()
+                                                        .px(px(12.))
+                                                        .py(px(46.))
+                                                        .gap(px(9.))
+                                                        .items_center()
+                                                        .text_color(t::fg3())
+                                                        .text_size(px(12.))
+                                                        .child(
+                                                            gpui_component::Icon::new(
+                                                                gpui_kit_assets::IconName::Archive,
+                                                            )
+                                                            .size(px(24.)),
+                                                        )
+                                                        .child(div().text_color(t::fg2()).child(
+                                                            if has_query {
+                                                                "没有匹配的归档笔记"
+                                                            } else {
+                                                                "还没有归档笔记"
+                                                            },
+                                                        ))
+                                                        .child(if has_query {
+                                                            "试试其他关键词"
                                                         } else {
-                                                            ""
-                                                        }
-                                                    } else {
-                                                        "这里还没有笔记"
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .id("empty-new-btn")
-                                                            .px(px(12.))
-                                                            .py(px(6.))
-                                                            .rounded(px(7.))
-                                                            .bg(t::bg3())
-                                                            .border_1()
-                                                            .border_color(t::line2())
-                                                            .text_color(t::fg())
-                                                            .hover(|h| {
-                                                                h.bg(t::bg4())
-                                                                    .border_color(t::fg3())
-                                                            })
-                                                            .active(|a| a.bg(t::bg2()))
-                                                            .pressable()
-                                                            .on_click(cx.listener(
-                                                                |this, _, window, cx| {
-                                                                    this.create_new_note(
-                                                                        None, None, None, window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .child("新建笔记"),
-                                                    ),
-                                            )
-                                        })
+                                                            "右键归档，或拖到左侧「已归档」"
+                                                        }),
+                                                )
+                                            },
+                                        )
+                                        .when(
+                                            items.is_empty()
+                                                && (self.view != "archive"
+                                                    || self.catalog_job.is_some()),
+                                            |s| {
+                                                s.child(
+                                                    v_flex()
+                                                        .flex_shrink_0()
+                                                        .py(px(48.))
+                                                        .items_center()
+                                                        .gap(px(12.))
+                                                        .text_color(t::fg3())
+                                                        .text_size(px(12.5))
+                                                        .child(if self.catalog_job.is_some() {
+                                                            if self
+                                                                .catalog_started
+                                                                .elapsed()
+                                                                .as_millis()
+                                                                > 300
+                                                            {
+                                                                "正在读取笔记…"
+                                                            } else {
+                                                                ""
+                                                            }
+                                                        } else {
+                                                            "这里还没有笔记"
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .id("empty-new-btn")
+                                                                .px(px(12.))
+                                                                .py(px(6.))
+                                                                .rounded(px(7.))
+                                                                .bg(t::bg3())
+                                                                .border_1()
+                                                                .border_color(t::line2())
+                                                                .text_color(t::fg())
+                                                                .hover(|h| {
+                                                                    h.bg(t::bg4())
+                                                                        .border_color(t::fg3())
+                                                                })
+                                                                .active(|a| a.bg(t::bg2()))
+                                                                .pressable()
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.create_new_note(
+                                                                            None, None, None,
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child("新建笔记"),
+                                                        ),
+                                                )
+                                            },
+                                        )
                                         .children(items)
                                         .children(foreground)
                                         .children(moving_card)

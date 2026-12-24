@@ -56,6 +56,9 @@ pub fn unlocked_bg() -> Hsla {
 pub fn unlocked_bg_hover() -> Hsla {
     unlocked().opacity(0.23)
 }
+pub fn archive_green() -> Hsla {
+    rgb(0x76ce98).into()
+}
 pub fn teal() -> Hsla {
     rgb(0x6fc3b2).into()
 }

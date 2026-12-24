@@ -473,6 +473,7 @@ impl Vault {
     }
     // Keep the encrypted blobs and move the whole subtree in one atomic index swap.
     pub(crate) fn trash_secure_folder(&self, path: &Path) -> Result<()> {
+        let default = self.default_folder();
         let src = self.vpath(path)?;
         let prefix = format!("{src}/");
         self.with_store(|s| {
@@ -488,6 +489,24 @@ impl Vault {
                 if entry.blob.is_some() && name.to_ascii_lowercase().ends_with(".md") {
                     let raw = String::from_utf8(s.read(name)?)?;
                     let note = self.decode_note(&self.root().join(name), &raw, 0, 0)?;
+                    if note.archived_at.is_some() {
+                        let file = name.rsplit('/').next().context("归档笔记路径无效")?;
+                        let mut dst = format!("{default}/{file}");
+                        if next.contains_key(&dst) {
+                            dst = format!("{default}/{}-{file}", id());
+                        }
+                        path_ok(&dst)?;
+                        if !next.contains_key(default) {
+                            s.put(&mut next, default, None)?;
+                        }
+                        ensure!(
+                            next.get(default).is_some_and(|e| e.blob.is_none()),
+                            "默认文件夹不可用"
+                        );
+                        ensure!(next.insert(dst, entry.clone()).is_none(), "归档路径冲突");
+                        next.remove(name);
+                        continue;
+                    }
                     ensure!(!note.encrypted, "包含加密笔记，请先取消加密再删除");
                 }
                 next.remove(name);
@@ -642,6 +661,31 @@ mod tests {
             v.create_note(Default::default())?.folder,
             crate::vault::DEFAULT_FOLDER
         );
+        Ok(())
+    }
+
+    #[test]
+    fn archived_notes_escape_folder_deletion_without_overwriting_the_default_folder() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("library");
+        let (key, _) = KeyManager::create(VaultMode::Secure, "password-1")?;
+        let v = Vault::create_secure(&root, key, &Tree::new())?;
+        let mut input = CreateNoteInput {
+            title: Some("同名".into()),
+            body: Some("归档".into()),
+            ..Default::default()
+        };
+        let original = v.create_note(input.clone())?;
+        input.folder = Some("工作/资料".into());
+        let keep = v.create_with_password(input, Some("note password"))?;
+        v.set_archived_at(&keep.id, None, Some(789))?;
+        v.delete_folder("工作")?;
+        assert_eq!(v.get_note(&original.id)?.body, original.body);
+        let moved = v.get_note(&keep.id)?;
+        assert_eq!(moved.archived_at, Some(789));
+        assert_eq!(moved.folder, v.default_folder());
+        assert!(moved.encrypted && v.list_trash()?.is_empty());
         Ok(())
     }
 

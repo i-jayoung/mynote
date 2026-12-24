@@ -16,6 +16,12 @@ pub struct Frontmatter {
     pub encrypted: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub ignore_tasks: bool,
+    #[serde(
+        default,
+        rename = "mynote_archived_at",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub archived_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
 }
@@ -51,8 +57,16 @@ pub(crate) fn cached_body(raw: &str) -> Option<String> {
 pub fn parse_markdown(raw: &str) -> (Option<Frontmatter>, String) {
     let normalized = normalize_lines(raw);
     if let Some((yaml, body)) = parts(&normalized)
-        && let Ok(fm) = serde_yaml::from_str::<Frontmatter>(yaml)
+        && let Ok(mut fm) = serde_yaml::from_str::<Frontmatter>(yaml)
     {
+        // Preview builds used a bare integer key. Other YAML values with that
+        // name belong to the user and must not invalidate the entire header.
+        if fm.archived_at.is_none()
+            && yaml.contains("archived_at")
+            && let Ok(fields) = serde_yaml::from_str::<serde_yaml::Mapping>(yaml)
+        {
+            fm.archived_at = fields.get("archived_at").and_then(|v| v.as_i64());
+        }
         // serialize_markdown adds exactly one separator before a nonempty body.
         return (Some(fm), body.strip_prefix('\n').unwrap_or(body).to_owned());
     }
@@ -94,7 +108,10 @@ pub fn merge_fields(original: &str, new: &str) -> String {
             serde_yaml::from_str::<serde_yaml::Mapping>(next),
         )
     {
-        for k in ["tags", "encrypted", "ignore_tasks"] {
+        if old.get("archived_at").is_some_and(|v| v.as_i64().is_some()) {
+            old.remove("archived_at");
+        }
+        for k in ["tags", "encrypted", "ignore_tasks", "mynote_archived_at"] {
             old.remove(k);
         }
         old.extend(fresh);
@@ -119,6 +136,7 @@ pub fn normalized(raw: &str, path: &str, force: bool) -> Result<(String, String)
     } else {
         let mut fallback = Frontmatter {
             kind: None,
+            archived_at: None,
             ignore_tasks: false,
             id: String::new(),
             title: std::path::Path::new(path)
@@ -173,6 +191,24 @@ pub fn normalized(raw: &str, path: &str, force: bool) -> Result<(String, String)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_preserves_custom_dates_and_migrates_preview_timestamps() {
+        let raw = HEADER.replace("extra:", "archived_at: '2025-03-01'\nextra:");
+        let (fm, body) = parse_markdown(&raw);
+        let mut fm = fm.unwrap();
+        assert!(fm.encrypted && fm.id == "00123" && fm.archived_at.is_none());
+        fm.archived_at = Some(1234);
+        let saved = merge_fields(&raw, &serialize_markdown(&fm, &body));
+        assert!(saved.contains("2025-03-01"));
+        assert_eq!(parse_markdown(&saved).0.unwrap().archived_at, Some(1234));
+        let preview = HEADER.replace("extra:", "archived_at: 1234\nextra:");
+        assert_eq!(parse_markdown(&preview).0.unwrap().archived_at, Some(1234));
+        fm.archived_at = None;
+        let active = serialize_markdown(&fm, &body);
+        assert!(merge_fields(&saved, &active).contains("2025-03-01"));
+        assert!(!merge_fields(&preview, &active).contains("archived_at:"));
+    }
 
     const HEADER: &str = "---\nid: 00123\ntitle: '旧笔记: #1'\ncreated: 2024-02-29T10:00:00.000Z\nupdated: 2024-02-29T18:00:00+08:00\npinned: true\ntags: ['001', 'true', 中文]\nencrypted: true\nignore_tasks: true\nextra:\n  nested: [a, b]\n---\n\n正文";
 

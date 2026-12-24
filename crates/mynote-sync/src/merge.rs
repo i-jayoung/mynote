@@ -452,6 +452,7 @@ pub fn markdown_semantically_equal(a_raw: &str, b_raw: &str) -> bool {
     if af.title != bf.title
         || af.pinned != bf.pinned
         || af.encrypted != bf.encrypted
+        || af.archived_at != bf.archived_at
         || af.ignore_tasks != bf.ignore_tasks
         || af.kind != bf.kind
     {
@@ -534,6 +535,7 @@ pub fn merge_markdown_without_base(local_raw: &str, remote_raw: &str) -> Option<
 
     let merged_fm = Frontmatter {
         kind: lf.kind.clone(),
+        archived_at: lf.archived_at.max(rf.archived_at),
         ignore_tasks: lf.ignore_tasks || rf.ignore_tasks,
         id: lf.id.clone(),
         title,
@@ -619,6 +621,13 @@ pub fn three_way_merge_markdown(
 
     let merged_fm = Frontmatter {
         kind: lf.kind.clone(),
+        archived_at: if lf.archived_at == bf.archived_at {
+            rf.archived_at
+        } else if rf.archived_at == bf.archived_at {
+            lf.archived_at
+        } else {
+            lf.archived_at.max(rf.archived_at)
+        },
         ignore_tasks: if lf.ignore_tasks == bf.ignore_tasks {
             rf.ignore_tasks
         } else {

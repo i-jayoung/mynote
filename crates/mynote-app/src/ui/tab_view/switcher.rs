@@ -101,12 +101,25 @@ impl MyNoteApp {
                     label(note)
                 };
                 let hint = note
-                    .map(|n| format!("{} · {}", title, self.folder_names.label(&n.folder)))
+                    .map(|n| {
+                        format!(
+                            "{}{} · {}",
+                            if n.archived_at.is_some() {
+                                "已归档 · "
+                            } else {
+                                ""
+                            },
+                            title,
+                            self.folder_names.label(&n.folder)
+                        )
+                    })
                     .unwrap_or_else(|| title.clone());
                 let icon = if tab.pinned {
                     Symbol::Pin
                 } else if note.is_some_and(|n| n.encrypted) {
                     Symbol::Lock
+                } else if note.is_some_and(|n| n.archived_at.is_some()) {
+                    Symbol::Archive
                 } else if active
                     && tab.id.is_none()
                     && self.todos.detail.is_some()

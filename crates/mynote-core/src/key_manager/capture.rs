@@ -51,6 +51,7 @@ impl Envelope {
             updated: ms_to_iso(time),
             pinned: n.pinned.unwrap_or_default(),
             encrypted: false,
+            archived_at: None,
             ignore_tasks: false,
             kind: None,
             source: if n.source.as_deref() == Some("mcp") {
