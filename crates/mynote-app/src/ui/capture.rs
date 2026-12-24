@@ -498,7 +498,8 @@ impl Render for Capture {
             } else {
                 done.with_animation(
                     "capture-saved",
-                    Animation::new(Duration::from_millis(125)).with_easing(ease_out_cubic),
+                    Animation::new(Duration::from_millis(crate::ui::motion::MENU))
+                        .with_easing(ease_out_cubic),
                     |s, p| s.opacity(p),
                 )
                 .into_any_element()
@@ -581,7 +582,8 @@ impl Render for Capture {
             surface
                 .with_animation(
                     "capture-arrive",
-                    Animation::new(Duration::from_millis(160)).with_easing(ease_out_cubic),
+                    Animation::new(Duration::from_millis(crate::ui::motion::MODAL))
+                        .with_easing(ease_out_cubic),
                     |d, p| d.top(px(6. * (1. - p))).opacity(0.4 + 0.6 * p),
                 )
                 .into_any_element()

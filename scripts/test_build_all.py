@@ -87,8 +87,9 @@ class PackagingTests(unittest.TestCase):
     def test_limited_release_is_version_specific(self):
         self.assertEqual(set(build_all.platforms('0.6.4')), {'windows-x64', 'macos-arm64'})
         self.assertEqual(build_all.platforms('0.6.5'), build_all.platforms('0.6.4'))
+        self.assertEqual(set(build_all.platforms('0.6.7')), {'windows-x64', 'macos-arm64'})
         self.assertEqual(set(build_all.platforms('0.6.6')), {'windows-x64', 'macos-arm64'})
-        for version in ('0.6.3', '0.6.7'):
+        for version in ('0.6.3', '0.6.8'):
             self.assertEqual(build_all.platforms(version), build_all.PLATFORMS)
 
     def test_wrong_machine_rejected(self):

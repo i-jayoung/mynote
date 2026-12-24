@@ -99,6 +99,7 @@ pub enum Command {
     Devices,
     Revoke(String),
     Sync(bool),
+    Verify,
     RotateWriter,
     Pause,
     Acknowledge,
@@ -116,6 +117,44 @@ pub struct Form {
     pub password: Zeroizing<String>,
     pub new: Zeroizing<String>,
     pub folder: PathBuf,
+}
+#[derive(Clone, Default)]
+pub struct Meter {
+    pub root: PathBuf,
+    pub report: Option<engine::Report>,
+    pub note_conflicts: Vec<(String, Option<String>)>,
+    pub received: usize,
+    pub bytes: usize,
+    pub sending: usize,
+    pub fetching: usize,
+}
+impl Meter {
+    fn record(&mut self, e: engine::Transfer) {
+        use engine::Transfer::*;
+        match e {
+            Upload(bytes) => self.sending = bytes,
+            Download(n) => self.fetching = n,
+            Committed => {
+                self.bytes += self.sending;
+                self.sending = 0;
+                if let Some(r) = &mut self.report {
+                    r.pending = r.pending.saturating_sub(1);
+                    r.sent += 1
+                }
+            }
+            Verified(n, size) => {
+                self.received += n;
+                self.bytes += size;
+                self.fetching = 0
+            }
+            Queue(pending, incoming, conflicts) => {
+                let r = self.report.get_or_insert_with(Default::default);
+                r.pending = pending;
+                r.incoming = incoming;
+                r.conflicts = conflicts
+            }
+        }
+    }
 }
 #[derive(Default)]
 pub struct Outcome {
@@ -550,7 +589,7 @@ impl AppBackend {
                     }
                 }
             }
-            Sync(_) | Acknowledge | RotateWriter => {
+            Sync(_) | Verify | Acknowledge | RotateWriter => {
                 let id = linked.context("尚未连接云端库")?;
                 let base = config_file_path().parent().unwrap().join("sync");
                 fs::create_dir_all(&base)?;
@@ -570,6 +609,17 @@ impl AppBackend {
                     base.join(format!("{key}.sqlite"))
                 };
                 let mut db = SyncEngine::open(&db_path, id)?;
+                let meter = self.transfer.clone();
+                let counts = db.counts()?;
+                *meter.lock().unwrap() = Meter {
+                    root: path.clone(),
+                    report: Some(counts),
+                    ..Default::default()
+                };
+                db.watch(move |e| meter.lock().unwrap().record(e));
+                if matches!(cmd, Verify) {
+                    db.verify_queue()?
+                }
                 if matches!(cmd, Acknowledge) {
                     db.acknowledge()?;
                 }
@@ -580,7 +630,8 @@ impl AppBackend {
                     Err(e) => {
                         let mut v = self.vault.write().unwrap();
                         if v.root() == path && !v.locked() {
-                            db.stage(&mut v, matches!(cmd, Sync(true)))?;
+                            let staged = db.stage(&mut v, matches!(cmd, Sync(true)))?;
+                            self.transfer.lock().unwrap().report = Some(staged);
                         }
                         return Err(e);
                     }
@@ -597,6 +648,21 @@ impl AppBackend {
                     matches!(cmd, Sync(true)),
                     progress,
                 )?;
+                let conflicts = if r.conflicts > 0 {
+                    let vault = self.vault.read().unwrap();
+                    if vault.root() == c.vault_path && !vault.locked() {
+                        db.note_conflicts(&vault).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                {
+                    let mut meter = self.transfer.lock().unwrap();
+                    meter.report = Some(r.clone());
+                    meter.note_conflicts = conflicts;
+                }
                 profile?;
                 out.refresh = r.changed;
                 if c.local_path.is_none() && !self.vault.read().unwrap().locked() {
@@ -840,7 +906,7 @@ fn desktop_switch() -> Result<()> {
             k.seal(
                 "desktop-workspace",
                 &k.header.id,
-                br#"{"widths":[221,308],"capture_destination":{"Folder":"account a"},"tabs":[{"id":"a","pinned":false,"temporary":false,"back":[],"forward":[]},{"id":"b","pinned":false,"temporary":false,"back":[],"forward":[],"side":{"first":true,"preview":false,"ratio":0.375}}],"active":0}"#,
+                br##"{"reminders":{"alarm-a":{"target":{"Note":"a"},"due":1900000000000,"repeat":1,"lead":10,"snooze":null}},"smart_searches":["#project-a"],"searches":["account-a-only"],"widths":[221,308],"capture_destination":{"Folder":"account a"},"tabs":[{"id":"a","pinned":false,"temporary":false,"back":[],"forward":[]},{"id":"b","pinned":false,"temporary":false,"back":[],"forward":[],"side":{"first":true,"preview":false,"ratio":0.375}}],"active":0}"##,
             )
         })?;
         fs::write(&path, ws)?;
@@ -938,6 +1004,17 @@ fn desktop_switch() -> Result<()> {
         workspace
     );
     assert!(b.folder_order.is_empty());
+    {
+        let v = backend.vault.read().unwrap();
+        let path = v.data_dir()?.join("workspace.enc");
+        if path.exists() {
+            let bytes =
+                v.with_keys(|k| k.open("desktop-workspace", &k.header.id, &fs::read(path)?))?;
+            let ws = serde_json::from_slice::<serde_json::Value>(&bytes)?;
+            assert!(ws["reminders"].get("alarm-a").is_none());
+            assert!(!ws.to_string().contains("account-a-only"));
+        }
+    }
     assert_eq!(
         send(Writer::parse(&b.cloud_writer)?.bearer())?.status(),
         401
@@ -962,6 +1039,9 @@ fn desktop_switch() -> Result<()> {
         let bytes =
             v.with_keys(|k| k.open("desktop-workspace", &k.header.id, &fs::read(&workspace)?))?;
         let restored = serde_json::from_slice::<serde_json::Value>(&bytes)?;
+        assert_eq!(restored["reminders"]["alarm-a"]["lead"], 10);
+        assert_eq!(restored["smart_searches"][0], "#project-a");
+        assert_eq!(restored["searches"][0], "account-a-only");
         assert_eq!(restored["widths"][1], 308);
         assert_eq!(restored["capture_destination"]["Folder"], "account a");
         assert_eq!(restored["tabs"][1]["side"]["ratio"], 0.375);

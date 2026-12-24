@@ -134,6 +134,20 @@ mod tests {
     }
 
     #[test]
+    fn global_search_keeps_distinct_paths_for_identical_labels() {
+        let files = super::super::indexed_files(
+            "[发票](assets/a.pdf) [发票](assets/b.pdf) [外部](https://example.org/assets/b.pdf)",
+        );
+        assert_eq!(
+            files,
+            vec![
+                ("发票.pdf".into(), "assets/a.pdf".into()),
+                ("发票.pdf".into(), "assets/b.pdf".into())
+            ]
+        );
+    }
+
+    #[test]
     fn only_safe_relative_paths_and_filenames() {
         for s in [
             "assets/../a",

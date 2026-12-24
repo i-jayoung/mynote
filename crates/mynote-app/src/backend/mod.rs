@@ -207,6 +207,7 @@ pub struct AppBackend {
     pub active_note_dir: RwLock<Option<PathBuf>>,
     pub last_internal_write_ms: AtomicI64,
     pub auth_limiter: AuthRateLimiter,
+    pub transfer: Arc<Mutex<sync::Meter>>,
     pub sync_transition_stage: RwLock<String>,
 }
 
@@ -279,6 +280,7 @@ impl AppBackend {
             active_note_dir: RwLock::new(None),
             last_internal_write_ms: AtomicI64::new(0),
             auth_limiter: AuthRateLimiter::default(),
+            transfer: Default::default(),
             sync_transition_stage: RwLock::new(String::new()),
         }
     }

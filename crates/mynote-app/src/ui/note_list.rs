@@ -857,7 +857,8 @@ impl MyNoteApp {
                     let create_anim_id: SharedString = format!("new-card-{}", n.id).into();
                     card.with_animation(
                         create_anim_id,
-                        Animation::new(Duration::from_millis(340)).with_easing(ease_out_cubic),
+                        Animation::new(Duration::from_millis(crate::ui::motion::LIST))
+                            .with_easing(ease_out_cubic),
                         |el, d| el.opacity(d).mt(px((1.0 - d) * -28.0)),
                     )
                     .into_any_element()
@@ -1035,8 +1036,10 @@ impl MyNoteApp {
                                     })
                                     .with_animation(
                                         search_anim_id,
-                                        Animation::new(Duration::from_millis(180))
-                                            .with_easing(ease_out_cubic),
+                                        Animation::new(Duration::from_millis(
+                                            crate::ui::motion::LIST,
+                                        ))
+                                        .with_easing(ease_out_cubic),
                                         |el, d| el.opacity(0.82 + 0.18 * d),
                                     ),
                             )
@@ -1130,8 +1133,10 @@ impl MyNoteApp {
                                         .children(moving_card)
                                         .with_animation(
                                             list_anim_id,
-                                            Animation::new(Duration::from_millis(180))
-                                                .with_easing(ease_out_cubic),
+                                            Animation::new(Duration::from_millis(
+                                                crate::ui::motion::LIST,
+                                            ))
+                                            .with_easing(ease_out_cubic),
                                             move |el, d| {
                                                 el.opacity(if reduce {
                                                     1.

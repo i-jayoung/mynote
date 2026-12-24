@@ -205,7 +205,15 @@ fn now() -> i64 {
         .unwrap_or_default()
         .as_secs() as i64
 }
-#[derive(Default, Debug)]
+#[derive(Clone, Copy, Debug)]
+pub enum Transfer {
+    Upload(usize),
+    Download(usize),
+    Committed,
+    Verified(usize, usize),
+    Queue(usize, usize, usize),
+}
+#[derive(Clone, Default, Debug)]
 pub struct Report {
     pub changed: bool,
     pub conflicts: usize,
@@ -214,6 +222,7 @@ pub struct Report {
     pub sent: usize,
 }
 pub struct SyncEngine {
+    observer: Option<Box<dyn Fn(Transfer) + Send + Sync>>,
     db: Connection,
     vault: String,
 }
@@ -231,6 +240,7 @@ impl SyncEngine {
     CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY,op TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS scanned(slot INTEGER PRIMARY KEY,signature TEXT);
     CREATE TABLE IF NOT EXISTS identities(id TEXT PRIMARY KEY,path_tag TEXT,content_tag TEXT);
+    CREATE TABLE IF NOT EXISTS conflict_sources(copy TEXT PRIMARY KEY,source TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS conflicts(id TEXT PRIMARY KEY,ts INTEGER);",
         )?;
         // Upgrade older databases created before `outbox.base_data` existed.
@@ -247,8 +257,37 @@ impl SyncEngine {
         );
         Ok(Self {
             db,
+            observer: None,
             vault: vault.into(),
         })
+    }
+    pub fn watch(&mut self, observer: impl Fn(Transfer) + Send + Sync + 'static) {
+        self.observer = Some(Box::new(observer))
+    }
+    fn emit(&self, event: Transfer) {
+        if let Some(f) = &self.observer {
+            f(event)
+        }
+    }
+    /// Force a fresh tree comparison without advancing cursors or dropping pending operations.
+    pub fn verify_queue(&self) -> Result<()> {
+        ensure!(
+            self.db
+                .query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))?
+                == "ok",
+            "同步队列检查未通过"
+        );
+        let mut query = self.db.prepare("SELECT op,data FROM outbox")?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let op: SyncOperation = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            ensure!(
+                digest(&row.get::<_, Vec<u8>>(1)?) == op.digest,
+                "本地队列损坏"
+            );
+        }
+        self.db.execute("DELETE FROM scanned WHERE slot=1", [])?;
+        Ok(())
     }
     pub fn conflicts(&self) -> Result<Vec<String>> {
         Ok(self
@@ -257,8 +296,44 @@ impl SyncEngine {
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
+    /// Resolve only unacknowledged note conflicts from authenticated snapshots.
+    /// Legacy copies have no source mapping, so their title must never be used to guess one.
+    pub fn note_conflicts(&self, v: &Vault) -> Result<Vec<(String, Option<String>)>> {
+        with_keys(v, |k| {
+            ensure!(k.header.id == self.vault, "库标识不匹配");
+            let resolve = |oid: &str| -> Option<String> {
+                let blob: Vec<u8> = self
+                    .db
+                    .query_row("SELECT data FROM bases WHERE id=?", [oid], |r| r.get(0))
+                    .ok()?;
+                let entry = Entry::unpack(&k.open("sync-base", oid, &blob).ok()?).ok()?;
+                if !entry.note() || entry.path.starts_with(".trash/") {
+                    return None;
+                }
+                let raw = std::str::from_utf8(entry.data.as_deref()?).ok()?;
+                let fm = mynote_core::frontmatter::parse_markdown(raw).0?;
+                Some(fm.id)
+            };
+            let mut query = self.db.prepare("SELECT id, source FROM conflicts LEFT JOIN conflict_sources ON copy=id ORDER BY ts DESC")?;
+            let mut rows = query.query([])?;
+            let mut notes = vec![];
+            while let Some(row) = rows.next()? {
+                if let Some(copy) = resolve(&row.get::<_, String>(0)?) {
+                    let original = row
+                        .get::<_, Option<String>>(1)?
+                        .as_deref()
+                        .and_then(resolve);
+                    notes.push((copy, original));
+                }
+            }
+            Ok(notes)
+        })
+    }
     pub fn acknowledge(&self) -> Result<()> {
-        self.db.execute("DELETE FROM conflicts", [])?;
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM conflicts", [])?;
+        tx.execute("DELETE FROM conflict_sources", [])?;
+        tx.commit()?;
         Ok(())
     }
     pub fn pull(&mut self, r: &dyn Remote) -> Result<()> {
@@ -321,7 +396,9 @@ impl SyncEngine {
                     .filter(|(op, rev)| op.base >= *rev)
                     .map(|(op, _)| op.digest.as_str())
                     .collect::<Vec<_>>();
+                self.emit(Transfer::Download(hashes.len()));
                 let blobs = r.fetch_batch(&hashes)?;
+                let bytes_total = blobs.iter().map(Vec::len).sum();
                 ensure!(blobs.len() == hashes.len(), "同步批次数量不符");
                 for (bytes, hash) in blobs.iter().zip(&hashes) {
                     ensure!(digest(bytes) == *hash, "密文摘要不匹配");
@@ -340,6 +417,7 @@ impl SyncEngine {
                     )?;
                 }
                 tx.commit()?;
+                self.emit(Transfer::Verified(hashes.len(), bytes_total));
                 received += hashes.len();
                 if !hashes.is_empty() {
                     progress(received);
@@ -385,6 +463,7 @@ impl SyncEngine {
                 "INSERT OR REPLACE INTO attempts(id,op) VALUES(?,?)",
                 params![o.object, o.op],
             )?;
+            self.emit(Transfer::Upload(data.len()));
             r.commit(&o, &data)?;
             let tx = self.db.transaction()?;
             tx.execute(
@@ -404,6 +483,7 @@ impl SyncEngine {
             tx.execute("DELETE FROM attempts WHERE id=?", [&o.object])?;
             tx.execute("DELETE FROM outbox WHERE id=?", [o.object])?;
             tx.commit()?;
+            self.emit(Transfer::Committed);
             *sent += 1;
         }
         Ok(())
@@ -568,6 +648,10 @@ impl SyncEngine {
                             tx.execute(
                                 "INSERT OR REPLACE INTO conflicts VALUES(?,?)",
                                 params![cid, now()],
+                            )?;
+                            tx.execute(
+                                "INSERT OR REPLACE INTO conflict_sources VALUES(?,?)",
+                                params![cid, o.object],
                             )?;
                             local.insert(cid, copy);
                         }
@@ -767,7 +851,9 @@ impl SyncEngine {
             if vault.locked() {
                 return Ok(false);
             }
-            Ok(this.stage(&mut vault, allow)?.changed)
+            let r = this.stage(&mut vault, allow)?;
+            this.emit(Transfer::Queue(r.pending, r.incoming, r.conflicts));
+            Ok(r.changed)
         };
         // A crash or a bad sector can damage an already downloaded queue item.
         // Redownload before applying it. The committed cursor has not advanced.

@@ -91,7 +91,15 @@ impl MyNoteApp {
                     .and_then(|id| self.notes.iter().find(|n| &n.id == id));
                 let active = i == self.workspace.active && !self.is_trash_view();
                 let peer = tab.side.is_some() && split;
-                let title = label(note);
+                let title = if active
+                    && tab.id.is_none()
+                    && self.todos.detail.is_some()
+                    && self.view == "tasks"
+                {
+                    "待办详情".to_owned()
+                } else {
+                    label(note)
+                };
                 let hint = note
                     .map(|n| format!("{} · {}", title, self.folder_names.label(&n.folder)))
                     .unwrap_or_else(|| title.clone());
@@ -99,6 +107,12 @@ impl MyNoteApp {
                     Symbol::Pin
                 } else if note.is_some_and(|n| n.encrypted) {
                     Symbol::Lock
+                } else if active
+                    && tab.id.is_none()
+                    && self.todos.detail.is_some()
+                    && self.view == "tasks"
+                {
+                    Symbol::SquareCheck
                 } else if tab.id.is_none() {
                     Symbol::Plus
                 } else {
@@ -216,7 +230,8 @@ impl MyNoteApp {
         } else {
             menu.with_animation(
                 "open-tab-list",
-                Animation::new(Duration::from_millis(130)).with_easing(ease_out_cubic),
+                Animation::new(Duration::from_millis(crate::ui::motion::MENU))
+                    .with_easing(ease_out_cubic),
                 |d, p| d.opacity(p).mt(px(-4. * (1. - p))),
             )
             .into_any_element()

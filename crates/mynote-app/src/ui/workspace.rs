@@ -79,6 +79,9 @@ impl Visit {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Workspace {
+    pub searches: Vec<String>,
+    pub smart_searches: Vec<String>,
+    pub reminders: std::collections::BTreeMap<String, super::reminders::Reminder>,
     pub capture_destination: super::capture::Destination,
     pub list_sorts: HashMap<String, super::list_sort::ListSort>,
     pub todo: super::todos::Position,
@@ -146,6 +149,17 @@ impl Workspace {
         }
         self.positions.extend(live.positions);
         self.list_sorts.extend(live.list_sorts);
+        self.reminders.extend(live.reminders);
+        for (saved, incoming) in [
+            (&mut self.searches, live.searches),
+            (&mut self.smart_searches, live.smart_searches),
+        ] {
+            for q in incoming.into_iter().rev() {
+                saved.retain(|item| item != &q);
+                saved.insert(0, q);
+            }
+            saved.truncate(12);
+        }
         // Older sessions could contain many empty tabs. Keep the selected
         // home tab (or the first one) without moving the selected note.
         let mut kept_home = false;

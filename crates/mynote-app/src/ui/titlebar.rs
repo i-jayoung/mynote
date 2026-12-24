@@ -1,7 +1,7 @@
 //! Custom 38px titlebar with symmetric 3-column layout and native macOS/Windows adaptation:
 //! - Left (`flex_1`): macOS traffic-light clearance (collapsing in fullscreen) + Logo + App Name + optional local path + drag spacer
 //! - Center (fixed): Command Palette search trigger, strictly centered in the window
-//! - Right (`flex_1`): drag spacer + native Windows Min / Max / Close controls (omitted on macOS)
+//! - Right: drag spacer + reminders at the trailing edge, followed by window controls off macOS.
 
 use super::MyNoteApp;
 use super::helpers::Pressable as _;
@@ -16,7 +16,11 @@ use gpui::{
 use gpui_component::{Icon, IconName, Sizable as _, h_flex};
 
 fn titlebar_left_padding(window: &Window) -> Pixels {
-    if cfg!(target_os = "macos") {
+    titlebar_padding(cfg!(target_os = "macos"), window)
+}
+
+fn titlebar_padding(mac: bool, window: &Window) -> Pixels {
+    if mac {
         if window.is_fullscreen() {
             px(14.)
         } else {
@@ -159,11 +163,17 @@ impl MyNoteApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_max = window.is_maximized();
-        let left_pad = titlebar_left_padding(window);
+        let mac = cfg!(target_os = "macos");
+        #[cfg(all(test, windows))]
+        let mac = mac || self.tab_ui.test_mac_titlebar;
+        let left_pad = titlebar_padding(mac, window);
         let has_popup = self.overlay != ActiveOverlay::None
             || self.context_menu.is_some()
             || self.folder_dropdown.is_some();
 
+        let bell = h_flex().id("reminders-button");
+        #[cfg(all(test, windows))]
+        let bell = bell.track_scroll(&self.tab_ui.reminder_button);
         h_flex()
             .h(px(38.))
             .w_full()
@@ -181,7 +191,7 @@ impl MyNoteApp {
                     .pl(left_pad)
                     .items_center()
                     .gap(px(8.))
-                    .when(!cfg!(target_os = "macos"), |row| {
+                    .when(!mac, |row| {
                         row.child(img("mynote-logo.png").size(px(20.)).flex_shrink_0())
                             .child(
                                 div()
@@ -232,23 +242,50 @@ impl MyNoteApp {
                         )))
                     }),
             )
-            // Right half (`flex_1`): drag spacer + native Windows Min / Max / Close controls (omitted on macOS)
+            // macOS has no trailing window controls. Keep the bell outside the drag area.
             .child(
                 h_flex()
                     .flex_1()
                     .min_w(px(0.))
+                    .when(mac, |row| row.justify_end().min_w(px(72.)).pr(px(6.)))
                     .h_full()
                     .items_center()
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(12.))
+                            .min_w(px(if mac { 0. } else { 12. }))
                             .h_full()
                             .when(!has_popup, |s| {
                                 s.window_control_area(WindowControlArea::Drag)
                             }),
                     )
-                    .when(!cfg!(target_os = "macos"), |row| {
+                    .child(
+                        bell.flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .h(px(26.))
+                            .px(px(8.))
+                            .when(!mac, |s| s.mr(px(6.)))
+                            .rounded(px(6.))
+                            .pressable()
+                            .text_color(if self.workspace.reminders.is_empty() {
+                                t::fg3()
+                            } else {
+                                t::amber()
+                            })
+                            .hover(|s| s.bg(t::bg3()).text_color(t::amber()))
+                            .child(Icon::new(gpui_kit_assets::IconName::Bell).small())
+                            .when(!self.workspace.reminders.is_empty(), |s| {
+                                s.child(
+                                    div()
+                                        .ml(px(4.))
+                                        .text_size(px(11.))
+                                        .child(self.workspace.reminders.len().to_string()),
+                                )
+                            })
+                            .on_click(cx.listener(|a, _, w, c| a.open_reminders(None, w, c))),
+                    )
+                    .when(!mac, |row| {
                         row.child(self.render_windows_controls(is_max, has_popup, true, false, cx))
                     }),
             )

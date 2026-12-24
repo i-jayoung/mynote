@@ -426,7 +426,8 @@ impl MyNoteApp {
                 .relative()
                 .with_animation(
                     id,
-                    Animation::new(Duration::from_millis(190)).with_easing(ease_out_cubic),
+                    Animation::new(Duration::from_millis(crate::ui::motion::LOCK))
+                        .with_easing(ease_out_cubic),
                     |el, d| el.opacity(0.35 + 0.65 * d).top(px(7. * (1. - d))),
                 )
                 .into_any_element()

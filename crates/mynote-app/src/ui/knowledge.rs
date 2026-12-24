@@ -399,7 +399,8 @@ impl MyNoteApp {
         )
         .with_animation(
             "wiki-appear",
-            Animation::new(Duration::from_millis(115)).with_easing(ease_out_cubic),
+            Animation::new(Duration::from_millis(crate::ui::motion::MENU))
+                .with_easing(ease_out_cubic),
             |row, p| row.opacity(p),
         )
         .into_any_element()
@@ -621,7 +622,8 @@ impl MyNoteApp {
                 group
                     .with_animation(
                         animation,
-                        Animation::new(Duration::from_millis(140)).with_easing(ease_out_cubic),
+                        Animation::new(Duration::from_millis(crate::ui::motion::MENU))
+                            .with_easing(ease_out_cubic),
                         |rows, progress| {
                             rows.opacity(progress)
                                 .relative()
@@ -791,7 +793,8 @@ impl MyNoteApp {
             )
             .with_animation(
                 "relations-enter",
-                Animation::new(Duration::from_millis(155)).with_easing(ease_out_cubic),
+                Animation::new(Duration::from_millis(crate::ui::motion::MENU))
+                    .with_easing(ease_out_cubic),
                 |panel, progress| panel.opacity(progress),
             )
             .into_any_element()

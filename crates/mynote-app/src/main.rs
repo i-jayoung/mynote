@@ -41,6 +41,7 @@ gpui_kit_assets::icon_assets!(
         GripVertical,
         ExternalLink,
         Clock,
+        AlarmClock,
         Calendar,
         ChevronLeft,
         ChevronRight,
@@ -146,6 +147,7 @@ fn main() {
         }
     });
     app.run(move |cx| {
+        cx.set_app_identity("app.mynote.desktop", "MyNote");
         gpui_component::init(cx);
         ui::desktop_card::DesktopCardManager::init(cx);
         #[cfg(target_os = "macos")]
@@ -247,6 +249,7 @@ mod tests {
             IconName::GripVertical,
             IconName::ExternalLink,
             IconName::Clock,
+            IconName::AlarmClock,
             IconName::Calendar,
             IconName::ChevronLeft,
             IconName::ChevronRight,

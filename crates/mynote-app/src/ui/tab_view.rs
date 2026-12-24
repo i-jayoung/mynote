@@ -168,7 +168,15 @@ impl MyNoteApp {
                 let active = index == self.workspace.active && !self.is_trash_view();
                 let key = tab.key.0;
                 let cell_width = edge(index + 1) - edge(index);
-                let title = label(note);
+                let title = if active
+                    && tab.id.is_none()
+                    && self.todos.detail.is_some()
+                    && self.view == "tasks"
+                {
+                    "待办详情".to_owned()
+                } else {
+                    label(note)
+                };
                 visible.insert(key, (index, title.clone()));
                 let hint = note
                     .map(|note| {
@@ -265,7 +273,7 @@ impl MyNoteApp {
                                     "tab-title-{key}-{:?}-{}",
                                     tab.id, tab.temporary
                                 )),
-                                Animation::new(Duration::from_millis(125))
+                                Animation::new(Duration::from_millis(crate::ui::motion::TAB))
                                     .with_easing(ease_out_cubic),
                                 |text, p| text.opacity(0.65 + p * 0.35),
                             ),
@@ -311,7 +319,9 @@ impl MyNoteApp {
                                         })
                                         .with_animation(
                                             "save-dot",
-                                            Animation::new(Duration::from_millis(100)),
+                                            Animation::new(Duration::from_millis(
+                                                crate::ui::motion::TAB,
+                                            )),
                                             |dot, p| dot.opacity(p),
                                         ),
                                 )
@@ -339,7 +349,8 @@ impl MyNoteApp {
                     )
                     .with_animation(
                         ("tab-arrival", key),
-                        Animation::new(Duration::from_millis(135)).with_easing(ease_out_cubic),
+                        Animation::new(Duration::from_millis(crate::ui::motion::TAB))
+                            .with_easing(ease_out_cubic),
                         |slot, p| slot.opacity(0.55 + p * 0.45),
                     )
             })
@@ -685,7 +696,7 @@ impl MyNoteApp {
                             )
                             .with_animation(
                                 "tabs-menu-entry",
-                                Animation::new(Duration::from_millis(135))
+                                Animation::new(Duration::from_millis(crate::ui::motion::TAB))
                                     .with_easing(ease_out_cubic),
                                 |menu, p| menu.opacity(p).mt(px(4. * (1. - p))),
                             ),

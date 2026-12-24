@@ -9,7 +9,7 @@ use gpui_component::{Icon, Sizable as _};
 use gpui_kit_assets::IconName as I;
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(super) enum Pin {
+pub(in crate::ui) enum Pin {
     Item(String),
     Line {
         id: String,
@@ -18,7 +18,7 @@ pub(super) enum Pin {
     },
 }
 impl Pin {
-    pub(super) fn line(id: &str, t: &TaskLine) -> Self {
+    pub(in crate::ui) fn line(id: &str, t: &TaskLine) -> Self {
         // Completion changes the checkbox byte, never the identity of the pinned line.
         let mut hash = DefaultHasher::new();
         t.text.hash(&mut hash);
@@ -30,7 +30,7 @@ impl Pin {
     }
 }
 impl Row {
-    pub(super) fn pin(&self) -> Pin {
+    pub(in crate::ui) fn pin(&self) -> Pin {
         match &self.line {
             Some((id, t)) => Pin::line(id, t),
             None => Pin::Item(self.key.clone()),
@@ -192,7 +192,7 @@ impl MyNoteApp {
         self.desktop_rows_for(&self.workspace.todo.desktop.pins)
     }
 
-    fn desktop_rows_for(&self, pins: &[Pin]) -> Vec<Row> {
+    pub(in crate::ui) fn desktop_rows_for(&self, pins: &[Pin]) -> Vec<Row> {
         if pins.is_empty() {
             return vec![];
         }

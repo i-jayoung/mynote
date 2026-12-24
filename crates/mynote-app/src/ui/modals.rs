@@ -2,9 +2,9 @@
 
 use super::MyNoteApp;
 use super::helpers::Pressable as _;
-use super::helpers::{FormInput, ease_out_cubic, kbd_chip};
+use super::helpers::{FormInput, ease_out_cubic};
 use super::state::{
-    ActiveOverlay, CryptoDialogMode, DeleteTarget, FolderDialogMode, SettingsTab, TagDialogMode,
+    ActiveOverlay, CryptoDialogMode, DeleteTarget, FolderDialogMode, TagDialogMode,
 };
 use crate::theme as t;
 use gpui::prelude::FluentBuilder as _;
@@ -13,7 +13,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::{FocusTrapElement, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_component::{FocusTrapElement, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName as LucideIcon;
 use std::time::Duration;
 
@@ -121,12 +121,14 @@ impl MyNoteApp {
 
         let content: AnyElement = match target_overlay {
             ActiveOverlay::None => return None,
-            ActiveOverlay::Todo => self.todo_modal(cx).into_any_element(),
+            ActiveOverlay::Todo => self.todo_modal(window, cx).into_any_element(),
             ActiveOverlay::Assets => self.asset_modal(window, cx).into_any_element(),
             ActiveOverlay::Table => self.table_modal(window, cx).into_any_element(),
             ActiveOverlay::Reviews => self.review_modal(window, cx).into_any_element(),
             ActiveOverlay::History => self.history_modal(window, cx).into_any_element(),
-            ActiveOverlay::Palette => self.render_palette_modal(window, cx).into_any_element(),
+            ActiveOverlay::Palette => self.finder_modal(window, cx),
+            ActiveOverlay::Reminders => self.reminder_modal(window, cx),
+            ActiveOverlay::SyncCenter => self.sync_modal(window, cx),
             ActiveOverlay::LinkNote => self.render_link_note_modal(window, cx).into_any_element(),
             ActiveOverlay::FolderDialog { mode } => {
                 self.render_folder_modal(mode, cx).into_any_element()
@@ -149,14 +151,16 @@ impl MyNoteApp {
 
         let anim_id: SharedString = format!("overlay-anim-{}", self.overlay_seq).into();
         let bg_anim_id: SharedString = format!("overlay-bg-{}", self.overlay_seq).into();
-        let card_dur = if matches!(target_overlay, ActiveOverlay::Todo) {
-            160
-        } else if closing {
-            170
+        let card_dur = if closing {
+            super::motion::EXIT
         } else {
-            240
+            super::motion::MODAL
         };
-        let bg_dur = if closing { 160 } else { 180 };
+        let bg_dur = if closing {
+            super::motion::EXIT
+        } else {
+            super::motion::MENU
+        };
         // Command Palette stays anchored near the upper third (Spotlight style) so dynamic search
         // results grow downward without jumping; all other dialogs center cleanly in the viewport.
         let is_palette = matches!(
@@ -393,259 +397,6 @@ impl MyNoteApp {
                             .when(!note_rows.is_empty(), |col| col.children(note_rows)),
                     ),
             )
-    }
-
-    fn render_palette_modal(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let q = self.palette_input.read(cx).value().trim().to_string();
-        let matches = self.palette_matching_notes(&q);
-
-        let note_rows: Vec<AnyElement> = matches
-            .iter()
-            .enumerate()
-            .map(|(i, n)| {
-                let id = n.id.clone();
-                h_flex()
-                    .id(("pal-note", i))
-                    .h(px(36.))
-                    .flex_shrink_0()
-                    .px(px(12.))
-                    .gap(px(10.))
-                    .items_center()
-                    .rounded(px(7.))
-                    .hover(|s| s.bg(t::bg3()))
-                    .active(|a| a.bg(t::bg4()))
-                    .pressable()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.close_overlay(cx);
-                        this.open_search_result(id.clone(), false, window, cx);
-                    }))
-                    .child(Icon::new(IconName::File).xsmall().text_color(t::amber()))
-                    .child(div().flex_1().text_size(px(13.)).text_color(t::fg()).child(
-                        if n.title.is_empty() {
-                            "无标题".to_string()
-                        } else {
-                            n.title.clone()
-                        },
-                    ))
-                    .when_some(
-                        self.search.snippet(&n.id, &q.to_lowercase()),
-                        |row, snippet| {
-                            row.child(
-                                div()
-                                    .max_w(px(245.))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_size(px(11.5))
-                                    .text_color(t::amber())
-                                    .child(snippet),
-                            )
-                        },
-                    )
-                    .child(
-                        div()
-                            .max_w(px(100.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(11.5))
-                            .text_color(t::fg3())
-                            .child(self.folder_names.label(&n.folder)),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-
-        type CommandAction = Box<dyn Fn(&mut MyNoteApp, &mut Window, &mut Context<MyNoteApp>)>;
-        let cmd_row = |id: &'static str,
-                       label: &'static str,
-                       shortcut: &str,
-                       on_click: CommandAction,
-                       cx: &mut Context<Self>| {
-            h_flex()
-                .id(id)
-                .h(px(34.))
-                .flex_shrink_0()
-                .px(px(12.))
-                .gap(px(10.))
-                .items_center()
-                .rounded(px(7.))
-                .hover(|s| s.bg(t::bg3()))
-                .active(|a| a.bg(t::bg4()))
-                .pressable()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.close_overlay(cx);
-                    on_click(this, window, cx);
-                }))
-                .child(
-                    Icon::new(IconName::ChevronRight)
-                        .xsmall()
-                        .text_color(t::fg3()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(13.))
-                        .text_color(t::fg2())
-                        .child(label),
-                )
-                .when(!shortcut.is_empty(), |s| s.child(kbd_chip(shortcut)))
-        };
-
-        let vp = window.viewport_size();
-        let pal_w = (vp.width - px(32.)).min(px(580.)).max(px(300.));
-        let pal_max_h = (vp.height - px(180.)).min(px(380.)).max(px(160.));
-        if self.tab_ui.pick_side {
-            let empty = note_rows.is_empty();
-            return v_flex()
-                .w(pal_w)
-                .rounded(px(12.))
-                .bg(t::bg2())
-                .border_1()
-                .border_color(t::line2())
-                .overflow_hidden()
-                .p(px(12.))
-                .gap(px(10.))
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(t::fg())
-                        .child("选择分屏笔记"),
-                )
-                .child(self.smooth_input(&self.palette_input, FormInput::new(&self.palette_input)))
-                .child(
-                    v_flex()
-                        .id("split-choices")
-                        .max_h(pal_max_h)
-                        .overflow_y_scrollbar()
-                        .when(empty, |s| {
-                            s.child(
-                                div()
-                                    .p(px(12.))
-                                    .text_size(px(13.))
-                                    .text_color(t::fg2())
-                                    .child("没有匹配的其他笔记"),
-                            )
-                        })
-                        .children(note_rows),
-                )
-                .into_any_element();
-        }
-
-        v_flex()
-            .w(pal_w)
-            .rounded(px(12.))
-            .bg(t::bg2())
-            .border_1()
-            .border_color(t::line2())
-            .overflow_hidden()
-            .child(
-                div().p(px(12.)).border_b_1().border_color(t::line()).child(
-                    self.smooth_input(&self.palette_input, FormInput::new(&self.palette_input)),
-                ),
-            )
-            .child(
-                div()
-                    .id("pal-scroll")
-                    .max_h(pal_max_h)
-                    .overflow_y_scrollbar()
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .pl(px(6.))
-                            .pr(px(super::SCROLL_GUTTER))
-                            .py(px(6.))
-                            .gap(px(2.))
-                            .when(!note_rows.is_empty(), |s| {
-                                let res_anim_id: SharedString =
-                                    format!("pal-res-{}", q.len()).into();
-                                s.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px(px(10.))
-                                        .py(px(4.))
-                                        .text_size(px(11.5))
-                                        .text_color(t::fg3())
-                                        .child("笔记"),
-                                )
-                                .child(
-                                    v_flex()
-                                        .w_full()
-                                        .gap(px(2.))
-                                        .children(note_rows)
-                                        .with_animation(
-                                            res_anim_id,
-                                            Animation::new(Duration::from_millis(160))
-                                                .with_easing(ease_out_cubic),
-                                            |el, d| el.opacity(0.4 + 0.6 * d),
-                                        ),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(10.))
-                                    .pt(px(8.))
-                                    .pb(px(4.))
-                                    .text_size(px(11.5))
-                                    .text_color(t::fg3())
-                                    .child("命令"),
-                            )
-                            .child(cmd_row(
-                                "cmd-new",
-                                "新建笔记",
-                                &mynote_core::format_shortcut_display(
-                                    &self.config.shortcuts.new_note,
-                                ),
-                                Box::new(|t, w, cx| t.create_new_note(None, None, None, w, cx)),
-                                cx,
-                            ))
-                            .child(cmd_row(
-                                "cmd-encrypt",
-                                "加密 / 锁定当前笔记",
-                                &mynote_core::format_shortcut_display(
-                                    &self.config.shortcuts.encrypt_note,
-                                ),
-                                Box::new(|t, w, cx| t.trigger_encrypt_or_lock_active(w, cx)),
-                                cx,
-                            ))
-                            .child(cmd_row(
-                                "cmd-folder",
-                                "新建文件夹",
-                                "",
-                                Box::new(|t, w, cx| {
-                                    t.open_folder_dialog(
-                                        FolderDialogMode::Create(String::new()),
-                                        w,
-                                        cx,
-                                    )
-                                }),
-                                cx,
-                            ))
-                            .child(cmd_row(
-                                "cmd-mcp",
-                                "打开 AI 与 MCP 设置",
-                                "",
-                                Box::new(|t, _, cx| t.open_settings(SettingsTab::Mcp, cx)),
-                                cx,
-                            ))
-                            .child(cmd_row(
-                                "cmd-sim",
-                                "模拟 AI 写入一条笔记",
-                                "",
-                                Box::new(|t, _, cx| {
-                                    if let Err(e) = t.backend.simulate_api_write() {
-                                        t.show_toast(e.to_string(), true, cx);
-                                    } else {
-                                        t.refresh_vault_data(cx);
-                                    }
-                                }),
-                                cx,
-                            )),
-                    ),
-            )
-            .into_any_element()
     }
 
     fn render_folder_modal(

@@ -479,7 +479,8 @@ impl Capture {
             panel
                 .with_animation(
                     "capture-picker-in",
-                    Animation::new(Duration::from_millis(115)).with_easing(ease_out_cubic),
+                    Animation::new(Duration::from_millis(crate::ui::motion::MENU))
+                        .with_easing(ease_out_cubic),
                     |s, p| s.relative().top(px(-4. * (1. - p))).opacity(0.5 + 0.5 * p),
                 )
                 .into_any_element()

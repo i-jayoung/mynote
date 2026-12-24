@@ -15,6 +15,7 @@ mod context_menu;
 pub mod desktop_card;
 mod editing;
 mod editor;
+mod finder;
 mod folder_names;
 mod helpers;
 mod history;
@@ -23,17 +24,21 @@ mod list_sort;
 mod markdown_ext;
 mod mermaid;
 mod modals;
+mod motion;
 mod note_list;
+mod reminders;
 mod review;
 mod rich_html;
 mod search;
 mod security;
 mod settings;
 mod sidebar;
+mod slash;
 #[cfg(all(test, windows))]
 mod smoke;
 mod split;
 pub mod state;
+mod sync_center;
 mod tab_view;
 mod table;
 mod tabs;
@@ -279,6 +284,10 @@ pub struct MyNoteApp {
     pub(super) body_input: Entity<TextareaState>,
     pub(super) tag_input: Entity<InputState>,
     pub(super) palette_input: Entity<InputState>,
+    finder: finder::Finder,
+    slash: slash::Slash,
+    alarms: reminders::Alarms,
+    sync_center: sync_center::Center,
     pub(super) link_picker_input: Entity<InputState>,
     capture: capture::State,
     pub(super) folder_input: Entity<InputState>,
@@ -344,7 +353,7 @@ impl MyNoteApp {
         });
         let tag_input = cx.new(|cx| InputState::new(window, cx).placeholder("+ 标签"));
         let palette_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索笔记，或输入命令..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索笔记，或输入命令…"));
         let link_picker_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索要关联的笔记标题、路径或标签...")
         });
@@ -380,12 +389,14 @@ impl MyNoteApp {
 
         let preview_state = cx.new(|cx| TextViewState::markdown("", cx).hit_testable(true));
         let preview_scroll = ScrollHandle::new();
+        let alarms = reminders::Alarms::new(window, cx);
         let mut carets = HashMap::new();
         for entity in [
             &search_input,
             &title_input,
             &tag_input,
             &palette_input,
+            &alarms.input,
             &link_picker_input,
             &folder_input,
             &tag_modal_input,
@@ -412,6 +423,7 @@ impl MyNoteApp {
         // Input widgets can consume navigation, deletion and editing keys before
         // capture_key_down. Count them as activity in every window.
         let owner = window.window_handle();
+        reminders::listen(owner, cx);
         let app = cx.weak_entity();
         subs.push(cx.intercept_keystrokes(move |event, window, cx| {
             app_lock::touch(cx);
@@ -442,6 +454,10 @@ impl MyNoteApp {
                     this.handle_shortcut_keydown(&ev, cx);
                 } else if this.app_lock_key(&ev, window, cx) {
                     return;
+                } else if this.todo_enter(&ev, window, cx) {
+                    this.submit_todo(window, cx);
+                } else if this.finder_key(&ev, cx) || this.slash_key(&ev, window, cx) {
+                    // Consume menu navigation before an input, tab or editor handles it.
                 } else if state::shortcut_matches(&ev, "escape") {
                     this.dismiss_or_home(window, cx);
                 } else if this.tab_list_key(&ev, window, cx) {
@@ -547,6 +563,7 @@ impl MyNoteApp {
                     return;
                 }
                 if matches!(ev, InputEvent::Change) {
+                    this.follow_slash(_entity, false, cx);
                     this.on_editor_keystroke(false, true, cx);
                 }
             },
@@ -571,22 +588,28 @@ impl MyNoteApp {
             },
         ));
 
+        subs.push(
+            cx.subscribe_in(&alarms.input, window, |this, _, ev: &InputEvent, _, cx| {
+                if this.overlay == ActiveOverlay::Reminders
+                    && this.alarms.editing()
+                    && matches!(ev, InputEvent::PressEnter { .. })
+                {
+                    this.save_alarm(cx);
+                }
+            }),
+        );
         subs.push(cx.subscribe_in(
             &palette_input,
             window,
-            |this, entity, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Change => cx.notify(),
-                InputEvent::PressEnter { .. } => {
-                    let q = entity.read(cx).value().trim().to_string();
-                    let matches = this.palette_matching_notes(&q);
-                    this.close_overlay(cx);
-                    if let Some(first) = matches.first() {
-                        let id = first.id.clone();
-                        this.open_search_result(id, false, window, cx);
-                    } else if !q.is_empty() && !this.tab_ui.pick_side {
-                        this.create_new_note(Some(q), None, None, window, cx);
-                    }
-                    cx.notify();
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    this.finder.history = false;
+                    this.reset_finder(cx)
+                }
+                InputEvent::PressEnter { secondary, .. }
+                    if this.overlay == ActiveOverlay::Palette =>
+                {
+                    this.choose_result(*secondary, window, cx)
                 }
                 _ => {}
             },
@@ -814,6 +837,7 @@ impl MyNoteApp {
                         // The UI lock leaves this vault live. Keep consuming writes
                         // from external editors, sync and cards, but block UI actions.
                         let locked = app_lock::locked(cx);
+                        this.poll_reminders(locked, window, cx);
                         if locked && wake {
                             show_current_process_window();
                             window.activate_window();
@@ -1163,6 +1187,10 @@ impl MyNoteApp {
             body_input,
             tag_input,
             palette_input,
+            finder: Default::default(),
+            slash: Default::default(),
+            alarms,
+            sync_center: Default::default(),
             link_picker_input,
             capture: Default::default(),
             folder_input,
@@ -1303,6 +1331,7 @@ impl MyNoteApp {
                 self.merge_catalog_edits(&mut notes, &mut index, complete);
                 self.notes = notes;
                 self.search = index;
+                self.finder.invalidate();
                 self.todos.stamp = None;
                 if complete {
                     self.set_folders(folders);
@@ -1486,6 +1515,7 @@ impl MyNoteApp {
                 this.merge_catalog_edits(&mut notes, &mut index, true);
                 this.notes = notes;
                 this.search = index;
+                this.finder.invalidate();
                 this.todos.stamp = None;
                 this.trash_notes = trash;
                 this.set_folders(folders);
@@ -1613,6 +1643,7 @@ impl MyNoteApp {
         cx.notify();
     }
     fn update_catalog_note(&mut self, n: &Note) {
+        self.track_change("笔记", Some(&n.id));
         if self.catalog_job.is_some() || self.refresh_job.is_some() {
             self.catalog_edits.insert(n.id.clone());
         }
@@ -2326,7 +2357,11 @@ impl MyNoteApp {
                         }
 
                         if still_latest {
+                            this.track_change("笔记", Some(&updated.id));
                             this.guard.local_change(&this.config, true);
+                        }
+                        if !created_conflict {
+                            this.follow_saved_tasks(&updated, cx);
                         }
                         if created_conflict {
                             this.refresh_vault_data(cx);
@@ -2456,6 +2491,7 @@ impl MyNoteApp {
         match self.backend.set_folder_order(&self.config.vault_path, next) {
             Ok(cfg) => {
                 self.config.folder_order = cfg.folder_order;
+                self.track_change("文件夹排序", None);
                 self.guard.local_change(&self.config, true);
                 cx.notify();
             }
@@ -2529,33 +2565,6 @@ impl MyNoteApp {
                 self.search_note(n, &q)
             })
             .collect()
-    }
-
-    pub(super) fn palette_matching_notes(&self, q: &str) -> Vec<NoteSummary> {
-        let query = q.to_lowercase();
-        let mut matches = self
-            .notes
-            .iter()
-            .filter(|note| {
-                !self.tab_ui.pick_side
-                    || (self.workspace.id() != Some(note.id.as_str()) && self.split_eligible(note))
-            })
-            .filter(|note| self.search_note(note, &query))
-            .collect::<Vec<_>>();
-        if !query.is_empty() {
-            matches.sort_by_cached_key(|note| {
-                let title = note.title.to_lowercase();
-                (
-                    title != query,
-                    !title.contains(&query),
-                    !note
-                        .tags
-                        .iter()
-                        .any(|tag| tag.to_lowercase().contains(&query)),
-                )
-            });
-        }
-        matches.into_iter().take(100).cloned().collect()
     }
 
     pub(super) fn view_title(&self) -> String {
@@ -2979,9 +2988,13 @@ impl MyNoteApp {
                 self.active_note_base = Some(updated.clone());
                 self.active_note = Some(updated.clone());
                 if !same_content {
+                    self.track_change("笔记", Some(&updated.id));
                     self.guard.local_change(&self.config, true);
                 }
                 self.save_done_seq = self.save_done_seq.wrapping_add(1);
+                if !created_conflict {
+                    self.follow_saved_tasks(&updated, cx);
+                }
                 if created_conflict {
                     self.refresh_vault_data(cx);
                 } else if let Some(entry) = self.notes.iter_mut().find(|n| n.id == updated.id) {
@@ -3808,6 +3821,8 @@ impl MyNoteApp {
         self.modal_focus_pending = matches!(
             overlay,
             ActiveOverlay::Settings(_)
+                | ActiveOverlay::Reminders
+                | ActiveOverlay::SyncCenter
                 | ActiveOverlay::History
                 | ActiveOverlay::Reviews
                 | ActiveOverlay::Table
@@ -3843,7 +3858,7 @@ impl MyNoteApp {
         self.overlay_seq = self.overlay_seq.wrapping_add(1);
         self.overlay_close_task = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(180))
+                .timer(Duration::from_millis(motion::EXIT))
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 if this.closing_overlay == Some(ActiveOverlay::Todo)
@@ -3956,6 +3971,7 @@ impl MyNoteApp {
         self.tab_ui.pick_first = None;
         self.palette_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.finder = Default::default();
         self.open_overlay(ActiveOverlay::Palette, cx);
         self.palette_input.update(cx, |s, cx| s.focus(window, cx));
     }
@@ -4320,6 +4336,7 @@ impl MyNoteApp {
         {
             Ok(cfg) => {
                 self.config.shortcuts = cfg.shortcuts;
+                self.track_change("快捷键设置", None);
                 self.guard.local_change(&self.config, true);
                 bind_app_shortcuts(Some(&prev), &next, cx);
                 let message = if norm.is_empty() {
@@ -4346,6 +4363,7 @@ impl MyNoteApp {
             .update_shortcuts(&self.config.vault_path, defaults.clone())
         {
             self.config.shortcuts = cfg.shortcuts;
+            self.track_change("快捷键设置", None);
             self.guard.local_change(&self.config, true);
             bind_app_shortcuts(Some(&prev), &defaults, cx);
             self.show_toast("已恢复全部默认快捷键", false, cx);
@@ -4802,7 +4820,7 @@ impl MyNoteApp {
                             .child(div().text_size(px(11.5)).text_color(t::fg3()).child(hint))
                             .with_animation(
                                 enter_id,
-                                Animation::new(Duration::from_millis(260))
+                                Animation::new(Duration::from_millis(crate::ui::motion::MODAL))
                                     .with_easing(ease_out_cubic),
                                 |el, d| el.opacity(d).mt(px((1.0 - d) * 12.0)),
                             ),
@@ -5114,7 +5132,7 @@ impl Render for MyNoteApp {
                             s.child(
                                 panels.with_animation(
                                     panels_anim_id,
-                                    Animation::new(Duration::from_millis(240))
+                                    Animation::new(Duration::from_millis(crate::ui::motion::MODAL))
                                         .with_easing(ease_out_cubic),
                                     move |el, d| {
                                         let k = 1.0 - d;
@@ -5128,7 +5146,7 @@ impl Render for MyNoteApp {
                             s.child(
                                 panels.with_animation(
                                     panels_anim_id,
-                                    Animation::new(Duration::from_millis(240))
+                                    Animation::new(Duration::from_millis(crate::ui::motion::MODAL))
                                         .with_easing(ease_out_cubic),
                                     move |el, d| el.w(px(total_w * d)).opacity(d),
                                 ),
@@ -5153,6 +5171,8 @@ impl Render for MyNoteApp {
             .children(self.todo_menu(window, cx))
             .children(self.todo_notice(cx))
             .children(self.render_folder_dropdown(window, cx))
+            .children(self.slash_popup(window, cx))
+            .children(self.alarm_banner(window, cx))
             .children(self.render_overlay(window, cx))
             .when_some(self.toast.clone(), |s, toast| {
                 let toast_anim_id: SharedString = format!("toast-anim-{}", self.toast_seq).into();
@@ -5210,7 +5230,8 @@ impl Render for MyNoteApp {
                 format!("workspace-reveal-{}", self.workspace_reveal_seq).into();
             root.with_animation(
                 reveal_id,
-                Animation::new(Duration::from_millis(180)).with_easing(ease_out_cubic),
+                Animation::new(Duration::from_millis(crate::ui::motion::LOCK))
+                    .with_easing(ease_out_cubic),
                 |el, d| el.opacity(0.65 + 0.35 * d),
             )
             .into_any_element()

@@ -921,8 +921,10 @@ impl MyNoteApp {
                                                     "set-tab-{}",
                                                     self.settings_tab_seq
                                                 )),
-                                                Animation::new(Duration::from_millis(220))
-                                                    .with_easing(ease_out_cubic),
+                                                Animation::new(Duration::from_millis(
+                                                    crate::ui::motion::TAB,
+                                                ))
+                                                .with_easing(ease_out_cubic),
                                                 |el, d| el.opacity(d).pt(px((1.0 - d) * 10.0)),
                                             ),
                                     ),

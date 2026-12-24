@@ -4,7 +4,7 @@ use serde_json::Value;
 pub(super) fn profile(base: &Value, local: &Value, remote: &Value) -> Value {
     let mut out = remote.clone();
     for (key, value) in local.as_object().unwrap() {
-        if value == &base[key] {
+        if value == &base[key] && key != "workspace" {
             continue;
         }
         out[key] = match key.as_str() {
@@ -63,6 +63,36 @@ fn map(base: &Value, local: &Value, remote: &Value) -> Value {
 }
 
 pub(crate) fn workspace(base: &Value, local: &Value, remote: &Value) -> Value {
+    // A v0.6.6 checkpoint omits these keys entirely. Only an explicit empty
+    // map/list in a newer checkpoint can clear them.
+    let mut out = merge_fields(base, local, remote);
+    // Concurrent first saves use independent IDs. Reconcile by target, retaining the
+    // same ID on both devices regardless of which device uploads first.
+    if let Some(reminders) = out.get_mut("reminders").and_then(Value::as_object_mut) {
+        let mut seen = std::collections::HashSet::new();
+        let mut ids = reminders.keys().cloned().collect::<Vec<_>>();
+        ids.sort();
+        for id in ids {
+            if let Some(target) = reminders[&id].get("target")
+                && !seen.insert(target.to_string())
+            {
+                reminders.remove(&id);
+            }
+        }
+    }
+    if local.is_object() && remote.is_object() && out.is_object() {
+        for key in ["reminders", "searches", "smart_searches"] {
+            if out.get(key).is_none()
+                && let Some(saved) = local.get(key).or_else(|| remote.get(key))
+            {
+                out[key] = saved.clone();
+            }
+        }
+    }
+    out
+}
+
+fn merge_fields(base: &Value, local: &Value, remote: &Value) -> Value {
     if local == remote || remote == base {
         return local.clone();
     }
@@ -86,18 +116,40 @@ pub(crate) fn workspace(base: &Value, local: &Value, remote: &Value) -> Value {
     if !base.is_object() || !local.is_object() || !remote.is_object() {
         return out;
     }
-    for key in ["list_sorts", "positions", "todo"] {
+    for key in ["list_sorts", "positions", "todo", "reminders"] {
         if base[key].is_object() && local[key].is_object() && remote[key].is_object() {
             out[key] = map(&base[key], &local[key], &remote[key]);
         }
     }
-    for (key, field) in [("recent", "id"), ("collapsed", "")] {
+    if base.get("reminders").is_none()
+        && local["reminders"].is_object()
+        && remote["reminders"].is_object()
+    {
+        out["reminders"] = map(
+            &Value::Object(Default::default()),
+            &local["reminders"],
+            &remote["reminders"],
+        );
+    }
+    for (key, field) in [("recent", "id"), ("collapsed", ""), ("smart_searches", "")] {
         if local[key].is_array()
             && remote[key].is_array()
             && local[key] != base[key]
             && remote[key] != base[key]
         {
-            out[key] = by_id(&base[key], &local[key], &remote[key], field);
+            let empty = Value::Array(Vec::new());
+            out[key] = by_id(
+                base.get(key).unwrap_or(&empty),
+                &local[key],
+                &remote[key],
+                field,
+            );
+            if key == "smart_searches"
+                && let Some(values) = out[key].as_array_mut()
+            {
+                values.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                values.truncate(12);
+            }
         }
     }
     if base["todo"]["desktop"].is_object()
@@ -134,6 +186,41 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn one_alarm_per_target_after_offline_creation() {
+        let base = json!({"reminders":{}});
+        let left = json!({"reminders":{"a":{"target":{"Note":"first"},"due":11}}});
+        let right = json!({"reminders":{"b":{"target":{"Note":"first"},"due":22}}});
+        assert_eq!(workspace(&base, &left, &right), left);
+        assert_eq!(workspace(&base, &right, &left), left);
+    }
+    #[test]
+    fn old_desktop_omission_is_not_a_reminder_cancellation() {
+        let current = json!({"workspace":{"active":0,"reminders":{"a":1},"smart_searches":["#a"],"searches":["abc"]}});
+        let old = json!({"workspace":{"active":1}});
+        let mut expected = current.clone();
+        expected["workspace"]["active"] = json!(1);
+        assert_eq!(profile(&current, &current, &old), expected);
+        assert_eq!(profile(&current, &old, &current), expected);
+        let cleared =
+            json!({"workspace":{"active":0,"reminders":{},"smart_searches":[],"searches":[]}});
+        assert_eq!(profile(&current, &current, &cleared), cleared);
+    }
+    #[test]
+    fn reminders_merge_across_upgrades_and_respect_cancellation() {
+        let base = json!({"tabs":[]});
+        let left = json!({"tabs":[],"reminders":{"a":1},"smart_searches":["#a"]});
+        let right = json!({"tabs":[],"reminders":{"b":2},"smart_searches":["#b"]});
+        let merged = workspace(&base, &left, &right);
+        assert_eq!(merged["reminders"], json!({"a":1,"b":2}));
+        assert_eq!(merged["smart_searches"], json!(["#a", "#b"]));
+        let mut changed = merged.clone();
+        changed["reminders"]["b"] = json!(3);
+        assert_eq!(
+            workspace(&merged, &right, &changed)["reminders"],
+            json!({"b":3})
+        );
+    }
     #[test]
     fn first_two_checkpoints_preserve_independent_changes() {
         let mut left = crate::ui::default_workspace_json();

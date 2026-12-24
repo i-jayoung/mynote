@@ -23,6 +23,10 @@ pub(super) struct TabUi {
     pub typewriter_button: ScrollHandle,
     #[cfg(all(test, windows))]
     pub modal_bounds: ScrollHandle,
+    #[cfg(all(test, windows))]
+    pub test_mac_titlebar: bool,
+    #[cfg(all(test, windows))]
+    pub reminder_button: ScrollHandle,
     pub task_scroll: ScrollHandle,
     pub task_viewport: (f32, f32),
     pub knowledge_scroll: ScrollHandle,
@@ -288,6 +292,7 @@ impl MyNoteApp {
         let sort = self.list_sort();
         self.folder_tree.collapsed.clone_from(&ws.collapsed);
         self.workspace = ws;
+        self.finder.invalidate();
         self.todos.stamp = None;
         if sort != self.list_sort() {
             self.prev_selected_idx = None;
@@ -307,6 +312,11 @@ impl MyNoteApp {
     }
 
     pub(super) fn checkpoint_workspace(&mut self, force: bool, cx: &mut Context<Self>) {
+        self.try_checkpoint_workspace(force, cx);
+    }
+
+    // True means the exact snapshot is already durable. Background saves return false.
+    pub(super) fn try_checkpoint_workspace(&mut self, force: bool, cx: &mut Context<Self>) -> bool {
         if self.guard.locked
             || self.tab_ui.awaiting_workspace
             || (!force && (self.catalog_job.is_some() || self.tab_ui.pending_save.is_some()))
@@ -317,7 +327,7 @@ impl MyNoteApp {
                     .last_sync
                     .is_some_and(|last| last.elapsed() < Duration::from_secs(2)))
         {
-            return;
+            return false;
         }
         self.tab_ui.last_sync = Some(Instant::now());
         self.capture_position(cx);
@@ -325,14 +335,14 @@ impl MyNoteApp {
             .collapsed
             .clone_from(&self.folder_tree.collapsed);
         let Ok(bytes) = serde_json::to_vec(self.checkpoint_snapshot().as_ref()) else {
-            return;
+            return false;
         };
         let mut hasher = DefaultHasher::new();
         bytes.hash(&mut hasher);
         let hash = hasher.finish();
         if self.tab_ui.pending_save.is_none() && self.tab_ui.fingerprint == Some(hash) {
             self.tab_ui.write_failed = false;
-            return;
+            return true;
         }
         if force {
             if let Some(pending) = self.tab_ui.pending_save.take() {
@@ -344,7 +354,7 @@ impl MyNoteApp {
             let result = {
                 let vault = self.backend.vault.read().unwrap();
                 if vault.root() != self.config.vault_path || vault.locked() {
-                    return;
+                    return false;
                 }
                 Workspace::save_bytes(&vault, &bytes)
             };
@@ -358,7 +368,7 @@ impl MyNoteApp {
                 self.tab_ui.write_failed = true;
                 self.show_toast("暂时无法保存工作区，将自动重试", false, cx);
             }
-            return;
+            return result.is_ok();
         }
         // Periodic checkpoints run asynchronously with `try_read()` so a background cloud sync
         // holding `vault.write()` can NEVER stall the UI thread or trigger "Not Responding".
@@ -415,6 +425,7 @@ impl MyNoteApp {
             });
         })
         .detach();
+        false
     }
 
     pub(super) fn passive_select(
@@ -576,6 +587,7 @@ impl MyNoteApp {
     }
 
     pub(super) fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.todos.detail = None;
         self.tab_change(window, cx, Workspace::home);
         if self.active_note.is_none() && !self.saving {
             self.tab_ui.reveal = true;
@@ -605,11 +617,7 @@ impl MyNoteApp {
             return false;
         };
         if command == 8 && self.overlay == ActiveOverlay::Palette {
-            let query = self.palette_input.read(cx).value().to_string();
-            if let Some(note) = self.palette_matching_notes(query.trim()).first() {
-                self.close_overlay(cx);
-                self.open_search_result(note.id.clone(), true, window, cx);
-            }
+            self.choose_result(true, window, cx);
             return true;
         }
         if self.overlay != ActiveOverlay::None {
@@ -683,7 +691,7 @@ impl MyNoteApp {
             self.split_with(&id, first, window, cx);
             return;
         }
-        let query = self.palette_input.read(cx).value().trim().to_lowercase();
+        let query = super::finder::terms(&self.palette_input.read(cx).value());
         if self.is_trash_view() {
             self.view = "all".into();
         }

@@ -427,6 +427,9 @@ impl MyNoteApp {
         if !same {
             self.guard.local_change(&self.config, true);
         }
+        if !conflict && !same {
+            self.follow_saved_tasks(&saved, c);
+        }
         self.update_catalog_note(&saved);
         desktop_card::DesktopCardManager::sync_note(&saved.id, c);
         c.notify();
@@ -564,6 +567,7 @@ impl MyNoteApp {
                 if matches!(ev, InputEvent::Change)
                     && a.side_editor.as_ref().is_some_and(|s| s.body == *src)
                 {
+                    a.follow_slash(src, true, c);
                     a.side_changed(c);
                 }
             }),
@@ -997,7 +1001,8 @@ impl MyNoteApp {
         panel
             .with_animation(
                 SharedString::from(format!("pane-{}-{}-{preview}", n.id, side == layout.first)),
-                Animation::new(Duration::from_millis(145)).with_easing(ease_out_cubic),
+                Animation::new(Duration::from_millis(crate::ui::motion::SPLIT))
+                    .with_easing(ease_out_cubic),
                 |s, p| s.opacity(0.72 + 0.28 * p),
             )
             .into_any_element()
@@ -1091,7 +1096,11 @@ impl MyNoteApp {
         let child = if self.split_visible() {
             self.render_split(w, c)
         } else if self.active_note.is_none() && !self.is_trash_view() {
-            self.render_home(w, c)
+            if let Some(detail) = self.todo_detail(c) {
+                detail
+            } else {
+                self.render_home(w, c)
+            }
         } else {
             let dock = self.relation_dock(w, c);
             self.render_editor(dock, c).into_any_element()
@@ -1410,7 +1419,8 @@ pub(super) fn check_protected_pair(
         .unwrap();
     a.update_catalog_note(&note);
     a.tab_ui.pick_side = true;
-    assert!(a.palette_matching_notes("").iter().all(|n| n.id != *id));
+    a.palette_input.update(c, |i, c| i.set_value("", w, c));
+    assert!(!a.finder_contains(id, c));
     a.tab_ui.pick_side = false;
     a.drop_note(id, true, w, c);
     assert!(a.workspace.side().is_none());

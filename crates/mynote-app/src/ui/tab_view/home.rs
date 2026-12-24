@@ -253,7 +253,8 @@ impl MyNoteApp {
             } else {
                 el.with_animation(
                     SharedString::from(id),
-                    Animation::new(Duration::from_millis(140)).with_easing(ease_out_cubic),
+                    Animation::new(Duration::from_millis(crate::ui::motion::TAB))
+                        .with_easing(ease_out_cubic),
                     |s, p| s.opacity(0.35 + 0.65 * p),
                 )
                 .into_any_element()
@@ -509,7 +510,8 @@ impl MyNoteApp {
             page.relative()
                 .with_animation(
                     ("home-entry", key),
-                    Animation::new(Duration::from_millis(165)).with_easing(ease_out_cubic),
+                    Animation::new(Duration::from_millis(crate::ui::motion::TAB))
+                        .with_easing(ease_out_cubic),
                     |s, p| s.top(px(4. * (1. - p))).opacity(0.65 + 0.35 * p),
                 )
                 .into_any_element()

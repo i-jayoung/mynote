@@ -323,6 +323,19 @@ fn run_window(
                             super::capture::check_window(&view, handle.into(),cx).await;
                             cx.update(|c| {
                                 c.update_window(handle.into(), |_, w, c| {
+                                    open_test_finder(&view,&ids[0],w,c);
+                                }).unwrap();
+                            });
+                            cx.background_executor().timer(Duration::from_millis(300)).await;
+                            cx.update(|c| {
+                                c.update_window(handle.into(), |_, w, c| {
+                                    check_new_features(&view, &ids[0], w, c);
+                                }).unwrap();
+                            });
+                            cx.background_executor().timer(Duration::from_millis(150)).await;
+                            cx.update(|c| {
+                                c.update_window(handle.into(), |_, w, c| {
+                                    check_slash(&view, w, c);
                                     view.update(c, |a,c| {
                                         super::attachments::check_insert(a, &ids[0], w, c);
                                         a.check_note_assets(&ids[2],w,c);
@@ -431,6 +444,28 @@ fn run_window(
                                         let t = &view.read(c).todos;
                                         (t.calendar_probe.clone(), t.quick_probe.clone())
                                     });
+                                    assert!(calendar.get().is_none(), "calendar starts collapsed");
+                                    let compact = cx.update(|c|view.read(c).tab_ui.modal_bounds.bounds().size.height);
+                                    for expand in [true,false] {
+                                        let toggle=cx.update(|c|view.read(c).todos.toggle_probe.bounds());
+                                        assert!(toggle.size.width>px(200.));
+                                        cx.update(|c|c.update_window(handle.into(),|_,w,c|click_at(toggle.center(),w,c)).unwrap());
+                                        let mut samples=Vec::new();
+                                        for _ in 0..20 {
+                                            cx.background_executor().timer(Duration::from_millis(22)).await;
+                                            samples.push(cx.update(|c|{
+                                                c.update_window(handle.into(),|_,w,c|w.draw(c).clear(c)).unwrap();
+                                                view.read(c).tab_ui.modal_bounds.bounds().size.height
+                                            }));
+                                        }
+                                        if !cx.update(|c|c.reduce_motion()) {
+                                            assert!(samples.iter().any(|&h|h>compact+px(1.) && h<compact+px(277.)), "calendar should animate: {samples:?}");
+                                        }
+                                        if !expand {
+                                            assert_eq!(*samples.last().unwrap(),compact);
+                                            break;
+                                        }
+                                        assert!(*samples.last().unwrap()>compact+px(260.));
                                     let mut origins = None;
                                     for button in [0., 1., 2., 0.] {
                                         for _ in 0..5 {
@@ -445,7 +480,7 @@ fn run_window(
                                             });
                                         }
                                         let (_, day) =
-                                            calendar.get().expect("calendar open by default");
+                                            calendar.get().expect("calendar open after toggle");
                                         let (_, selected) =
                                             shortcuts.get().expect("date shortcut selected");
                                         assert!(day.top() > selected.bottom());
@@ -464,12 +499,34 @@ fn run_window(
                                         });
                                         assert!(shortcuts.get().unwrap().1.contains(&point));
                                     }
+                                    }
                                     eprintln!(
-                                        "initial calendar and fixed shortcut geometry passed"
+                                        "collapsed calendar, animated expansion, date shortcuts and collapse passed"
                                     );
                                 }
                                 if step == 3 {
                                     check_row_slide(&view,handle.into(),cx);
+                                }
+                                if step==4 {
+                                    cx.update(|c|c.update_window(handle.into(),|_,w,c|{
+                                        let menu=view.update(c,|a,c|{a.closing_overlay=None; c.notify();a.todos.menu.take()});
+                                        w.draw(c).clear(c);
+                                        let alarm=view.read(c).alarms.probes[0].bounds();
+                                        let list=view.read(c).tab_ui.task_scroll.bounds();
+                                        assert!(alarm.size.width>=px(21.) && list.contains(&alarm.center()),"alarm {alarm:?} clipped in {list:?}");
+                                        let before=view.read(c).workspace.reminders.clone();
+                                        click_at(alarm.center(),w,c);
+                                        w.draw(c).clear(c);
+                                        assert!(view.read(c).overlay==ActiveOverlay::Reminders);
+                                        let close=view.read(c).alarms.probes[1].bounds();
+                                        click_at(close.center(),w,c);
+                                        w.draw(c).clear(c);
+                                        assert!(view.read(c).overlay==ActiveOverlay::None);
+                                        assert_eq!(view.read(c).workspace.reminders,before);
+                                        assert_eq!(view.read(c).alarms.probes[0].bounds(),alarm);
+                                        view.update(c,|a,c|{a.todos.menu=menu;c.notify()});
+                                    }).unwrap());
+                                    eprintln!("long task title, detail, alarm open and close passed");
                                 }
                                 if step == 5 {
                                     check_task_card(&view,handle.into(),cx).await;
@@ -2322,4 +2379,103 @@ async fn check_task_card(
         }
     }
     panic!("close did not remove pins and dismiss the desktop task card");
+}
+
+fn open_test_finder(view: &Entity<MyNoteApp>, id: &str, w: &mut Window, c: &mut App) {
+    view.update(c, |a, c| {
+        a.end_split(false, w, c);
+        a.open_from_list(id.to_owned(), true, w, c);
+        a.set_editor_mode(EditorMode::Edit, w, c);
+        a.open_palette(w, c);
+        assert!(a.finder_contains(id, c));
+    });
+    w.draw(c).clear(c);
+}
+fn check_new_features(view: &Entity<MyNoteApp>, id: &str, w: &mut Window, c: &mut App) {
+    w.draw(c).clear(c);
+    super::finder::check_navigation(view, w, c);
+    for mac in [true, false] {
+        view.update(c, |a, c| {
+            a.tab_ui.test_mac_titlebar = mac;
+            c.notify();
+        });
+        w.draw(c).clear(c);
+        let bell = view.read(c).tab_ui.reminder_button.bounds();
+        let margin = w.viewport_size().width - bell.origin.x - bell.size.width;
+        assert!(bell.size.width >= px(24.), "{bell:?}");
+        if mac {
+            assert!(
+                (margin - px(6.)).abs() <= px(1.),
+                "macOS bell margin {margin:?}"
+            );
+        } else {
+            assert!(margin >= px(132.), "Windows controls margin {margin:?}");
+        }
+    }
+    view.update(c, |a, c| {
+        a.palette_input
+            .update(c, |i, c| i.set_value("is:encrypted", w, c));
+        assert!(!a.finder_contains(id, c));
+    });
+    w.draw(c).clear(c);
+    view.update(c, |a, c| {
+        a.open_reminders(Some(super::reminders::Target::Note(id.to_owned())), w, c);
+    });
+    w.draw(c).clear(c);
+    let choices = view.read(c).alarms.choices.clone();
+    let initial = choices.clone().map(|p| p.get().unwrap().1);
+    for option in [3, 1, 0] {
+        view.update(c, |a, c| a.probe_alarm_options(option, c));
+        w.draw(c).clear(c);
+        for (i, probe) in choices.iter().enumerate() {
+            let (rect, target) = probe.get().unwrap();
+            // The whole modal translates vertically during its entrance.
+            let origin = choices[0].get().unwrap().1.top();
+            assert_eq!(target.top() - origin, initial[i].top() - initial[0].top());
+            assert_eq!(target.left() == initial[i].left(), option == 0);
+            if option == 3 && !c.reduce_motion() {
+                assert_ne!(rect, target);
+            }
+        }
+    }
+    view.update(c, |a, c| {
+        a.check_alarm_delivery(w, c);
+        a.open_reminders(None, w, c);
+    });
+    w.draw(c).clear(c);
+    view.update(c, |a, c| a.open_overlay(ActiveOverlay::SyncCenter, c));
+    w.draw(c).clear(c);
+    view.update(c, |a, c| {
+        a.close_overlay(c);
+        a.closing_overlay = None;
+        a.body_input.update(c, |i, c| {
+            i.focus(w, c);
+            let end = i.value().len();
+            i.set_selected_range(end..end, c);
+            i.insert("\n/表格".to_string(), w, c);
+        });
+    });
+    w.draw(c).clear(c);
+}
+
+fn check_slash(view: &Entity<MyNoteApp>, w: &mut Window, c: &mut App) {
+    w.draw(c).clear(c);
+    view.update(c, |a, c| {
+        let popup = a.slash_popup(w, c).is_some();
+        let input = a.body_input.read(c);
+        assert!(input.value().ends_with("/表格"));
+        assert!(input.focus_handle(c).is_focused(w));
+        assert!(
+            popup,
+            "pos={} len={} bounds={:?} geometry={}",
+            input.cursor(),
+            input.value().len(),
+            input.range_to_bounds(&(input.cursor()..input.cursor())),
+            input.prepaint_caret_geometry().is_some()
+        );
+        a.run_slash(0, w, c);
+        assert!(a.body_input.read(c).value().contains("| 列一 | 列二 |"));
+        a.flush_save_sync(c);
+    });
+    w.draw(c).clear(c);
 }

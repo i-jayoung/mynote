@@ -301,7 +301,7 @@ enum PointerFeedback {
 
 impl RenderOnce for PointerFeedback {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        use gpui::{AnimationExt, MouseButton, SpringAnimation, SpringConfig};
+        use gpui::{AnimationExt, MouseButton, SpringAnimation};
         let state = window.use_state(cx, |_, _| 0_u8);
         let target = *state.read(cx);
         let set = move |value: u8, cx: &mut App| {
@@ -331,7 +331,7 @@ impl RenderOnce for PointerFeedback {
             })
             .with_spring(
                 "pointer-light",
-                SpringAnimation::new(SpringConfig::new(1350., 72., 1.))
+                SpringAnimation::new(super::motion::pointer(target == 2))
                     .to(px(target as f32))
                     .with_epsilon(0.012),
                 move |layer, level| {
@@ -413,7 +413,8 @@ pub(super) fn desktop_pin_button(
         )
         .with_animation(
             animation,
-            Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_cubic),
+            Animation::new(std::time::Duration::from_millis(super::motion::MENU))
+                .with_easing(ease_out_cubic),
             |el, d| el.opacity(0.25 + 0.75 * d),
         )
         .into_any_element()

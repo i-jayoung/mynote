@@ -13,6 +13,8 @@ pub enum EditorMode {
 pub enum ActiveOverlay {
     None,
     Palette,
+    Reminders,
+    SyncCenter,
     LinkNote,
     History,
     Reviews,

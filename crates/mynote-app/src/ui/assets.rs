@@ -2,6 +2,15 @@ use super::helpers::Pressable as _;
 use super::helpers::action_btn;
 use super::*;
 mod references;
+pub(super) fn indexed_files(body: &str) -> Vec<(String, String)> {
+    if !body.contains("assets/") {
+        return vec![];
+    }
+    references::parse(body)
+        .into_iter()
+        .map(|r| (r.name, r.path))
+        .collect()
+}
 use gpui::{
     Image, ImageFormat, MouseButton, Pixels, Point, StatefulInteractiveElement, StyledImage,
 };
@@ -186,17 +195,31 @@ impl MyNoteApp {
     }
 
     pub(super) fn open_note_assets(&mut self, side: bool, c: &mut Context<Self>) {
+        self.open_asset_at(side, None, c)
+    }
+
+    pub(super) fn open_asset_at(&mut self, side: bool, path: Option<&str>, c: &mut Context<Self>) {
         let Some(note) = self.asset_note(side) else {
             return;
         };
+        let items = self.note_attachments(side, c);
+        let index = if let Some(path) = path {
+            let Some(i) = items.iter().position(|item| item.path == path) else {
+                self.show_toast("附件已变更，请重新搜索", false, c);
+                return;
+            };
+            i
+        } else {
+            0
+        };
         self.assets = Browser {
             origin: Some((note.id.clone(), side)),
-            items: self.note_attachments(side, c),
+            items,
             ..Default::default()
         };
         self.open_overlay(ActiveOverlay::Assets, c);
         if !self.assets.items.is_empty() {
-            self.select_asset(0, c);
+            self.select_asset(index, c);
         }
     }
 

@@ -370,7 +370,8 @@ impl MyNoteApp {
             .when(checked, |s| s.bg(t::amber()).child("✓"))
             .with_animation(
                 ("pick-box", idx),
-                Animation::new(Duration::from_millis(160)).with_easing(ease_out_cubic),
+                Animation::new(Duration::from_millis(crate::ui::motion::MENU))
+                    .with_easing(ease_out_cubic),
                 |e, d| e.opacity(0.55 + 0.45 * d),
             )
     }
@@ -469,7 +470,8 @@ impl MyNoteApp {
             }))
             .with_animation(
                 "batch-footer",
-                Animation::new(Duration::from_millis(180)).with_easing(ease_out_cubic),
+                Animation::new(Duration::from_millis(crate::ui::motion::MENU))
+                    .with_easing(ease_out_cubic),
                 |e, p| e.opacity(p),
             )
     }

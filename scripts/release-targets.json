@@ -1,4 +1,5 @@
 {
+  "0.6.7": ["windows-x64", "macos-arm64"],
   "0.6.6": ["windows-x64", "macos-arm64"],
   "0.6.5": ["windows-x64", "macos-arm64"],
   "0.6.4": ["windows-x64", "macos-arm64"]

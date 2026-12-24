@@ -396,7 +396,7 @@ impl MyNoteApp {
                                     .child(Icon::new(IconName::Star).xsmall())
                                     .with_animation(
                                         pin_anim_id,
-                                        Animation::new(Duration::from_millis(220))
+                                        Animation::new(Duration::from_millis(crate::ui::motion::TAB))
                                             .with_easing(ease_out_cubic),
                                         |el, d| el.opacity(0.55 + 0.45 * d),
                                     ),
@@ -848,7 +848,7 @@ impl MyNoteApp {
                                     )
                                     .with_animation(
                                         lock_anim_id,
-                                        Animation::new(Duration::from_millis(220))
+                                        Animation::new(Duration::from_millis(crate::ui::motion::TAB))
                                             .with_easing(ease_out_cubic),
                                         |el, d| el.opacity(d).mt(px((1.0 - d) * 10.0)),
                                     ),
@@ -913,7 +913,7 @@ impl MyNoteApp {
                                     let tag_anim_id: SharedString = format!("new-tag-{}", tg).into();
                                     pill.with_animation(
                                         tag_anim_id,
-                                        Animation::new(Duration::from_millis(240))
+                                        Animation::new(Duration::from_millis(crate::ui::motion::TAB))
                                             .with_easing(ease_out_cubic),
                                         |el, d| el.opacity(d).ml(px((1.0 - d) * -8.0)),
                                     )
@@ -1359,7 +1359,7 @@ impl MyNoteApp {
                                     |row| row.child(self.link_suggestions(cx)))
                                 .with_animation(
                                     ed_anim_id,
-                                    Animation::new(Duration::from_millis(180))
+                                    Animation::new(Duration::from_millis(crate::ui::motion::TAB))
                                         .with_easing(ease_out_cubic),
                                     |el, d| el.opacity(0.82 + 0.18 * d),
                                 ),
@@ -1435,7 +1435,7 @@ impl MyNoteApp {
                                     .bg(if self.saving { t::amber() } else { t::teal() })
                                     .with_animation(
                                         dot_id,
-                                        Animation::new(Duration::from_millis(260))
+                                        Animation::new(Duration::from_millis(crate::ui::motion::TAB))
                                             .with_easing(ease_out_cubic),
                                         |el, d| el.opacity(0.35 + 0.65 * d),
                                     )

@@ -143,6 +143,8 @@ impl StartupCatalog {
 
 #[derive(Default)]
 struct IndexedNote {
+    aliases: String,
+    files: Vec<(String, String)>,
     metadata: String,
     body: String,
     note: Option<std::sync::Arc<Note>>,
@@ -173,6 +175,7 @@ impl Index {
         self.documents.insert(
             note.id.clone(),
             IndexedNote {
+                aliases: super::finder::aliases(&note.title),
                 metadata: format!("{}\n{}\n{}", note.title, note.folder, note.tags.join(" "))
                     .to_lowercase(),
                 ..Default::default()
@@ -223,8 +226,14 @@ impl Index {
         self.documents.insert(
             note.id.clone(),
             IndexedNote {
+                aliases: super::finder::aliases(&note.title),
                 metadata: format!("{}\n{}\n{}", note.title, note.folder, note.tags.join(" "))
                     .to_lowercase(),
+                files: if note.encrypted {
+                    vec![]
+                } else {
+                    super::assets::indexed_files(&note.body)
+                },
                 body: if note.encrypted {
                     String::new()
                 } else {
@@ -248,6 +257,12 @@ impl Index {
         }
     }
 
+    pub fn aliases(&self, id: &str) -> &str {
+        self.documents.get(id).map_or("", |d| d.aliases.as_str())
+    }
+    pub fn files(&self, id: &str) -> &[(String, String)] {
+        self.documents.get(id).map_or(&[], |d| d.files.as_slice())
+    }
     pub fn cached(&self, id: &str) -> Option<&Note> {
         self.documents.get(id)?.note.as_deref()
     }
@@ -284,14 +299,6 @@ impl Index {
         let matched = scan();
         doc.last_match.set(Some((current.generation, matched)));
         matched
-    }
-
-    pub fn snippet(&self, id: &str, query: &str) -> Option<String> {
-        if query.is_empty() {
-            return None;
-        }
-        let body = &self.cached(id)?.body;
-        Some(mynote_core::knowledge::snippet(body, locate(body, query)?))
     }
 }
 

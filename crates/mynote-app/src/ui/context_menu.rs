@@ -277,6 +277,7 @@ impl MyNoteApp {
                             .into_any_element(),
                     );
                 } else {
+                    let reminder_id = note_id.clone();
                     let id_open = note_id.clone();
                     let id_pin = note_id.clone();
                     let id_desk = note_id.clone();
@@ -312,6 +313,31 @@ impl MyNoteApp {
                             }))
                             .child(Icon::new(IconName::File).xsmall().text_color(t::fg3()))
                             .child("打开笔记")
+                            .into_any_element(),
+                    );
+                    rows.push(
+                        h_flex()
+                            .id("ctx-reminder")
+                            .h(px(30.))
+                            .flex_shrink_0()
+                            .px(px(10.))
+                            .gap(px(10.))
+                            .items_center()
+                            .rounded(px(6.))
+                            .text_size(px(12.5))
+                            .text_color(t::fg())
+                            .hover(|s| s.bg(t::bg3()))
+                            .pressable()
+                            .on_click(cx.listener(move |a, _, w, c| {
+                                a.context_menu = None;
+                                a.open_reminders(
+                                    Some(super::reminders::Target::Note(reminder_id.clone())),
+                                    w,
+                                    c,
+                                );
+                            }))
+                            .child(Icon::new(LucideIcon::Bell).xsmall().text_color(t::fg3()))
+                            .child("设置提醒")
                             .into_any_element(),
                     );
                     rows.push(
@@ -977,9 +1003,9 @@ impl MyNoteApp {
                             .with_animation(
                                 anim_id,
                                 Animation::new(Duration::from_millis(if closing {
-                                    140
+                                    super::motion::EXIT
                                 } else {
-                                    160
+                                    super::motion::MENU
                                 }))
                                 .with_easing(ease_out_cubic),
                                 move |el, d| {
@@ -1169,9 +1195,9 @@ impl MyNoteApp {
                             .with_animation(
                                 anim_id,
                                 Animation::new(Duration::from_millis(if closing {
-                                    150
+                                    super::motion::EXIT
                                 } else {
-                                    200
+                                    super::motion::MENU
                                 }))
                                 .with_easing(ease_out_cubic),
                                 move |el, d| {

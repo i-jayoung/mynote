@@ -181,7 +181,13 @@ impl MyNoteApp {
                     .items_center()
                     .rounded(px(7.))
                     .list_feedback(false)
-                    .on_click(c.listener(move |a, _, w, c| a.click_todo(&click, true, w, c)))
+                    .on_click(c.listener(move |a, _, w, c| {
+                        if click.item.is_some() {
+                            a.jump_task(&click.pin(), w, c)
+                        } else {
+                            a.click_todo(&click, false, w, c)
+                        }
+                    }))
                     .child(ink.checkbox().on_click(c.listener(move |a, _, w, c| {
                         c.stop_propagation();
                         a.on_tasks(
@@ -191,7 +197,15 @@ impl MyNoteApp {
                             c,
                         )
                     })))
-                    .child(ink.title(&row.text, t::fg()).min_w(px(0.)).flex_1()),
+                    .child(
+                        ink.title(&row.text, t::fg())
+                            .w(px(0.))
+                            .min_w(px(0.))
+                            .flex_1(),
+                    )
+                    .when(!row.done, |s| {
+                        s.children(self.task_alarm_icon(&row.pin(), c))
+                    }),
             );
         }
         if day.total > day.rows.len() {

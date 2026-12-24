@@ -848,9 +848,7 @@ impl MyNoteApp {
                             })
                             .hover(|s| s.bg(t::hover_subtle()).text_color(t::fg()))
                             .pressable()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_settings(SettingsTab::Account, cx)
-                            }))
+                            .on_click(cx.listener(|this, _, _, cx| this.open_sync_center(cx)))
                             .items_center()
                             .gap(px(if compact_footer { 4. } else { 6. }))
                             .whitespace_nowrap()

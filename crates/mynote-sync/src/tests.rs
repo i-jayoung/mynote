@@ -274,6 +274,7 @@ fn pair(n: usize) -> Result<()> {
     let mut x = SyncEngine::open(&db, &id)?;
     let mut y = SyncEngine::open(&temp.path().join("y"), &id)?;
     x.stage(&mut a.write().unwrap(), false)?;
+    x.verify_queue()?;
     assert_eq!(x.counts()?.pending, n);
     drop(x);
     let mut x = SyncEngine::open(&db, &id)?;
@@ -698,6 +699,12 @@ fn overlapping_same_line_edit_still_preserves_conflict_copy() -> Result<()> {
     x.run(&a, &p, &cloud, false)?;
     let rep_b = y.run(&b, &q, &cloud, false)?;
     assert_eq!(rep_b.conflicts, 1);
+    let conflicts = y.note_conflicts(&b.read().unwrap())?;
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].1.as_deref(), Some("note-conflict-1"));
+    assert_ne!(conflicts[0].0, "note-conflict-1");
+    y.acknowledge()?;
+    assert!(y.note_conflicts(&b.read().unwrap())?.is_empty());
     x.run(&a, &p, &cloud, false)?;
     assert_eq!(a.read().unwrap().export_tree()?.len(), 2);
     assert_eq!(

@@ -2,7 +2,8 @@
 use super::helpers::{FormInput, Pressable as _, action_btn};
 use super::*;
 use gpui::{AnyElement, MouseButton, MouseDownEvent, StatefulInteractiveElement};
-use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::{Icon, input::Textarea, scroll::ScrollableElement as _};
+use gpui_kit_assets::IconName;
 use jiff::{Span, civil::Date};
 use mynote_core::{
     knowledge::TaskLine,
@@ -14,9 +15,10 @@ use std::{
 };
 
 mod card;
+mod detail;
 mod home;
 mod motion;
-use card::Pin;
+pub(super) use card::Pin;
 
 const ROW: f32 = 62.;
 const EDIT_PAGE: usize = 8;
@@ -47,11 +49,11 @@ fn task_key(id: &str, line: &TaskLine) -> String {
 pub(super) struct Row {
     pub key: String,
     pub item: Option<TodoItem>,
-    line: Option<(String, TaskLine)>,
-    text: String,
+    pub(super) line: Option<(String, TaskLine)>,
+    pub(super) text: String,
     meta: String,
-    done: bool,
-    date: Option<Date>,
+    pub(super) done: bool,
+    pub(super) date: Option<Date>,
 }
 impl Row {
     fn order(&self, day: Date) -> (u8, Option<Date>, bool, std::cmp::Reverse<i64>) {
@@ -138,6 +140,9 @@ struct Form {
     kind: Dialog,
     rows: Vec<Row>,
     inputs: Vec<Entity<InputState>>,
+    draft: Option<Entity<TextareaState>>,
+    caret: Option<Entity<editor::SmoothCaretOverlay>>,
+    calendar_open: bool,
     values: Vec<String>,
     page: usize,
     _subs: Vec<Subscription>,
@@ -149,6 +154,18 @@ struct Form {
 }
 impl Form {
     fn capture(&mut self, c: &App) {
+        if let Some(input) = &self.draft {
+            // Markdown todo records have one logical line. Wrap visually and fold pasted lines.
+            self.values[0] = input
+                .read(c)
+                .value()
+                .split(['\r', '\n'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            return;
+        }
         for (value, field) in self
             .values
             .iter_mut()
@@ -162,6 +179,30 @@ impl Form {
         self.page = page;
         self._subs.clear();
         self.inputs.clear();
+        self.draft = None;
+        self.caret = None;
+        if self.values.len() == 1 && self.rows.iter().all(|row| row.item.is_some()) {
+            let input = c.new(|c| {
+                TextareaState::new(w, c)
+                    .soft_wrap(true)
+                    .placeholder("输入待办内容…")
+            });
+            input.update(c, |i, c| {
+                i.set_value(self.values[0].clone(), w, c);
+                i.focus(w, c);
+            });
+            self._subs.push(c.observe(&input, |_, input, c| {
+                let state = input.read(c);
+                if state.is_composing() || !state.decorations().is_empty() {
+                    input.update(c, editor::sync_ime_runs);
+                }
+            }));
+            self.caret =
+                Some(c.new(|c| editor::SmoothCaretOverlay::for_textarea(&input, t::bg2(), c)));
+            self.draft = Some(input);
+            c.notify();
+            return;
+        }
         for value in self.values.iter().skip(page * EDIT_PAGE).take(EDIT_PAGE) {
             let field = c.new(|c| InputState::new(w, c).placeholder("输入待办内容"));
             field.update(c, |s, c| s.set_value(value.clone(), w, c));
@@ -281,7 +322,7 @@ impl Job {
 #[derive(Default)]
 pub(super) struct TodoUi {
     home: Option<home::Today>,
-    store: TodoStore,
+    pub(super) store: TodoStore,
     item_index: std::cell::OnceCell<HashMap<String, usize>>,
     pub rows: Vec<Row>,
     pub pending: usize,
@@ -298,6 +339,7 @@ pub(super) struct TodoUi {
     undo: Option<(Instant, Job)>,
     pub stamp: Option<(u64, Date, usize, Option<Date>, String, bool)>,
     pub(super) active: bool,
+    pub(super) detail: Option<String>,
     query: String,
     restore: bool,
     reveal: Option<String>,
@@ -321,10 +363,23 @@ pub(super) struct TodoUi {
     pub calendar_probe: helpers::ChoiceProbe,
     #[cfg(all(test, windows))]
     pub quick_probe: helpers::ChoiceProbe,
+    #[cfg(all(test, windows))]
+    pub toggle_probe: ScrollHandle,
     retry: Option<Draft>,
     flash: Option<(String, Instant)>,
 }
 impl MyNoteApp {
+    pub(super) fn task_state_confirmed(&self) -> bool {
+        self.todos.loaded
+            && !self.todos.loading
+            && !self.todos.busy
+            && !self.todos.reload
+            && self.todos.queue.is_empty()
+            && self.todos.error.is_none()
+            && !self.pending_refresh
+            && self.refresh_job.is_none()
+            && self.catalog_job.is_none()
+    }
     pub(super) fn load_todos(&mut self, cx: &mut Context<Self>) {
         if self.guard.locked {
             return;
@@ -361,6 +416,7 @@ impl MyNoteApp {
                         Ok((store, conflicts)) => {
                             a.todos.loaded = true;
                             a.todos.item_index.take();
+                            a.finder.invalidate();
                             a.todos.store = store;
                             a.todos.conflicts = conflicts;
                             a.todos.stamp = None;
@@ -413,6 +469,15 @@ impl MyNoteApp {
     pub(super) fn prepare_todos(&mut self, window: &mut Window, c: &mut Context<Self>) {
         self.sync_todo_card(window, c);
         let active = self.view == "tasks";
+        if !active
+            || self.workspace.id().is_some()
+            || self.active_note.is_some()
+            || self.todos.detail.as_ref().is_some_and(|id| {
+                self.todos.loaded && !self.todos.store.items.iter().any(|item| &item.id == id)
+            })
+        {
+            self.todos.detail = None;
+        }
         if self.todos.active && !active {
             self.todos.menu = None;
             self.todos.jump = None;
@@ -707,7 +772,23 @@ impl MyNoteApp {
         let retry = job.draft.take();
         let pin_new = job.pin_new.take();
         let pin_epoch = self.todos.card.pin_epoch;
-        let changes = self.workspace.todo.desktop.changed_pins(&job);
+        let changes = if self.workspace.reminders.is_empty() {
+            self.workspace.todo.desktop.changed_pins(&job)
+        } else {
+            let mut tracked = self.workspace.todo.desktop.clone();
+            tracked
+                .pins
+                .extend(
+                    self.workspace
+                        .reminders
+                        .values()
+                        .filter_map(|r| match &r.target {
+                            super::reminders::Target::Task(pin) => Some(pin.clone()),
+                            _ => None,
+                        }),
+                );
+            tracked.changed_pins(&job)
+        };
         c.spawn_in(w, async move |weak, cx| {
             let result = cx
                 .background_executor()
@@ -737,22 +818,24 @@ impl MyNoteApp {
                     }
                 }
                 if !changes.is_empty() {
-                    let pins = &mut a.workspace.todo.desktop.pins;
-                    pins.retain_mut(|pin| {
-                        if let Some(replacement) = changes.get(pin) {
+                    let apply_change = |pin: &mut Pin| {
+                        if let Some(next) = changes.get(pin) {
                             let saved = match pin {
                                 Pin::Item(_) => out.store.is_some(),
                                 Pin::Line { id, .. } => out.notes.iter().any(|n| n.id == *id),
                             };
                             if saved {
-                                let Some(replacement) = replacement else {
-                                    return false;
-                                };
-                                *pin = replacement.clone();
+                                let Some(next) = next else { return false };
+                                *pin = next.clone();
                             }
                         }
                         true
+                    };
+                    a.workspace.reminders.retain(|_, r| match &mut r.target {
+                        super::reminders::Target::Task(pin) => apply_change(pin),
+                        _ => true,
                     });
+                    a.workspace.todo.desktop.pins.retain_mut(apply_change);
                 }
                 let ok = out.store.is_some() || !out.notes.is_empty();
                 if ok {
@@ -762,6 +845,7 @@ impl MyNoteApp {
                     && a.todos.queue.is_empty()
                 {
                     a.todos.item_index.take();
+                    a.finder.invalidate();
                     a.todos.store = store
                 }
                 if !out.notes.is_empty() {
@@ -878,7 +962,7 @@ impl MyNoteApp {
             c,
         )
     }
-    fn set_filter(&mut self, i: usize, c: &mut Context<Self>) {
+    pub(super) fn set_filter(&mut self, i: usize, c: &mut Context<Self>) {
         self.batch = Default::default();
         self.todos.show_ignored = false;
         self.todos.ticks.clear();
@@ -1015,6 +1099,15 @@ impl MyNoteApp {
             }
         }
     }
+    pub(super) fn todo_enter(&self, ev: &KeyDownEvent, w: &Window, c: &App) -> bool {
+        self.overlay == ActiveOverlay::Todo
+            && ev.keystroke.key == "enter"
+            && ev.keystroke.modifiers == Default::default()
+            && self.todos.form.draft.as_ref().is_some_and(|i| {
+                let input = i.read(c);
+                input.focus_handle(c).is_focused(w) && !input.is_composing()
+            })
+    }
     pub(super) fn submit_todo(&mut self, w: &mut Window, c: &mut Context<Self>) {
         let f = &self.todos.form;
         let date = f.date;
@@ -1101,6 +1194,7 @@ impl MyNoteApp {
                     self.search_input.update(c, |s, c| s.set_value("", w, c))
                 }
                 self.workspace.todo.selected = item.id.clone();
+                self.todos.detail = Some(item.id.clone());
                 self.todos.reveal = Some(item.id.clone())
             }
             if self.todos.form.pin_new {
@@ -1204,7 +1298,13 @@ impl MyNoteApp {
         }
         self.enqueue_todos(job, w, c)
     }
-    fn click_todo(&mut self, row: &Row, double: bool, w: &mut Window, c: &mut Context<Self>) {
+    pub(super) fn click_todo(
+        &mut self,
+        row: &Row,
+        double: bool,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
         if row.item.is_none() {
             self.open_line(row, w, c);
             return;
@@ -1213,8 +1313,7 @@ impl MyNoteApp {
         self.todos.glide = None;
         self.todos.highlight = None;
         self.workspace.todo.selected = row.key.clone();
-        // Keep existing note tabs and reuse the normal start page. Invalidate
-        // a pending note load even when the current page is already blank.
+        // A task has its own surface but never creates a note or a persistent tab.
         self.open_request = self.open_request.wrapping_add(1);
         self.tab_ui.templates = false;
         if self.active_note.is_some()
@@ -1229,6 +1328,10 @@ impl MyNoteApp {
                 }
             });
         }
+        if self.saving || self.active_note.is_some() || self.workspace.id().is_some() {
+            return;
+        }
+        self.todos.detail = Some(row.key.clone());
         if double {
             self.on_tasks("编辑", vec![row.clone()], w, c)
         } else {
@@ -1672,7 +1775,7 @@ impl MyNoteApp {
                             }))
                             .with_animation(
                                 ("tasks-filter", filter * 8 + sort as usize),
-                                Animation::new(Duration::from_millis(130)),
+                                Animation::new(Duration::from_millis(crate::ui::motion::MENU)),
                                 move |e, p| e.opacity(if reduce { 1. } else { 0.55 + 0.45 * p }),
                             ),
                     )
@@ -1774,6 +1877,8 @@ impl MyNoteApp {
             .relative()
             .id(key)
             .w_full()
+            .min_w(px(0.))
+            .max_w_full()
             .h(px(ROW))
             .px(px(9.))
             .gap(px(9.))
@@ -1827,7 +1932,9 @@ impl MyNoteApp {
             .child(
                 v_flex()
                     .min_w(px(0.))
+                    .w(px(0.))
                     .flex_1()
+                    .overflow_hidden()
                     .gap(px(5.))
                     .child(ink.title(
                         &row.text,
@@ -1864,14 +1971,25 @@ impl MyNoteApp {
             .child({
                 let pin = row.pin();
                 let pinned = self.workspace.todo.desktop.pins.contains(&pin);
-                helpers::desktop_pin_button(
-                    ("todo-desktop-pin", idx),
-                    &row.key,
-                    pinned,
-                    c.listener(move |a, _, w, c| {
-                        a.update_task_pins(std::iter::once(pin.clone()), !pinned, w, c);
-                    }),
-                )
+                let alarm = if !done && !multi {
+                    self.task_alarm_icon(&pin, c)
+                } else {
+                    None
+                };
+                h_flex()
+                    .w(px(if alarm.is_some() { 48. } else { 22. }))
+                    .gap(px(4.))
+                    .items_center()
+                    .flex_shrink_0()
+                    .children(alarm)
+                    .child(helpers::desktop_pin_button(
+                        ("todo-desktop-pin", idx),
+                        &row.key,
+                        pinned,
+                        c.listener(move |a, _, w, c| {
+                            a.update_task_pins(std::iter::once(pin.clone()), !pinned, w, c);
+                        }),
+                    ))
             })
     }
     pub(super) fn todo_menu(&self, w: &Window, c: &mut Context<Self>) -> Option<AnyElement> {
@@ -1922,6 +2040,9 @@ impl MyNoteApp {
             } else {
                 "钉到桌面"
             });
+        }
+        if !row.done && !self.batch.enabled {
+            actions.push("设置提醒")
         }
         labels.splice(2..2, actions);
         let width = px(labels
@@ -2003,7 +2124,17 @@ impl MyNoteApp {
                                             if a.batch.enabled {
                                                 a.todo_action(label, w, c)
                                             } else {
-                                                a.on_tasks(label, vec![item.clone()], w, c)
+                                                if label == "设置提醒" {
+                                                    a.open_reminders(
+                                                        Some(super::reminders::Target::Task(
+                                                            item.pin(),
+                                                        )),
+                                                        w,
+                                                        c,
+                                                    )
+                                                } else {
+                                                    a.on_tasks(label, vec![item.clone()], w, c)
+                                                }
                                             }
                                         },
                                     ))
@@ -2013,6 +2144,7 @@ impl MyNoteApp {
                                     use gpui_kit_assets::IconName as I;
                                     gpui_component::Icon::new(match label {
                                         "编辑" => I::Pencil,
+                                        "设置提醒" => I::Bell,
                                         "完成" => I::SquareCheck,
                                         "取消完成" => I::Circle,
                                         "移至今天" => I::Calendar,
@@ -2043,7 +2175,7 @@ impl MyNoteApp {
                         }))
                         .with_animation(
                             "task-menu-in",
-                            Animation::new(Duration::from_millis(120)),
+                            Animation::new(Duration::from_millis(crate::ui::motion::MENU)),
                             |e, p| e.opacity(p),
                         ),
                 )
@@ -2165,7 +2297,7 @@ impl MyNoteApp {
             }))
             .with_animation(
                 ("calendar-in", day_key(month)),
-                Animation::new(Duration::from_millis(150)),
+                Animation::new(Duration::from_millis(crate::ui::motion::MENU)),
                 |e, d| e.opacity(0.35 + 0.65 * d),
             )
     }
@@ -2180,7 +2312,82 @@ impl MyNoteApp {
             c.notify()
         }
     }
-    pub(super) fn todo_modal(&self, c: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn todo_date_picker(&self, w: &Window, c: &mut Context<Self>) -> AnyElement {
+        use gpui_component::Sizable as _;
+        let f = &self.todos.form;
+        let expanded = f.calendar_open;
+        let calendar = self.todo_calendar(c);
+        let day = f.date.strftime("%Y-%m-%d").to_string();
+        let arrow = if expanded {
+            IconName::ChevronUp
+        } else {
+            IconName::ChevronDown
+        };
+        let height = (w.viewport_size().height - px(364.)).clamp(px(100.), px(278.));
+        let toggle = h_flex()
+            .id("todo-calendar-toggle")
+            .items_center()
+            .w_full()
+            .h(px(34.))
+            .px(px(10.))
+            .gap(px(7.))
+            .rounded(px(7.))
+            .pressable()
+            .bg(if expanded { t::amber_bg() } else { t::bg1() })
+            .text_color(if expanded { t::amber() } else { t::fg2() })
+            .hover(|s| s.text_color(t::amber()))
+            .child(Icon::new(IconName::Calendar).small())
+            .child(day)
+            .child(div().flex_1())
+            .child(div().text_size(px(12.)).child(if expanded {
+                "收起日历"
+            } else {
+                "展开日历"
+            }))
+            .child(Icon::new(arrow).xsmall())
+            .on_click(c.listener(|a, _, _, c| {
+                let f = &mut a.todos.form;
+                f.calendar_open = !f.calendar_open;
+                if f.calendar_open {
+                    f.month = f.date.first_of_month();
+                }
+                c.notify()
+            }));
+        #[cfg(all(test, windows))]
+        let toggle = toggle.track_scroll(&self.todos.toggle_probe);
+        let target = if expanded { px(1.) } else { px(0.) };
+        let reveal = div()
+            .w_full()
+            .overflow_hidden()
+            .flex_shrink_0()
+            .with_spring(
+                ("todo-date-expand", self.overlay_seq),
+                gpui::SpringAnimation::new(gpui::SpringConfig::new(820., 57., 1.))
+                    .to(target)
+                    .with_epsilon(0.002),
+                move |wrap, level| {
+                    let p = f32::from(level).clamp(0., 1.);
+                    wrap.h(height * p).opacity(p).when(p > 0., |wrap| {
+                        wrap.child(
+                            div()
+                                .id("todo-date-body")
+                                .w_full()
+                                .h(height)
+                                .pt(px(10.))
+                                .flex_shrink_0()
+                                .when(height < px(278.), |s| s.overflow_y_scroll())
+                                .child(calendar),
+                        )
+                    })
+                },
+            );
+        v_flex()
+            .w_full()
+            .child(toggle)
+            .child(reveal)
+            .into_any_element()
+    }
+    pub(super) fn todo_modal(&self, w: &Window, c: &mut Context<Self>) -> impl IntoElement + use<> {
         let f = &self.todos.form;
         let new = f.rows.is_empty();
         let n = f.rows.len();
@@ -2212,7 +2419,8 @@ impl MyNoteApp {
             .filter(|&i| shortcuts[i].1 == f.date)
             .or_else(|| shortcuts.iter().position(|(_, date)| *date == f.date));
         v_flex()
-            .w(px(372.))
+            .w(px(if f.draft.is_some() { 465. } else { 372. })
+                .min(w.viewport_size().width - px(36.)))
             .p(px(20.))
             .gap(px(12.))
             .bg(t::bg2())
@@ -2241,7 +2449,34 @@ impl MyNoteApp {
                     n - notes
                 ))
             })
-            .when(f.kind == Dialog::Edit, |s| {
+            .when_some(f.draft.as_ref(), |s, input| {
+                let focus = input.read(c).focus_handle(c).is_focused(w);
+                let h = (w.viewport_size().height - px(475.)).clamp(px(76.), px(112.));
+                s.child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(h)
+                        .p(px(10.))
+                        .overflow_hidden()
+                        .rounded(px(10.))
+                        .text_size(px(15.))
+                        .line_height(px(23.))
+                        .bg(t::bg2())
+                        .border_1()
+                        .border_color(t::line2())
+                        .when(focus, helpers::input_focus)
+                        .child(
+                            Textarea::new(input)
+                                .appearance(false)
+                                .bordered(false)
+                                .h_full()
+                                .w_full(),
+                        )
+                        .children(f.caret.clone()),
+                )
+            })
+            .when(f.kind == Dialog::Edit && f.draft.is_none(), |s| {
                 s.child(div().text_color(t::fg2()).child(if notes > 0 {
                     "内容 · 修改将写回原笔记"
                 } else {
@@ -2310,13 +2545,22 @@ impl MyNoteApp {
                             },
                         )),
                 )
-                .child(self.todo_calendar(c))
+                .when(f.draft.is_some(), |s| s.child(self.todo_date_picker(w, c)))
+                .when(f.draft.is_none(), |s| s.child(self.todo_calendar(c)))
             })
             .child(
                 h_flex()
                     .gap(px(8.))
                     .items_center()
-                    .when(has_date && new, |s| {
+                    .when(f.draft.is_some(), |s| {
+                        s.child(
+                            div()
+                                .text_color(t::fg3())
+                                .text_size(px(11.))
+                                .child("Enter 保存 · Esc 取消"),
+                        )
+                    })
+                    .when(has_date && new && f.draft.is_none(), |s| {
                         s.child(
                             div()
                                 .text_size(px(12.))
@@ -2401,6 +2645,7 @@ impl MyNoteApp {
         self.todos.rows[0].done
     }
     pub(super) fn probe_todos(&mut self, step: usize, w: &mut Window, c: &mut Context<Self>) {
+        const LONG_TASK: &str = "测试创建 🦀 待办长文字必须保留闹钟 ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
         match step {
             0 => {
                 assert!(self.todos.loaded);
@@ -2412,9 +2657,26 @@ impl MyNoteApp {
                 self.new_todo(String::new(), w, c);
                 assert_eq!(self.todos.form.date, today());
                 self.todos.calendar_probe.set(None);
+                assert!(!self.todos.form.calendar_open);
+                self.todos
+                    .form
+                    .draft
+                    .as_ref()
+                    .unwrap()
+                    .update(c, |i, c| i.set_value("保留输入", w, c));
             }
             2 => {
-                self.todos.form.inputs[0].update(c, |s, c| s.set_value("测试创建 🦀", w, c));
+                assert!(!self.todos.form.calendar_open);
+                assert_eq!(
+                    self.todos.form.draft.as_ref().unwrap().read(c).value(),
+                    "保留输入"
+                );
+                self.todos
+                    .form
+                    .draft
+                    .as_ref()
+                    .unwrap()
+                    .update(c, |s, c| s.set_value(LONG_TASK, w, c));
                 self.submit_todo(w, c);
             }
             3 => {
@@ -2422,7 +2684,7 @@ impl MyNoteApp {
                     .todos
                     .rows
                     .iter()
-                    .find(|t| t.text == "测试创建 🦀")
+                    .find(|t| t.text == LONG_TASK)
                     .unwrap()
                     .clone();
                 self.workspace.todo.selected.clear();
@@ -2442,24 +2704,36 @@ impl MyNoteApp {
                 self.click_todo(&r, false, w, c);
                 assert_eq!(self.workspace.tabs.len(), tabs);
                 assert_eq!(self.workspace.todo.selected, r.key);
+                assert_eq!(self.todos.detail.as_deref(), Some(r.key.as_str()));
+                assert!(self.todo_detail(c).is_some());
                 assert!(self.overlay != ActiveOverlay::Todo);
                 self.click_todo(&r, true, w, c);
                 assert!(self.overlay == ActiveOverlay::Todo);
-                assert_eq!(self.todos.form.inputs[0].read(c).value(), r.text);
+                assert_eq!(
+                    self.todos.form.draft.as_ref().unwrap().read(c).value(),
+                    r.text
+                );
                 self.close_overlay(c);
+                assert!(self.task_alarm_icon(&r.pin(), c).is_none());
+                self.open_reminders(Some(super::reminders::Target::Task(r.pin())), w, c);
+                self.save_alarm(c);
+                assert!(self.task_alarm_icon(&r.pin(), c).is_some());
                 self.todos.menu = Some((gpui::point(px(500.), px(280.)), Some(r)))
             }
             4 => {
                 let r = self.todos.menu.take().unwrap().1.unwrap();
                 self.on_tasks("完成", vec![r], w, c)
             }
-            5 => self.set_filter(5, c),
+            5 => {
+                self.check_completed_alarm(w, c);
+                self.set_filter(5, c);
+            }
             6 => {
                 assert!(
                     self.todos
                         .rows
                         .iter()
-                        .any(|t| t.text == "测试创建 🦀" && t.done)
+                        .any(|t| t.text == LONG_TASK && t.done)
                 );
                 self.select_all_rows(c);
                 self.todo_action("改期", w, c)
