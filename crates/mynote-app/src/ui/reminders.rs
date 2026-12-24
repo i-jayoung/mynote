@@ -25,14 +25,49 @@ pub(super) struct Reminder {
 const CYCLE: [&str; 4] = ["不重复", "每天", "每周", "每月"];
 const LEAD: [i64; 4] = [0, 10, 30, 60];
 const MIN: i64 = 60_000;
-// Follow an unchanged, unique task when the user inserts or removes lines above it.
-// Duplicated or rewritten tasks need an explicit edit in the task editor.
+// A single insertion/removal preserves both sides of the edit. Never infer
+// identity from a shared line number alone, e.g. deletion followed by a new task.
+fn text_extended(a: &str, b: &str) -> bool {
+    let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    if short.is_empty() || short.len() == long.len() {
+        return false;
+    }
+    let prefix: usize = short
+        .chars()
+        .zip(long.chars())
+        .take_while(|(x, y)| x == y)
+        .map(|(ch, _)| ch.len_utf8())
+        .sum();
+    long.ends_with(&short[prefix..])
+}
+
 fn moved_task(pin: &Pin, old: &[TaskLine], new: &[TaskLine]) -> Option<Pin> {
     let Pin::Line { id, line, .. } = pin else {
         return None;
     };
-    let before = old.get(old.binary_search_by_key(line, |t| t.line).ok()?)?;
-    if Pin::line(id, before) != *pin || old.iter().filter(|t| t.text == before.text).count() != 1 {
+    let index = old.binary_search_by_key(line, |t| t.line).ok()?;
+    let before = &old[index];
+    if Pin::line(id, before) != *pin {
+        return None;
+    }
+
+    // An in-place edit in the note editor changes the text fingerprint, even
+    // when the row never moved. Match the actual task, not its truncated label.
+    if let Some(after) = new.get(index)
+        && old.len() == new.len()
+        && after.line == before.line
+        && after.offset == before.offset
+        && text_extended(&before.text, &after.text)
+        && old
+            .iter()
+            .zip(new)
+            .enumerate()
+            .all(|(i, (a, b))| i == index || a.text == b.text)
+    {
+        return Some(Pin::line(id, after));
+    }
+    // Follow moves only if the original text identifies exactly one task.
+    if old.iter().filter(|t| t.text == before.text).count() != 1 {
         return None;
     }
     let mut matches = new.iter().filter(|t| t.text == before.text);
@@ -379,9 +414,9 @@ impl MyNoteApp {
         c.notify()
     }
     #[cfg(all(test, windows))]
-    pub(super) fn check_completed_alarm(&mut self, w: &mut Window, c: &mut Context<Self>) {
+    pub(super) fn check_completed_alarm(&mut self, c: &mut Context<Self>) {
         self.alarms.last = None;
-        self.poll_reminders(false, w, c);
+        assert!(!self.poll_reminders(false, c));
         assert!(self.workspace.reminders.is_empty());
     }
     #[cfg(all(test, windows))]
@@ -391,7 +426,7 @@ impl MyNoteApp {
         c.notify();
     }
     #[cfg(all(test, windows))]
-    pub(super) fn check_alarm_delivery(&mut self, w: &mut Window, c: &mut Context<Self>) {
+    pub(super) fn check_alarm_delivery(&mut self, c: &mut Context<Self>) {
         self.tab_ui.blocked = true;
         self.save_alarm(c);
         assert!(self.alarms.error.is_some() && self.workspace.reminders.is_empty());
@@ -401,15 +436,22 @@ impl MyNoteApp {
         let id = self.workspace.reminders.keys().next().unwrap().clone();
         self.workspace.reminders.get_mut(&id).unwrap().due = now_ms() - MIN;
         self.alarms.last = None;
-        self.poll_reminders(true, w, c);
+        assert!(self.poll_reminders(true, c));
         assert_eq!(self.alarms.pending, std::slice::from_ref(&id));
         let tag = self.alarms.notified[&id].clone();
         self.alarms.last = None;
-        self.poll_reminders(false, w, c);
+        assert!(!self.poll_reminders(false, c));
         assert_eq!(self.alarms.notified[&id], tag);
         self.finish_alarm(&id, true, c);
         assert!(self.alarms.pending.is_empty());
         assert!(self.workspace.reminders[&id].fire() > now_ms());
+        self.alarms.last = None;
+        assert!(!self.poll_reminders(false, c));
+        self.workspace.reminders.get_mut(&id).unwrap().snooze = Some(now_ms() - 1);
+        self.alarms.last = None;
+        assert!(self.poll_reminders(false, c));
+        self.alarms.last = None;
+        assert!(!self.poll_reminders(false, c));
         self.finish_alarm(&id, false, c);
         assert!(self.workspace.reminders.is_empty());
     }
@@ -497,21 +539,23 @@ impl MyNoteApp {
             Target::Task(pin) => self.jump_task(&pin, w, c),
         }
     }
-    pub(super) fn poll_reminders(&mut self, locked: bool, _w: &mut Window, c: &mut Context<Self>) {
+    /// Ring once per batch of newly delivered notifications, even after waking from sleep.
+    pub(super) fn poll_reminders(&mut self, locked: bool, c: &mut Context<Self>) -> bool {
         if self
             .alarms
             .last
             .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
         {
-            return;
+            return false;
         }
         self.alarms.last = Some(Instant::now());
         if self.workspace.reminders.is_empty() && self.alarms.notified.is_empty() {
-            return;
+            return false;
         }
         let now = now_ms();
         let mut remove = vec![];
         let mut pending = vec![];
+        let mut ring = false;
         for (id, r) in &self.workspace.reminders {
             if let Target::Task(pin) = &r.target {
                 if self.todos.busy {
@@ -557,6 +601,7 @@ impl MyNoteApp {
             self.alarms
                 .notified
                 .insert(id.clone(), (r.fire(), tag.clone()));
+            ring = true;
             // OS notification history can outlive the unlocked session.
             if !cfg!(test) {
                 c.show_system_notification(gpui::SystemNotification {
@@ -593,6 +638,7 @@ impl MyNoteApp {
             });
             self.persist_alarms(c)
         }
+        ring
     }
     pub(super) fn alarm_banner(&self, w: &Window, c: &mut Context<Self>) -> Option<AnyElement> {
         if self.overlay != ActiveOverlay::None || app_lock::locked(c) || self.guard.locked {
@@ -914,6 +960,36 @@ mod tests {
         assert!(moved_task(&pin, &[task(3)], &[]).is_none());
     }
 
+    #[test]
+    fn alarm_follows_text_growth_but_not_a_replaced_or_removed_task() {
+        let task = |text: &str| TaskLine {
+            line: 5,
+            offset: 44,
+            checked: false,
+            text: text.into(),
+        };
+        let old = task("整理配置");
+        let pin = Pin::line("n", &old);
+        let long = task(&format!("整理配置{}", "示例123456".repeat(60)));
+        assert_eq!(
+            moved_task(
+                &pin,
+                std::slice::from_ref(&old),
+                std::slice::from_ref(&long)
+            ),
+            Some(Pin::line("n", &long))
+        );
+        assert_eq!(
+            moved_task(
+                &Pin::line("n", &long),
+                std::slice::from_ref(&long),
+                std::slice::from_ref(&old)
+            ),
+            Some(pin.clone())
+        );
+        assert!(moved_task(&pin, std::slice::from_ref(&old), &[task("别的事项")]).is_none());
+        assert!(moved_task(&pin, &[old], &[]).is_none());
+    }
     #[test]
     fn countdown_rounds_up_and_distinguishes_overdue() {
         assert_eq!(remaining(1, 1), "已到提醒时间");

@@ -10,15 +10,15 @@ MyNote 是一款面向 Windows 和 macOS 的原生 Markdown 笔记应用。选�
 
 ## 下载与安装
 
-**桌面版 v0.6.7**　[GitHub Release 与 SHA-256 校验文件](https://github.com/i-jayoung/mynote/releases/tag/v0.6.7) · [查看最新公开版本](https://github.com/i-jayoung/mynote/releases/latest)
+**桌面版 v0.6.8**　[GitHub Release 与 SHA-256 校验文件](https://github.com/i-jayoung/mynote/releases/tag/v0.6.8) · [查看最新公开版本](https://github.com/i-jayoung/mynote/releases/latest)
 
 已安装 v0.3.10 或更高版本时，打开 **设置 → 关于与更新 → 检查更新** 即可。首次安装按设备选择一行。
 
 | 设备 | 安装版 | 便携版 |
 | --- | --- | --- |
-| **Windows x64**（Intel / AMD 64 位） | [下载 EXE](https://mynote.demoo.org/v1/updates/0.6.7/MyNote-0.6.7-windows-x64-Setup.exe) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.6.7/MyNote-0.6.7-windows-x64-portable.zip) |
+| **Windows x64**（Intel / AMD 64 位） | [下载 EXE](https://mynote.demoo.org/v1/updates/0.6.8/MyNote-0.6.8-windows-x64-Setup.exe) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.6.8/MyNote-0.6.8-windows-x64-portable.zip) |
 | **Windows ARM64**（v0.6.3） | [下载 EXE](https://mynote.demoo.org/v1/updates/0.6.3/MyNote-0.6.3-windows-arm64-Setup.exe) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.6.3/MyNote-0.6.3-windows-arm64-portable.zip) |
-| **macOS Apple Silicon**（M 系列） | [下载 PKG](https://mynote.demoo.org/v1/updates/0.6.7/MyNote-0.6.7-macos-arm64.pkg) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.6.7/MyNote-0.6.7-macos-arm64-portable.zip) |
+| **macOS Apple Silicon**（M 系列） | [下载 PKG](https://mynote.demoo.org/v1/updates/0.6.8/MyNote-0.6.8-macos-arm64.pkg) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.6.8/MyNote-0.6.8-macos-arm64-portable.zip) |
 | **macOS Intel**（x86_64）（v0.6.3） | [下载 PKG](https://mynote.demoo.org/v1/updates/0.6.3/MyNote-0.6.3-macos-x86_64.pkg) | [下载 ZIP](https://mynote.demoo.org/v1/updates/0.6.3/MyNote-0.6.3-macos-x86_64-portable.zip) |
 
 - **Windows** 运行 `Setup.exe`。多数 Intel 和 AMD 电脑请选择 x64。

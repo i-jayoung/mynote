@@ -1,7 +1,6 @@
 //! Left navigation rail: New Note, smart views, nested folders, tag CRUD, and version and sync footer.
 
 use super::MyNoteApp;
-use super::helpers::Pressable as _;
 use super::helpers::{ease_out_cubic, kbd_chip};
 use super::state::{ContextMenuKind, SettingsTab};
 use crate::theme as t;
@@ -25,6 +24,18 @@ fn navigation_accent(view: &str) -> gpui::Hsla {
     }
 }
 
+// Resolve background and foreground in the same frame. Only the thin
+// indicator follows a spring, so an old row never retains the selection fill.
+fn navigation_row(row: gpui::Stateful<gpui::Div>, active: bool) -> gpui::Stateful<gpui::Div> {
+    let row = row.cursor_pointer();
+    if active {
+        row.bg(t::list_selected())
+            .text_color(t::list_selected_text())
+    } else {
+        row.hover(|s| s.bg(t::list_hover()).text_color(t::fg()))
+    }
+}
+
 const FOLDER_DURATION: Duration = Duration::from_millis(220);
 const NEW_NOTE_LABEL: &str = "新建笔记";
 const NAV_LABEL_SIZE: f32 = 13.;
@@ -37,8 +48,15 @@ struct FolderMotion {
     from: f32,
 }
 
+#[cfg(all(test, windows))]
+type NavProbe = std::rc::Rc<
+    std::cell::RefCell<HashMap<&'static str, (gpui::Bounds<gpui::Pixels>, gpui::Hsla)>>,
+>;
+
 #[derive(Default)]
 pub(super) struct FolderTree {
+    #[cfg(all(test, windows))]
+    pub(super) nav_probe: NavProbe,
     pub(super) collapsed: HashSet<String>,
     motions: HashMap<String, FolderMotion>,
 }
@@ -238,15 +256,16 @@ impl MyNoteApp {
                 .rounded(px(7.))
                 .text_color(text_color)
                 .when(primary && !active, |s| s.bg(t::bg2()))
-                .list_feedback(active)
+                .map(|row| navigation_row(row, active))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.flush_save_sync(cx);
                     if this.saving {
                         return;
                     }
                     if view_key == "tasks" {
+                        this.tab_ui.today_selection = None;
                         this.open_tasks(window, cx);
-                        this.view = "tasks".into();
+                        cx.notify();
                         return;
                     }
                     if view_key == "today" {
@@ -292,6 +311,22 @@ impl MyNoteApp {
                             .child(count.to_string()),
                     )
                 });
+            #[cfg(all(test, windows))]
+            let row = {
+                let probe = self.folder_tree.nav_probe.clone();
+                row.child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| {
+                            probe
+                                .borrow_mut()
+                                .insert(view_key, (bounds, window.text_style().color));
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            };
             nav_rows.push(row.into_any_element());
         };
 
@@ -366,24 +401,20 @@ impl MyNoteApp {
             }
         }
 
-        let sidebar_spring_pill: Option<AnyElement> =
+        let sidebar_indicator: Option<AnyElement> =
             active_sidebar_target.map(|(target_y, height)| {
                 let bar_color = navigation_accent(selected);
                 div()
                     .absolute()
-                    .left(px(10.))
-                    .right(px(16.))
-                    .h(px(height))
-                    .pl(px(5.))
-                    .rounded(px(7.))
-                    .bg(t::list_selected())
-                    .flex()
-                    .items_center()
-                    .child(div().w(px(2.5)).h(px(16.)).rounded(px(2.)).bg(bar_color))
+                    .left(px(15.))
+                    .w(px(2.5))
+                    .h(px(16_f32.min(height)))
+                    .rounded(px(2.))
+                    .bg(bar_color)
                     .with_spring(
                         "sidebar-active-spring",
                         SpringAnimation::new(super::helpers::selection_spring())
-                            .to(px(target_y))
+                            .to(px(target_y + (height - 16.).max(0.) * 0.5))
                             .with_epsilon(0.25),
                         |el, y| el.top(y),
                     )
@@ -422,9 +453,8 @@ impl MyNoteApp {
                     .rounded(px(7.))
                     .border_t_2()
                     .border_color(gpui::transparent_black())
-                    .when(active, |s| s.text_color(t::list_selected_text()))
-                    .when(!active, |s| s.text_color(t::fg2()))
-                    .list_feedback(active)
+                    .text_color(t::fg2())
+                    .map(|row| navigation_row(row, active))
                     .on_drag(
                         DragFolder {
                             path: f.path.clone(),
@@ -490,7 +520,7 @@ impl MyNoteApp {
                     .child(if has_children {
                         div()
                             .id(("f-chev", idx))
-                            .pressable()
+                            .cursor_pointer()
                             .w(px(16.))
                             .h(px(16.))
                             .flex()
@@ -577,7 +607,7 @@ impl MyNoteApp {
                             .hover(|h| h.bg(t::bg3()).text_color(t::fg()))
                     })
                     .text_size(px(11.5))
-                    .pressable()
+                    .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -651,7 +681,7 @@ impl MyNoteApp {
                             .border_color(t::line())
                             .hover(|s| s.bg(t::bg3()).border_color(t::line2()))
                             .active(|a| a.bg(t::bg4()))
-                            .pressable()
+                            .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.create_new_note(None, None, None, window, cx);
                             }))
@@ -690,7 +720,6 @@ impl MyNoteApp {
                             .pl(px(10.))
                             .pr(px(16.))
                             .pb(px(12.))
-                            .children(sidebar_spring_pill)
                             .children(nav_rows)
                             .child(
                                 h_flex()
@@ -738,6 +767,7 @@ impl MyNoteApp {
                                     ),
                             )
                             .children(folder_rows)
+                            .children(sidebar_indicator)
                             .child(
                                 h_flex()
                                     .id("tag-section-header")
@@ -795,7 +825,7 @@ impl MyNoteApp {
                     .child(
                         h_flex()
                             .id("about-updates")
-                            .pressable()
+                            .cursor_pointer()
                             .rounded(px(7.))
                             .hover(|s| s.bg(t::hover_subtle()))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -826,7 +856,8 @@ impl MyNoteApp {
                             r.child(
                                 div()
                                     .id("lock-vault")
-                                    .pressable()
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(t::fg()))
                                     .text_size(px(11.))
                                     .text_color(t::fg3())
                                     .child("锁定")
@@ -847,7 +878,7 @@ impl MyNoteApp {
                                 t::fg3()
                             })
                             .hover(|s| s.bg(t::hover_subtle()).text_color(t::fg()))
-                            .pressable()
+                            .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| this.open_sync_center(cx)))
                             .items_center()
                             .gap(px(if compact_footer { 4. } else { 6. }))
@@ -872,7 +903,7 @@ impl MyNoteApp {
                                 .rounded(px(6.))
                                 .text_color(t::fg3())
                                 .hover(|s| s.bg(t::hover_subtle()).text_color(t::amber()))
-                                .pressable()
+                                .cursor_pointer()
                                 .child(Icon::new(Symbol::Lock).size(px(14.)))
                                 .tooltip(move |_, cx| {
                                     cx.new(|_| super::tab_view::TabBadge(0, hint.clone()))
@@ -893,7 +924,7 @@ impl MyNoteApp {
                             .text_color(t::fg3())
                             .hover(|s| s.bg(t::hover_subtle()).text_color(t::amber()))
                             .active(|a| a.bg(t::bg4()))
-                            .pressable()
+                            .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_settings(SettingsTab::Shortcuts, cx);
                             }))

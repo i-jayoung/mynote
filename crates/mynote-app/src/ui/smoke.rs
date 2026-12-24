@@ -323,6 +323,7 @@ fn run_window(
                             super::capture::check_window(&view, handle.into(),cx).await;
                             cx.update(|c| {
                                 c.update_window(handle.into(), |_, w, c| {
+                                    check_markdown_alarm(&view, &ids[0], w, c);
                                     open_test_finder(&view,&ids[0],w,c);
                                 }).unwrap();
                             });
@@ -1988,9 +1989,51 @@ fn check_row_slide(
     );
     eprintln!("todo selection glides independently of row layout");
 }
+fn check_sidebar_colors(view: &Entity<MyNoteApp>, w: &mut Window, c: &mut App) {
+    let rows = view.read(c).folder_tree.nav_probe.clone();
+    w.draw(c).clear(c);
+    for (selected, hovered) in [
+        ("all", "tasks"),
+        ("all", "pinned"),
+        ("pinned", "pinned"),
+        ("pinned", "tasks"),
+        ("tasks", "pinned"),
+        ("all", "all"),
+    ] {
+        let position = rows.borrow()[hovered].0.center();
+        w.dispatch_event(
+            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position,
+                ..Default::default()
+            }),
+            c,
+        );
+        view.update(c, |a, c| {
+            a.view = selected.into();
+            c.notify();
+        });
+        w.draw(c).clear(c);
+        for name in ["all", "tasks", "pinned"] {
+            let expected = if selected == name {
+                t::list_selected_text()
+            } else if hovered == name || name == "all" {
+                t::fg()
+            } else {
+                t::fg2()
+            };
+            assert_eq!(
+                rows.borrow()[name].1,
+                expected,
+                "{name} selected={selected} hovered={hovered}"
+            );
+        }
+    }
+}
+
 fn check_list_header(view: &Entity<MyNoteApp>, w: &mut Window, c: &mut App) {
     let original = view.read(c).workspace.widths;
     let initial = view.read(c).view.clone();
+    check_sidebar_colors(view, w, c);
     for width in [245., 299., 300., 304., 490.] {
         let mut reference = None;
         for (name, batch) in [
@@ -2381,6 +2424,90 @@ async fn check_task_card(
     panic!("close did not remove pins and dismiss the desktop task card");
 }
 
+fn check_markdown_alarm(view: &Entity<MyNoteApp>, id: &str, w: &mut Window, c: &mut App) {
+    let original = view.update(c, |a, c| {
+        a.end_split(false, w, c);
+        a.open_from_list(id.to_string(), true, w, c);
+        a.set_editor_mode(EditorMode::Edit, w, c);
+        let original = (
+            a.workspace.widths,
+            a.view.clone(),
+            a.active_note.as_ref().unwrap().body.clone(),
+        );
+        a.view = "tasks".into();
+        a.set_filter(1, c);
+        a.search_input
+            .update(c, |s, c| s.set_value("整理配置", w, c));
+        original
+    });
+    let short = "一\n二\n三\n四\n- [ ] 整理配置";
+    let long = format!("{short}{}", "1234567890完整".repeat(60));
+    for (index, body) in [short, long.as_str()].into_iter().enumerate() {
+        view.update(c, |a, c| {
+            a.body_input
+                .update(c, |input, c| input.set_value(body.to_owned(), w, c));
+            a.on_editor_keystroke(false, true, c);
+            a.flush_save_sync(c);
+            assert!(!a.saving);
+            a.prepare_todos(w, c);
+            assert_eq!(a.todos.rows.len(), 1);
+            let row = &a.todos.rows[0];
+            assert!(row.text.starts_with("整理配置"));
+            let pin = row.pin();
+            let key = row.key.clone();
+            if index == 0 {
+                a.open_reminders(Some(super::reminders::Target::Task(pin.clone())), w, c);
+                a.save_alarm(c);
+                a.closing_overlay = None;
+            }
+            assert!(
+                a.task_alarm_time(&pin).is_some(),
+                "reminder lost after edit"
+            );
+            a.workspace.todo.selected = key;
+            c.notify();
+        });
+        for width in [245., 300., 490.] {
+            view.update(c, |a, c| {
+                a.workspace.widths = Some([232., width]);
+                a.alarms.probes[0] = gpui::ScrollHandle::default();
+                c.notify();
+            });
+            w.draw(c).clear(c);
+            let a = view.read(c);
+            let bell = a.alarms.probes[0].bounds();
+            let list = a.tab_ui.task_scroll.bounds();
+            let label = a.todos.first_text.bounds();
+            assert!(
+                bell.size.width >= px(21.)
+                    && (bell.center().y - label.center().y).abs() <= px(1.)
+                    && bell.left() >= label.right()
+                    && bell.right() + px(22.) <= list.right()
+                    && bell.top() >= list.top()
+                    && bell.bottom() <= list.bottom(),
+                "alarm {bell:?} label {label:?} list {list:?}"
+            );
+        }
+    }
+    let bell = view.read(c).alarms.probes[0].bounds();
+    click_at(bell.center(), w, c);
+    w.draw(c).clear(c);
+    assert!(view.read(c).overlay == ActiveOverlay::Reminders);
+    view.update(c, |a, c| {
+        a.close_overlay(c);
+        a.closing_overlay = None;
+        a.workspace.reminders.clear();
+        a.search_input.update(c, |s, c| s.set_value("", w, c));
+        a.workspace.widths = original.0;
+        a.view = original.1;
+        a.body_input.update(c, |i, c| i.set_value(original.2, w, c));
+        a.on_editor_keystroke(false, true, c);
+        a.flush_save_sync(c);
+        a.checkpoint_workspace(true, c);
+    });
+    eprintln!("line 5 alarm retained and clickable after long edit at 245, 300 and 490 px");
+}
+
 fn open_test_finder(view: &Entity<MyNoteApp>, id: &str, w: &mut Window, c: &mut App) {
     view.update(c, |a, c| {
         a.end_split(false, w, c);
@@ -2439,7 +2566,7 @@ fn check_new_features(view: &Entity<MyNoteApp>, id: &str, w: &mut Window, c: &mu
         }
     }
     view.update(c, |a, c| {
-        a.check_alarm_delivery(w, c);
+        a.check_alarm_delivery(c);
         a.open_reminders(None, w, c);
     });
     w.draw(c).clear(c);

@@ -837,7 +837,9 @@ impl MyNoteApp {
                         // The UI lock leaves this vault live. Keep consuming writes
                         // from external editors, sync and cards, but block UI actions.
                         let locked = app_lock::locked(cx);
-                        this.poll_reminders(locked, window, cx);
+                        if this.poll_reminders(locked, cx) && !cfg!(test) {
+                            window.play_system_bell();
+                        }
                         if locked && wake {
                             show_current_process_window();
                             window.activate_window();

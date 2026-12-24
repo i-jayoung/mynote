@@ -189,6 +189,9 @@ impl Form {
             });
             input.update(c, |i, c| {
                 i.set_value(self.values[0].clone(), w, c);
+                // Unlike a single-line input, TextareaState resets to 0 on set_value.
+                let end = i.text().len();
+                i.set_selected_range(end..end, c);
                 i.focus(w, c);
             });
             self._subs.push(c.observe(&input, |_, input, c| {
@@ -1872,6 +1875,14 @@ impl MyNoteApp {
         } else {
             1.
         };
+        let pin = row.pin();
+        let pinned = self.workspace.todo.desktop.pins.contains(&pin);
+        let alarm = if done || multi {
+            None
+        } else {
+            self.task_alarm_icon(&pin, c)
+        };
+        let actions_width = if alarm.is_some() { 48. } else { 22. };
         h_flex()
             .opacity(opacity)
             .relative()
@@ -1880,7 +1891,9 @@ impl MyNoteApp {
             .min_w(px(0.))
             .max_w_full()
             .h(px(ROW))
-            .px(px(9.))
+            .pl(px(9.))
+            // Keep the actions out of text layout, with a gap on both sides.
+            .pr(px(actions_width + 18.))
             .gap(px(9.))
             .rounded(px(7.))
             .items_center()
@@ -1968,16 +1981,13 @@ impl MyNoteApp {
                         text.into_any_element()
                     }),
             )
-            .child({
-                let pin = row.pin();
-                let pinned = self.workspace.todo.desktop.pins.contains(&pin);
-                let alarm = if !done && !multi {
-                    self.task_alarm_icon(&pin, c)
-                } else {
-                    None
-                };
+            .child(
                 h_flex()
-                    .w(px(if alarm.is_some() { 48. } else { 22. }))
+                    .absolute()
+                    .right(px(9.))
+                    .top(px(0.))
+                    .h_full()
+                    .w(px(actions_width))
                     .gap(px(4.))
                     .items_center()
                     .flex_shrink_0()
@@ -1989,8 +1999,8 @@ impl MyNoteApp {
                         c.listener(move |a, _, w, c| {
                             a.update_task_pins(std::iter::once(pin.clone()), !pinned, w, c);
                         }),
-                    ))
-            })
+                    )),
+            )
     }
     pub(super) fn todo_menu(&self, w: &Window, c: &mut Context<Self>) -> Option<AnyElement> {
         let (pos, Some(row)) = self.todos.menu.as_ref()? else {
@@ -2709,10 +2719,9 @@ impl MyNoteApp {
                 assert!(self.overlay != ActiveOverlay::Todo);
                 self.click_todo(&r, true, w, c);
                 assert!(self.overlay == ActiveOverlay::Todo);
-                assert_eq!(
-                    self.todos.form.draft.as_ref().unwrap().read(c).value(),
-                    r.text
-                );
+                let input = self.todos.form.draft.as_ref().unwrap().read(c);
+                assert_eq!(input.value(), r.text);
+                assert_eq!(input.selected_range(), r.text.len()..r.text.len());
                 self.close_overlay(c);
                 assert!(self.task_alarm_icon(&r.pin(), c).is_none());
                 self.open_reminders(Some(super::reminders::Target::Task(r.pin())), w, c);
@@ -2725,7 +2734,7 @@ impl MyNoteApp {
                 self.on_tasks("完成", vec![r], w, c)
             }
             5 => {
-                self.check_completed_alarm(w, c);
+                self.check_completed_alarm(c);
                 self.set_filter(5, c);
             }
             6 => {
@@ -2825,6 +2834,10 @@ impl MyNoteApp {
                 assert_eq!(f.inputs.len(), 4);
                 f.show_page(0, w, c);
                 assert_eq!(f.inputs[0].read(c).value(), "跨页保留");
+                for field in &f.inputs {
+                    let state = field.read(c);
+                    assert_eq!(state.cursor(), state.value().len());
+                }
                 self.close_overlay(c);
             }
             17 => self.todo_action("完成", w, c),
