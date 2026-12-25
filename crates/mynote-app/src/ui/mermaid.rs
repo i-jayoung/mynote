@@ -11,16 +11,18 @@ use mermaid_rs_renderer::{RenderOptions, compute_layout, parse_mermaid_strict, r
 use resvg::{tiny_skia, usvg};
 use std::sync::{Arc, LazyLock};
 
+mod charts;
 pub(super) struct Mermaid;
 
 struct Diagram {
+    label: &'static str,
     image: Arc<Image>,
     width: f32,
     height: f32,
     offset: usize,
 }
 
-static FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
+pub(super) static FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
     let mut db = usvg::fontdb::Database::new();
     db.load_system_fonts();
     db.set_sans_serif_family(if cfg!(windows) {
@@ -31,11 +33,79 @@ static FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
     Arc::new(db)
 });
 
+#[cfg(test)]
 fn diagram(source: &str, offset: usize) -> Option<Diagram> {
+    render("mermaid", source, offset)
+}
+
+pub(super) fn chart_png(lang: &str, source: &str) -> Option<Vec<u8>> {
+    Some(render(lang, source, 0)?.image.bytes.to_vec())
+}
+
+fn render(lang: &str, source: &str, offset: usize) -> Option<Diagram> {
+    if lang.len() > 48 {
+        return None;
+    }
+    std::panic::catch_unwind(|| {
+        let (label, svg) = svg_for(lang, source)?;
+        raster(&svg, label, offset)
+    })
+    .ok()?
+}
+
+fn svg_for(lang: &str, source: &str) -> Option<(&'static str, String)> {
     // Bound both the input and the expanded graph before running layout.
     if source.len() > 16 * 1024 || source.lines().count() > 256 {
         return None;
     }
+    let lang = lang
+        .trim_start_matches("{.")
+        .trim_end_matches('}')
+        .to_ascii_lowercase();
+    let prefixed;
+    let source = match lang.as_str() {
+        "chart" | "chartjs" | "chart-js" | "echarts" => {
+            return Some(("数据图表", charts::svg(source)?));
+        }
+        "mermaid" | "mmd" => source,
+        _ => {
+            let keyword = [
+                "flowchart",
+                "sequenceDiagram",
+                "classDiagram",
+                "stateDiagram",
+                "stateDiagram-v2",
+                "erDiagram",
+                "gantt",
+                "mindmap",
+                "pie",
+                "xychart",
+                "xychart-beta",
+                "journey",
+                "timeline",
+                "gitGraph",
+                "quadrantChart",
+                "sankey-beta",
+            ]
+            .into_iter()
+            .find(|k| k.eq_ignore_ascii_case(&lang))?;
+            if source
+                .split_whitespace()
+                .next()?
+                .eq_ignore_ascii_case(keyword)
+            {
+                source
+            } else {
+                let header = if keyword == "flowchart" {
+                    "flowchart TD"
+                } else {
+                    keyword
+                };
+                prefixed = format!("{header}\n{source}");
+                &prefixed
+            }
+        }
+    };
     let graph = parse_mermaid_strict(source).ok()?.graph;
     if graph.nodes.len() > 120 || graph.edges.len() > 200 || graph.subgraphs.len() > 32 {
         return None;
@@ -60,6 +130,10 @@ fn diagram(source: &str, offset: usize) -> Option<Diagram> {
     .map(String::from);
     let layout = compute_layout(&graph, &options.theme, &options.layout);
     let svg = render_svg(&layout, &options.theme, &options.layout);
+    Some(("Mermaid", svg))
+}
+
+fn raster(svg: &str, label: &'static str, offset: usize) -> Option<Diagram> {
     // Do not let SVG image references load files, remote resources or nested data.
     let settings = usvg::Options {
         fontdb: FONTS.clone(),
@@ -69,7 +143,7 @@ fn diagram(source: &str, offset: usize) -> Option<Diagram> {
         },
         ..Default::default()
     };
-    let tree = usvg::Tree::from_str(&svg, &settings).ok()?;
+    let tree = usvg::Tree::from_str(svg, &settings).ok()?;
     let size = tree.size();
     let (width, height) = (size.width(), size.height());
     let scale = (2048.0 / width.max(height)).min(2.0);
@@ -84,6 +158,7 @@ fn diagram(source: &str, offset: usize) -> Option<Diagram> {
     );
     let png = pixels.encode_png().ok()?;
     Some(Diagram {
+        label,
         image: Arc::new(Image::from_bytes(ImageFormat::Png, png)),
         width,
         height,
@@ -103,12 +178,8 @@ impl MarkdownPlugin for Mermaid {
         let mdast::Node::Code(code) = node else {
             return None;
         };
-        if !code.lang.as_deref()?.eq_ignore_ascii_case("mermaid") {
-            return None;
-        }
         let offset = cx.offset() + node.position()?.start.offset;
-        // A partial edit or a renderer error should leave the normal code block intact.
-        let data = std::panic::catch_unwind(|| diagram(&code.value, offset)).ok()??;
+        let data = render(code.lang.as_deref()?, &code.value, offset)?;
         Some(
             MarkdownNode::new(self.name(), data)
                 .text(code.value.clone())
@@ -137,7 +208,7 @@ impl MarkdownPlugin for Mermaid {
                     .py(px(6.))
                     .text_size(px(12.))
                     .text_color(t::fg2())
-                    .child("Mermaid")
+                    .child(data.label)
                     .child(super::editor::copy_code_button(
                         node.as_text().to_owned().into(),
                         data.offset,
@@ -191,6 +262,31 @@ mod tests {
                 assert!((1..=2048).contains(&u32::from_be_bytes(dim)));
             }
         }
+    }
+
+    #[test]
+    fn extra_fences_and_untrusted_chart_data() {
+        for (lang, src) in [
+            ("mmd", "flowchart LR\n A-->B"),
+            ("mindmap", "  root((计划))\n    任务\n    进度"),
+            (
+                "chartjs",
+                r#"{"type":"bar","data":{"labels":["A","B"],"datasets":[{"data":[3,-1]},{"type":"line","data":[0,2]}]}}"#,
+            ),
+            (
+                "echarts",
+                r#"{"series":[{"type":"pie","data":[{"name":"甲","value":10},{"name":"乙","value":3}]}]}"#,
+            ),
+            (
+                "chart",
+                "type: bar\nlabels: [一, 二]\nseries:\n  - data: [5, 10]",
+            ),
+        ] {
+            assert!(chart_png(lang, src).is_some(), "{lang}");
+        }
+        assert!(chart_png("chart", "type: line\nlabels: [a,b]\nseries: [{data: [2]}]").is_none());
+        assert!(chart_png("echarts", "option = { formatter: () => alert(1) }").is_none());
+        assert!(chart_png("rust", "graph LR\nA-->B").is_none());
     }
 
     #[test]

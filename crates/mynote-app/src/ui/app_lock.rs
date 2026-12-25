@@ -188,7 +188,7 @@ pub(super) struct AppLock {
     unavailable: bool,
     fields: Option<Fields>,
     unlock: Option<LockInput>,
-    lock_seq: usize,
+    pub(super) lock_seq: usize,
     previous_focus: Option<FocusHandle>,
     message: String,
 }

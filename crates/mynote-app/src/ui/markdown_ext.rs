@@ -22,7 +22,7 @@ pub fn mynote_markdown_extensions() -> MarkdownExtensions {
     static EXT: OnceLock<MarkdownExtensions> = OnceLock::new();
     EXT.get_or_init(|| {
         MarkdownExtensions::default()
-            .parser_revision(5)
+            .parser_revision(6)
             .plugin(super::rich_html::RichHtml)
             .plugin(super::mermaid::Mermaid)
             .plugin(BlockMathPlugin)
@@ -72,6 +72,115 @@ struct ParsedMathData {
     ast: MathExpr,
 }
 
+pub(super) fn options() -> markdown::ParseOptions {
+    let mut o = markdown::ParseOptions::gfm();
+    o.constructs.math_text = true;
+    o.constructs.math_flow = true;
+    o
+}
+pub(super) fn fenced_math<'a>(lang: &str, src: &'a str) -> Option<&'a str> {
+    if !matches!(lang.to_ascii_lowercase().as_str(), "math" | "latex" | "tex") {
+        return None;
+    }
+    let s = src.trim();
+    if s.starts_with(r"\documentclass") || s.contains(r"\begin{document}") {
+        return None;
+    }
+    Some(
+        s.strip_prefix("$$")
+            .and_then(|s| s.strip_suffix("$$"))
+            .or_else(|| s.strip_prefix(r"\[").and_then(|s| s.strip_suffix(r"\]")))
+            .unwrap_or(s),
+    )
+}
+
+pub(super) fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+pub(super) fn math_html(src: &str, block: bool) -> String {
+    if !block && looks_like_currency(src) {
+        return escape(&format!("${}$", src));
+    }
+    let display = if block { "block" } else { "inline" };
+    let body = mathml(&parse_latex(src));
+    format!(
+        r#"<math xmlns="http://www.w3.org/1998/Math/MathML" display="{display}"><semantics><mrow>{body}</mrow><annotation encoding="application/x-tex">{}</annotation></semantics></math>"#,
+        escape(src)
+    )
+}
+
+fn mathml(expr: &MathExpr) -> String {
+    use MathExpr::*;
+    fn op(s: &str) -> String {
+        format!("<mo>{}</mo>", escape(s))
+    }
+    fn script(base: String, a: Option<&MathExpr>, b: Option<&MathExpr>, large: bool) -> String {
+        let tag = match (a.is_some(), b.is_some(), large) {
+            (true, true, true) => "munderover",
+            (true, false, true) => "munder",
+            (false, true, true) => "mover",
+            (true, true, false) => "msubsup",
+            (true, false, false) => "msub",
+            (false, true, false) => "msup",
+            _ => return base,
+        };
+        format!(
+            "<{tag}>{base}{}{}</{tag}>",
+            a.map(mathml).unwrap_or_default(),
+            b.map(mathml).unwrap_or_default()
+        )
+    }
+    match expr {
+        Seq(seq) => format!(
+            "<mrow>{}</mrow>",
+            seq.iter().map(mathml).collect::<String>()
+        ),
+        Ident(v) | Symbol(v) => format!("<mi>{}</mi>", escape(v)),
+        Number(v) => format!("<mn>{}</mn>", escape(v)),
+        Text(v) => format!("<mtext>{}</mtext>", escape(v)),
+        Operator(v) => op(v),
+        Bold(v) => format!("<mstyle mathvariant=\"bold\">{}</mstyle>", mathml(v)),
+        Frac { num, den } => format!("<mfrac>{}{}</mfrac>", mathml(num), mathml(den)),
+        Sqrt { body, index } => {
+            if let Some(idx) = index {
+                format!("<mroot>{}{}</mroot>", mathml(body), mathml(idx))
+            } else {
+                format!("<msqrt>{}</msqrt>", mathml(body))
+            }
+        }
+        Script { base, sub, sup } => script(mathml(base), sub.as_deref(), sup.as_deref(), false),
+        BigOp { sym, lower, upper } => script(op(sym), lower.as_deref(), upper.as_deref(), true),
+        Delim { left, body, right } => {
+            format!("<mrow>{}{}{}</mrow>", op(left), mathml(body), op(right))
+        }
+        Accent {
+            mark,
+            overline,
+            underline,
+            body,
+        } => {
+            let tag = if *underline { "munder" } else { "mover" };
+            let symbol = if *underline || *overline { "―" } else { mark };
+            format!("<{tag}>{}{}</{tag}>", mathml(body), op(symbol))
+        }
+        Matrix { left, right, rows } => {
+            let mut s = format!("<mrow>{}<mtable>", op(left));
+            for row in rows {
+                s.push_str("<mtr>");
+                for cell in row {
+                    s.push_str(&format!("<mtd>{}</mtd>", mathml(cell)));
+                }
+                s.push_str("</mtr>");
+            }
+            format!("{s}</mtable>{}</mrow>", op(right))
+        }
+    }
+}
 struct BlockMathPlugin;
 
 impl MarkdownPlugin for BlockMathPlugin {
@@ -86,6 +195,7 @@ impl MarkdownPlugin for BlockMathPlugin {
     fn parse(&self, node: &mdast::Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
         let latex: &str = match node {
             mdast::Node::Math(m) => m.value.as_str(),
+            mdast::Node::Code(c) => fenced_math(c.lang.as_deref()?, &c.value)?,
             // Single-line `$$formula$$` parses in markdown-rs as a Paragraph containing
             // one InlineMath child whose source starts & ends with `$$`.
             mdast::Node::Paragraph(p) => extract_sole_display_math(p, cx)?,
@@ -216,7 +326,7 @@ fn extract_sole_display_math<'a>(
     found
 }
 
-fn looks_like_currency(inner: &str) -> bool {
+pub(super) fn looks_like_currency(inner: &str) -> bool {
     let trimmed = inner.trim();
     if trimmed.is_empty() {
         return true;

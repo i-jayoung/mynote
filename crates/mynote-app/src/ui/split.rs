@@ -53,6 +53,15 @@ pub(super) struct Editor {
 }
 
 impl MyNoteApp {
+    pub(super) fn export_side_title(&self, c: &App) -> Option<String> {
+        Some(self.side_editor.as_ref()?.title.read(c).value().to_string())
+    }
+
+    pub(super) fn export_side(&self, c: &App) -> Option<(String, String)> {
+        let (_, body) = self.asset_side()?;
+        Some((self.export_side_title(c)?, body.read(c).value().to_string()))
+    }
+
     pub(super) fn asset_side(&self) -> Option<(&Note, &Entity<TextareaState>)> {
         let s = self.side_editor.as_ref()?;
         if !self.split_visible()
@@ -799,6 +808,7 @@ impl MyNoteApp {
                     .when(busy, |h| {
                         h.child(div().size(px(6.)).rounded(px(3.)).bg(accent))
                     })
+                    .when(n.is_some(), |h| h.child(self.export_button(side, false, c)))
                     .when(n.is_some(), |h| {
                         h.child(
                             button(
@@ -861,7 +871,20 @@ impl MyNoteApp {
                         || matches!(ev,gpui::ClickEvent::Touch(e) if e.long_press){return;}
                     if url.starts_with("assets/") || url.starts_with("./assets/"){
                         let _=owner.update(cx,|a,c|a.export_attachment(url,side,c));
-                    }else if !url.starts_with('#'){cx.open_url(url);}
+                     }else if let Some(fragment)=url.strip_prefix('#'){
+                        let _=owner.update(cx,|a,c|{
+                            if !side {
+                                if fragment.is_empty(){a.preview_scroll.set_offset(Default::default());c.notify();}
+                                else if let Some(i)=editor::anchor_index(&a.cached_outline,fragment){a.jump_to_outline_heading(i,c);}
+                            } else if let Some(pane)=a.side_editor.as_ref(){
+                                if fragment.is_empty(){pane.scroll.set_offset(Default::default());c.notify();return;}
+                                let outline=super::parse_markdown_outline(&pane.body.read(c).value());
+                                if let Some(i)=editor::anchor_index(&outline,fragment){
+                                    Self::reveal_heading(&pane.preview,&pane.scroll,&outline[i],c);
+                                }
+                            }
+                        });
+                    }else if editor::external_link(url){cx.open_url(url);}
                 })
                 .style(editor::build_markdown_style(
                     c.theme().highlight_theme.clone(),
@@ -1307,6 +1330,19 @@ pub(super) async fn check_pair(
                     }
                     return;
                 }
+                if matches!(step,1|6){
+                    w.draw(c).clear(c);
+                    let side=step==1;
+                    let expected=&ids[if side{1}else{2}];
+                    let button=view.read(c).export_anchors[side as usize].bounds();
+                    assert!(button.size.width >= px(24.));
+                    smoke::click_at(button.center(),w,c);
+                    w.draw(c).clear(c);
+                    assert!(matches!(view.read(c).context_menu.as_ref().map(|m|&m.kind),
+                        Some(ContextMenuKind::Export{note_id,side:s}) if note_id==expected && *s==side
+                    ));
+                    view.update(c,|a,c|a.close_context_menu(c));
+                }
                 view.update(c, |a, c| match step {
                     0 => {
                         a.open_from_list(ids[0].clone(), true, w, c);
@@ -1337,6 +1373,10 @@ pub(super) async fn check_pair(
                         for (index, word) in ["甲侧编辑", "乙侧编辑"].into_iter().enumerate()
                         {
                             let body = v.get_note(&ids[index]).unwrap().body;
+                            assert_eq!(
+                                a.export_content(index == 1, c).unwrap().1.trim_end(),
+                                body.trim_end()
+                            );
                             assert_eq!(body.contains("[副窗格.pdf](assets/"), index == 1);
                             assert!(body.contains(word), "{index}: {body}");
                             assert!(!body.contains(if index == 0 {
@@ -1436,7 +1476,14 @@ pub(super) fn check_protected_pair(
     s.body
         .update(c, |i, c| i.set_value("锁定前的最后一次输入", w, c));
     s.dirty = true;
+    assert!(
+        a.export_content(true, c)
+            .unwrap()
+            .1
+            .contains("锁定前的最后一次输入")
+    );
     a.lock_note(id, w, c);
+    assert!(a.export_content(true, c).is_none());
     assert!(!a.split_visible() && a.workspace.side().is_none() && a.side_editor.is_none());
     let saved = a
         .backend

@@ -16,7 +16,8 @@ use gpui::{
 };
 use gpui_component::Sizable as _;
 use gpui_component::scroll::ScrollableElement as _;
-use references::{Reference, asset_path, parse};
+pub(super) use references::asset_path;
+use references::{Reference, parse};
 
 #[derive(Default)]
 pub(super) struct Browser {

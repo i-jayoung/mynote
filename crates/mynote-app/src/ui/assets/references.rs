@@ -8,7 +8,7 @@ pub(super) struct Reference {
     pub name: String,
 }
 
-pub(super) fn asset_path(url: &str) -> Option<String> {
+pub(in crate::ui) fn asset_path(url: &str) -> Option<String> {
     let clean = url.split(['?', '#']).next()?;
     let path = crate::backend::image_loader::percent_decode_str(clean);
     let path = path.strip_prefix("./").unwrap_or(&path);

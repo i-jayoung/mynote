@@ -76,10 +76,10 @@ pub(super) fn prepare(text: &str) -> String {
 }
 
 #[derive(Default, Debug)]
-struct Style {
-    fg: Option<u32>,
-    bg: Option<u32>,
-    size: Option<f32>,
+pub(super) struct Style {
+    pub(super) fg: Option<u32>,
+    pub(super) bg: Option<u32>,
+    pub(super) size: Option<f32>,
 }
 fn attr<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
     re!(r#"(?i)([a-z][\w-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
@@ -182,11 +182,11 @@ fn style(tag: &str, attrs: &str) -> Style {
     }
     f
 }
-enum Part {
+pub(super) enum Part {
     Run(String, Style),
     Bar(f32),
 }
-enum Block {
+pub(super) enum Block {
     Definition(String, Vec<String>),
     Lines(Vec<Vec<Part>>),
     Fold {
@@ -198,7 +198,7 @@ enum Block {
 }
 // Extend only plain paragraphs. Preserve native handling of links, code,
 // escapes, footnotes, math, emphasis and raw HTML.
-fn shorthand(src: &str) -> Option<Block> {
+pub(super) fn shorthand(src: &str) -> Option<Block> {
     if src.contains(['\\', '\u{60}', '<', '>', '$', '*', '[', ']']) || src.contains("~~") {
         return None;
     }
@@ -270,7 +270,7 @@ fn shorthand(src: &str) -> Option<Block> {
 fn details_pattern() -> &'static Regex {
     re!(r"(?is)^<details\b([^>]*)>\s*<summary\b[^>]*>(.*?)</summary>(.*)</details>$")
 }
-fn parse(raw: &str, id: usize) -> Option<Block> {
+pub(super) fn parse(raw: &str, id: usize) -> Option<Block> {
     let s = raw.trim();
     if let Some(c) = details_pattern().captures(s) {
         let expanded = AtomicBool::new(re!(r"(?i)(?:^|\s)open(?:\s|=|$)").is_match(&c[1]));

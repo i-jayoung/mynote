@@ -428,7 +428,8 @@ impl MyNoteApp {
                                 }))
                                 .child(Icon::new(IconName::Maximize).xsmall()),
                         )
-                        .child(
+                        .when(!in_trash, |s| s.child(self.export_button(false, is_locked, cx)))
+                    .child(
                             div()
                                 .id("btn-del")
                                 .w(px(30.))
@@ -1175,7 +1176,7 @@ impl MyNoteApp {
                                                         a.jump_to_outline_heading(ix,c);
                                                     }
                                                 });
-                                            }else{cx.open_url(url)}
+                                            }else if external_link(url){cx.open_url(url)}
                                         })
                                         .style(md_style)
                                         .inline_code_style(inline_code_refinement)
@@ -1617,20 +1618,36 @@ impl MyNoteApp {
     }
 }
 
-fn anchor_index(outline: &[super::state::OutlineHeading], fragment: &str) -> Option<usize> {
-    fn slug(v: &str) -> String {
-        v.split_whitespace()
-            .map(|s| {
-                s.chars()
-                    .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
-                    .collect::<String>()
-                    .to_lowercase()
-            })
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("-")
-    }
-    let target = slug(fragment);
+pub(super) fn external_link(url: &str) -> bool {
+    !url.chars().any(char::is_control)
+        && url.split_once(':').is_some_and(|(scheme, _)| {
+            matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "https" | "http" | "mailto" | "tel"
+            )
+        })
+}
+
+pub(super) fn slug(v: &str) -> String {
+    v.split_whitespace()
+        .map(|s| {
+            s.chars()
+                .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+                .collect::<String>()
+                .to_lowercase()
+        })
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+pub(super) fn anchor_index(
+    outline: &[super::state::OutlineHeading],
+    fragment: &str,
+) -> Option<usize> {
+    let fragment = percent_encoding::percent_decode_str(fragment)
+        .decode_utf8()
+        .ok()?;
+    let target = slug(&fragment);
     let mut seen = std::collections::HashMap::new();
     outline.iter().position(|h| {
         let key = slug(&h.text);
@@ -2126,6 +2143,10 @@ mod breadcrumb_tests {
         let outline = crate::ui::state::parse_markdown_outline("# 十五、总结\n# 同一章\n# 同一章");
         assert_eq!(super::anchor_index(&outline, "十五总结"), Some(0));
         assert_eq!(super::anchor_index(&outline, "同一章-1"), Some(2));
+        assert_eq!(
+            super::anchor_index(&outline, "%E5%90%8C%E4%B8%80%E7%AB%A0-1"),
+            Some(2)
+        );
     }
     #[test]
     fn smooth_caret_converges_at_multiple_refresh_rates() {

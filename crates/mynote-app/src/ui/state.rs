@@ -199,6 +199,10 @@ pub enum SettingsTab {
 
 #[derive(Debug, Clone)]
 pub enum ContextMenuKind {
+    Export {
+        note_id: String,
+        side: bool,
+    },
     SplitDivider,
     Batch,
     Move,
@@ -283,23 +287,53 @@ impl MarkdownFence {
     }
 }
 
-/// Extracts ATX Markdown headings while ignoring fenced code and display math.
+/// Extracts ATX and single-line Setext Markdown headings while ignoring fenced code and display math.
 pub fn parse_markdown_outline(src: &str) -> Vec<OutlineHeading> {
     let mut out = Vec::new();
     let mut offset = 0usize;
     let mut fence = MarkdownFence::default();
+    let mut previous = None;
 
     for raw_line in src.split_inclusive('\n') {
         let line_len = raw_line.len();
         let line = raw_line.trim_end_matches(['\r', '\n']);
         let trimmed = line.trim_start_matches(' ');
 
+        let candidate = previous.take();
         if fence.contains_line(line) {
             offset += line_len;
             continue;
         }
 
         let leading_spaces = line.len() - trimmed.len();
+        let content = trimmed.trim_end();
+        if leading_spaces <= 3 && !content.is_empty() && !content.starts_with('\t') {
+            if content.bytes().all(|b| b == b'=') || content.bytes().all(|b| b == b'-') {
+                if let Some((start, end)) = candidate {
+                    let text = strip_inline_md(&src[start..end]);
+                    if !text.is_empty() {
+                        out.push(OutlineHeading {
+                            level: if content.starts_with('=') { 1 } else { 2 },
+                            text,
+                            byte_start: start,
+                            byte_end: end,
+                        });
+                    }
+                }
+            } else if !content.starts_with(['#', '>', '<', '|'])
+                && !["- ", "* ", "+ "].iter().any(|s| content.starts_with(s))
+                && ![". ", ") "].iter().any(|s| {
+                    content
+                        .trim_start_matches(|c: char| c.is_ascii_digit())
+                        .starts_with(s)
+                })
+            {
+                previous = Some((
+                    offset + leading_spaces,
+                    offset + leading_spaces + content.len(),
+                ));
+            }
+        }
         if leading_spaces <= 3 && trimmed.starts_with('#') {
             let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
             if (1..=6).contains(&hashes) {
@@ -367,6 +401,15 @@ fn strip_inline_md(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::parse_markdown_outline;
+
+    #[test]
+    fn setext_heading_ranges_skip_code_and_rules() {
+        let src = "标题\r\n===\r\n\r\n**详情**\n---\n\n---\n\n~~~text\nhidden\n===\n~~~\n";
+        let h = parse_markdown_outline(src);
+        assert_eq!(h.len(), 2);
+        assert_eq!((h[0].level, h[1].level, h[1].text.as_str()), (1, 2, "详情"));
+        assert_eq!(&src[h[0].byte_start..h[0].byte_end], "标题");
+    }
 
     #[test]
     fn outline_preserves_c_sharp_and_ignores_math() {

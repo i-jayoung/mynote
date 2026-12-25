@@ -66,6 +66,7 @@ impl MyNoteApp {
             .clamp(2, 6);
         let measured = |label: &str| (label_width(window, label) + 58.).max(121.);
         let menu_w = px(match &menu.kind {
+            ContextMenuKind::Export { .. } => super::export::WIDTH,
             ContextMenuKind::SplitDivider => measured("交换左右位置"),
             ContextMenuKind::ListSort => super::list_sort::SORT_MENU_WIDTH,
             ContextMenuKind::Note { .. } if self.is_trash_view() => measured("恢复笔记"),
@@ -97,6 +98,9 @@ impl MyNoteApp {
             *est_h += h;
         };
         match &menu.kind {
+            ContextMenuKind::Export { note_id, side } => {
+                rows = self.export_rows(note_id, *side, cx)
+            }
             ContextMenuKind::SplitDivider => {
                 let label = if self.split_area(window).2 {
                     "交换上下位置"
@@ -904,7 +908,9 @@ impl MyNoteApp {
         // Compute exact height for non-folder-list rows we pushed above
         match &menu.kind {
             ContextMenuKind::Batch | ContextMenuKind::Labels | ContextMenuKind::Move => {}
-            ContextMenuKind::ListSort | ContextMenuKind::SplitDivider => {
+            ContextMenuKind::ListSort
+            | ContextMenuKind::Export { .. }
+            | ContextMenuKind::SplitDivider => {
                 for _ in &rows {
                     add_row(&mut est_h, 30.);
                 }

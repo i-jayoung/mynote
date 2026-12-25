@@ -16,6 +16,7 @@ mod context_menu;
 pub mod desktop_card;
 mod editing;
 mod editor;
+mod export;
 mod finder;
 mod folder_names;
 mod helpers;
@@ -262,6 +263,7 @@ pub struct MyNoteApp {
     body_input_synced_hash: u64,
     note_list_follow: note_list::ListFollow,
     sort_cache: std::cell::RefCell<list_sort::OrderCache>,
+    export_anchors: [ScrollHandle; 2],
     pub(super) preview_scroll: ScrollHandle,
     pub(super) outline_scroll: ScrollHandle,
     last_preview_scroll_y: gpui::Pixels,
@@ -1182,6 +1184,7 @@ impl MyNoteApp {
             preview_scroll,
             note_list_follow: Default::default(),
             sort_cache: Default::default(),
+            export_anchors: Default::default(),
             outline_scroll: ScrollHandle::new(),
             last_preview_scroll_y: px(0.),
             last_outline_target: None,
@@ -1944,9 +1947,18 @@ impl MyNoteApp {
         self.active_outline_idx = Some(idx);
         self.outline_jump_lock_until = Some(std::time::Instant::now() + Duration::from_millis(320));
         self.outline_scroll.scroll_to_item(idx);
+        Self::reveal_heading(&self.preview_state, &self.preview_scroll, &heading, cx);
+    }
+
+    fn reveal_heading(
+        preview: &Entity<TextViewState>,
+        scroll: &ScrollHandle,
+        heading: &state::OutlineHeading,
+        cx: &mut Context<Self>,
+    ) {
         // reveal_range can be a no-op when the heading is already partially
         // visible. Align measured headings to the same inset as on_reveal.
-        let state = self.preview_state.read(cx);
+        let state = preview.read(cx);
         if let Some(bounds) = state
             .bounds_for_source_offset(
                 heading.byte_start,
@@ -1959,15 +1971,14 @@ impl MyNoteApp {
                 )
             })
         {
-            let mut offset = self.preview_scroll.offset();
-            let top = self.preview_scroll.bounds().top() + px(28.);
-            offset.y =
-                (offset.y + top - bounds.top()).clamp(-self.preview_scroll.max_offset().y, px(0.));
-            self.preview_scroll.set_offset(offset);
+            let mut offset = scroll.offset();
+            let top = scroll.bounds().top() + px(28.);
+            offset.y = (offset.y + top - bounds.top()).clamp(-scroll.max_offset().y, px(0.));
+            scroll.set_offset(offset);
             cx.notify();
             return;
         }
-        self.preview_state.update(cx, |state, cx| {
+        preview.update(cx, |state, cx| {
             let rendered = state.rendered_text();
             if let Some(range) = rendered.range_for_source(heading.byte_start..heading.byte_end) {
                 let _ = state.reveal_range(range.start..range.end, cx);
