@@ -3,7 +3,7 @@ use super::MyNoteApp;
 use super::editor::SmoothCaretOverlay;
 use super::helpers::ease_out_cubic;
 use super::helpers::{FormInput, Pressable as _, action_btn, section_h3, section_hint};
-use super::state::{ActiveOverlay, SettingsTab};
+use super::state::SettingsTab;
 use crate::backend::AuthRateLimiter;
 use crate::theme as t;
 use gpui::prelude::FluentBuilder as _;
@@ -315,6 +315,7 @@ impl MyNoteApp {
         self.toast_task = None;
         self.app_lock.lock_seq = self.app_lock.lock_seq.wrapping_add(1);
         clock.requested = false;
+        self.dismiss_settings_window(cx);
         self.app_lock.previous_focus = window.focused(cx);
         self.capture.suspend(cx);
         self.app_lock.reset_form();
@@ -459,7 +460,7 @@ impl MyNoteApp {
     }
 
     pub(super) fn prepare_app_lock_form(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay != ActiveOverlay::Settings(SettingsTab::Privacy) {
+        if !self.settings_selected(SettingsTab::Privacy) {
             if self.app_lock.fields.is_some() {
                 self.app_lock.reset_form();
             }
@@ -687,10 +688,9 @@ impl MyNoteApp {
                             .child(if enabled { "已启用" } else { "未启用" }),
                     )
                     .when(enabled, |row| {
-                        row.child(
-                            action_btn("lock-now", "立即锁定", false)
-                                .on_click(cx.listener(|this, _, w, cx| this.lock_app(w, cx))),
-                        )
+                        row.child(action_btn("lock-now", "立即锁定", false).on_click(
+                            cx.listener(|this, _, w, cx| this.in_workspace(w, cx, Self::lock_app)),
+                        ))
                     }),
             )
             .child(section_hint(if self.config.local_path.is_some() {

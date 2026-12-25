@@ -12,6 +12,7 @@ pub(super) struct Pending {
     started: Instant,
     pub message: String,
     pub label: &'static str,
+    pub shortcut_change: bool,
     pub task_change: bool,
     pub removal: bool,
     run: Inverse,
@@ -52,6 +53,7 @@ impl MyNoteApp {
             started: Instant::now(),
             label,
             run: Box::new(run),
+            shortcut_change: false,
             task_change: false,
             removal: false,
         });

@@ -293,12 +293,12 @@ impl MyNoteApp {
             .bg(t::bg2())
             .text_color(t::fg())
             .child(
-                h_flex()
+                super::modals::panel_header()
                     .justify_between()
                     .items_center()
                     .child("本机版本历史")
                     .child(
-                        action_btn("exit-history", "关闭", false)
+                        super::modals::panel_close("exit-history")
                             .on_click(cx.listener(|this, _, _, cx| this.close_overlay(cx))),
                     ),
             );

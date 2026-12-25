@@ -244,6 +244,8 @@ pub struct MyNoteApp {
     pub(super) view_switch_seq: usize,
     pub(super) mode_switch_seq: usize,
     pub(super) settings_tab_seq: usize,
+    workspace_window: gpui::AnyWindowHandle,
+    settings_window: Option<settings::SettingsWindow>,
     pub(super) focus_anim_seq: usize,
     pub(super) pin_anim_seq: usize,
     pub(super) last_added_tag: Option<String>,
@@ -442,6 +444,14 @@ impl MyNoteApp {
                 prefer_character_input: false,
             };
             if window.window_handle() != owner {
+                if app
+                    .update(cx, |a, c| a.settings_key(&ev, window, c))
+                    .unwrap_or(false)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 app_lock::card_key(&ev, window, cx);
                 return;
             }
@@ -454,7 +464,7 @@ impl MyNoteApp {
                 {
                     return;
                 }
-                if this.recording_shortcut.is_some() {
+                if this.recording_shortcut.is_some() && this.settings_window.is_none() {
                     this.handle_shortcut_keydown(&ev, cx);
                 } else if this.app_lock_key(&ev, window, cx) {
                     return;
@@ -1155,6 +1165,8 @@ impl MyNoteApp {
             view_switch_seq: 0,
             mode_switch_seq: 0,
             settings_tab_seq: 0,
+            workspace_window: owner,
+            settings_window: None,
             focus_anim_seq: 0,
             pin_anim_seq: 0,
             last_added_tag: None,
@@ -3934,6 +3946,14 @@ impl MyNoteApp {
     }
 
     pub(super) fn open_overlay(&mut self, overlay: ActiveOverlay, cx: &mut Context<Self>) {
+        if cfg!(target_os = "macos")
+            && let ActiveOverlay::Settings(tab) = overlay
+        {
+            self.close_overlay(cx);
+            self.open_settings_window(tab, cx);
+            return;
+        }
+        self.dismiss_settings_window(cx);
         self.closing_overlay = None;
         self.overlay_close_task = None;
         // Input dialogs focus their own field. Other dialogs start inside the Tab scope.
@@ -4550,6 +4570,9 @@ impl MyNoteApp {
                 Err(_) => a.show_toast("恢复快捷键失败", false, c),
             }
         });
+        if let Some(undo) = &mut self.undo {
+            undo.shortcut_change = true;
+        }
     }
 
     pub(super) fn reset_shortcuts(&mut self, cx: &mut Context<Self>) {
@@ -4738,6 +4761,7 @@ impl MyNoteApp {
         self.close_todo_card(cx);
         desktop_card::DesktopCardManager::close_all(&self.backend, cx);
         self.folder_dropdown = None;
+        self.dismiss_settings_window(cx);
         self.backend.updates.lock().unwrap().restart = restart;
         self.start_exit_sync(cx);
     }
@@ -4898,6 +4922,108 @@ impl MyNoteApp {
     pub(super) fn copy_str(&mut self, text: String, msg: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.show_toast(msg, false, cx);
+    }
+
+    fn render_operation_toast(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let toast = self.toast.clone()?;
+        // Editor inverses may move focus or edit inputs in the workspace window.
+        if self.is_settings_window(window)
+            && (!window.is_window_active()
+                || self.undo.as_ref().is_some_and(|p| !p.shortcut_change))
+        {
+            return None;
+        }
+        let toast_anim_id: SharedString = format!("toast-anim-{}", self.toast_seq).into();
+        let exiting = self.toast_exiting;
+        let toast_seq = self.toast_seq;
+        let operation = self
+            .undo
+            .as_ref()
+            .filter(|p| self.undo_label().is_some() && p.message != toast.message)
+            .map(|p| p.message.clone());
+        Some(
+            deferred(
+                div()
+                    .absolute()
+                    .bottom(px(40.))
+                    .px(px(18.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .max_w(px(520.).min(window.viewport_size().width - px(40.)))
+                            .px(px(14.))
+                            .py(px(8.))
+                            .rounded(px(9.))
+                            .bg(t::bg4())
+                            .border_1()
+                            .border_color(if toast.is_api {
+                                t::violet()
+                            } else {
+                                t::line2()
+                            })
+                            .text_size(px(12.5))
+                            .text_color(t::fg())
+                            .flex()
+                            .items_center()
+                            .gap(px(14.))
+                            .child(
+                                v_flex()
+                                    .min_w(px(0.))
+                                    .child(div().truncate().child(toast.message))
+                                    .when_some(operation, |s, msg| {
+                                        s.child(div().truncate().child(msg))
+                                    }),
+                            )
+                            .when_some(self.undo_label(), |s, label| {
+                                s.child(
+                                    div()
+                                        .id("undo-operation")
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .hover(|s| s.underline())
+                                        .cursor_pointer()
+                                        .text_color(t::amber())
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Left,
+                                            cx.listener(move |a, _, w, c| {
+                                                c.stop_propagation();
+                                                if a.toast_seq == toast_seq {
+                                                    a.undo_last(w, c)
+                                                }
+                                            }),
+                                        )
+                                        .child(label),
+                                )
+                            })
+                            .with_animation(
+                                toast_anim_id,
+                                Animation::new(Duration::from_millis(if exiting {
+                                    240
+                                } else {
+                                    280
+                                }))
+                                .with_easing(ease_out_cubic),
+                                move |el, d| {
+                                    if exiting {
+                                        let k = 1.0 - d;
+                                        el.opacity(k).mb(px(d * -16.0))
+                                    } else {
+                                        el.opacity(d).mb(px((1.0 - d) * -22.0))
+                                    }
+                                },
+                            ),
+                    ),
+            )
+            .with_priority(30)
+            .into_any_element(),
+        )
     }
 
     fn render_transition_screen(
@@ -5096,7 +5222,7 @@ impl Render for MyNoteApp {
         if app_lock::locked(cx) {
             return self.app_lock_screen(window, cx);
         }
-        if self.guard.locked {
+        if self.guard.show_lock_page() {
             return self.lock_page(window, cx);
         }
         if self.guard.quitting.is_some() || self.guard.exclusive() {
@@ -5106,7 +5232,9 @@ impl Render for MyNoteApp {
         if self.batch.enabled && self.batch.view != self.view {
             self.batch = Default::default();
         }
-        self.prepare_app_lock_form(window, cx);
+        if self.settings_window.is_none() {
+            self.prepare_app_lock_form(window, cx);
+        }
         self.measure_sidebar(window);
         self.prepare_side(window, cx);
         self.check_asset_source(cx);
@@ -5420,94 +5548,7 @@ impl Render for MyNoteApp {
             .children(self.slash_popup(window, cx))
             .children(self.alarm_banner(window, cx))
             .children(self.render_overlay(window, cx))
-            .when_some(self.toast.clone(), |s, toast| {
-                let toast_anim_id: SharedString = format!("toast-anim-{}", self.toast_seq).into();
-                let exiting = self.toast_exiting;
-                let toast_seq = self.toast_seq;
-                let operation = self
-                    .undo
-                    .as_ref()
-                    .filter(|p| self.undo_label().is_some() && p.message != toast.message)
-                    .map(|p| p.message.clone());
-                s.child(
-                    deferred(
-                        div()
-                            .absolute()
-                            .bottom(px(40.))
-                            .px(px(18.))
-                            .left_0()
-                            .right_0()
-                            .flex()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .max_w(px(520.).min(window.viewport_size().width - px(40.)))
-                                    .px(px(14.))
-                                    .py(px(8.))
-                                    .rounded(px(9.))
-                                    .bg(t::bg4())
-                                    .border_1()
-                                    .border_color(if toast.is_api {
-                                        t::violet()
-                                    } else {
-                                        t::line2()
-                                    })
-                                    .text_size(px(12.5))
-                                    .text_color(t::fg())
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(14.))
-                                    .child(
-                                        v_flex()
-                                            .min_w(px(0.))
-                                            .child(div().truncate().child(toast.message))
-                                            .when_some(operation, |s, msg| {
-                                                s.child(div().truncate().child(msg))
-                                            }),
-                                    )
-                                    .when_some(self.undo_label(), |s, label| {
-                                        s.child(
-                                            div()
-                                                .id("undo-operation")
-                                                .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .hover(|s| s.underline())
-                                                .cursor_pointer()
-                                                .text_color(t::amber())
-                                                .on_mouse_down(
-                                                    gpui::MouseButton::Left,
-                                                    cx.listener(move |a, _, w, c| {
-                                                        c.stop_propagation();
-                                                        if a.toast_seq == toast_seq {
-                                                            a.undo_last(w, c)
-                                                        }
-                                                    }),
-                                                )
-                                                .child(label),
-                                        )
-                                    })
-                                    .with_animation(
-                                        toast_anim_id,
-                                        Animation::new(Duration::from_millis(if exiting {
-                                            240
-                                        } else {
-                                            280
-                                        }))
-                                        .with_easing(ease_out_cubic),
-                                        move |el, d| {
-                                            if exiting {
-                                                let k = 1.0 - d;
-                                                el.opacity(k).mb(px(d * -16.0))
-                                            } else {
-                                                el.opacity(d).mb(px((1.0 - d) * -22.0))
-                                            }
-                                        },
-                                    ),
-                            ),
-                    )
-                    .with_priority(30),
-                )
-            });
+            .children(self.render_operation_toast(window, cx));
         if self.workspace_reveal_seq > 0 && !cx.reduce_motion() {
             let reveal_id: SharedString =
                 format!("workspace-reveal-{}", self.workspace_reveal_seq).into();

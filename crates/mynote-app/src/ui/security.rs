@@ -121,6 +121,7 @@ pub(super) struct Guard {
     realtime: Option<RealtimeHandle>,
     inputs: HashMap<&'static str, Entity<InputState>>,
     carets: HashMap<&'static str, Entity<SmoothCaretOverlay>>,
+    return_settings: Option<SettingsTab>,
     pub running: Option<(Cmd, mpsc::Receiver<anyhow::Result<Outcome>>)>,
     pub code: Option<Zeroizing<String>>,
     devices: (String, Vec<serde_json::Value>, Vec<Header>),
@@ -197,6 +198,7 @@ impl Guard {
                 "本地笔记"
             }
             .into(),
+            return_settings: None,
             running: None,
             code: None,
             devices: Default::default(),
@@ -256,6 +258,16 @@ impl Guard {
         self.inputs.insert(key, input);
         self.carets.insert(key, caret);
     }
+    pub(super) fn reset_settings_passwords(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<MyNoteApp>,
+    ) {
+        for (key, hint) in PRIVATE {
+            self.reset_secret_input(key, hint, window, cx);
+        }
+    }
+
     pub fn clear_restore_inputs(&mut self, window: &mut Window, cx: &mut Context<MyNoteApp>) {
         for (key, hint) in [
             ("pass", "主密码或恢复密钥"),
@@ -328,6 +340,13 @@ impl Guard {
             self.status = "待同步".into();
         }
     }
+    pub(super) fn show_lock_page(&self) -> bool {
+        // An expired cloud session keeps the vault locked during sign-in.
+        // Show the same exclusive progress screen as a first login, without
+        // lifting the lock or exposing the workspace while the command runs.
+        self.locked && !matches!(self.running.as_ref(), Some((Cmd::Login, _)))
+    }
+
     pub fn exclusive(&self) -> bool {
         self.running.as_ref().is_some_and(|(cmd, _)| {
             matches!(
@@ -434,9 +453,7 @@ impl MyNoteApp {
             folder,
         };
         if !matches!(cmd, Cmd::Sync(_) | Cmd::Verify | Cmd::Devices | Cmd::Pause) {
-            for (key, hint) in PRIVATE {
-                self.guard.reset_secret_input(key, hint, window, cx);
-            }
+            self.guard.reset_settings_passwords(window, cx);
         }
         let (tx, rx) = mpsc::channel();
         match &cmd {
@@ -453,6 +470,10 @@ impl MyNoteApp {
         }
         self.guard.last_transition_stage = self.backend.transition_stage();
         self.guard.running = Some((cmd.clone(), rx));
+        if self.guard.exclusive() {
+            self.guard.return_settings = self.settings_window.as_ref().map(|s| s.tab);
+            self.dismiss_settings_window(cx);
+        }
         let backend = self.backend.clone();
         if matches!(
             cmd,
@@ -541,6 +562,7 @@ impl MyNoteApp {
         }
         self.checkpoint_workspace(true, cx);
         self.close_todo_card(cx);
+        self.dismiss_settings_window(cx);
         self.session = std::sync::Arc::new(());
         self.catalog_job = None;
         self.refresh_job = None;
@@ -674,6 +696,7 @@ impl MyNoteApp {
                 let rotated = matches!(cmd, Cmd::RotateWriter);
                 let restore = matches!(cmd, Cmd::RestoreCopy(_));
                 self.guard.running = None;
+                let return_settings = self.guard.return_settings.take();
                 self.guard.attempt = None;
                 self.backend.set_transition_stage("");
                 self.guard.last_transition_stage.clear();
@@ -872,6 +895,9 @@ impl MyNoteApp {
                             self.guard.failures = (self.guard.failures + 1).min(5);
                         } else {
                             self.guard.message = e.to_string();
+                            if let Some(tab) = return_settings {
+                                self.open_settings_window(tab, cx);
+                            }
                             if restore || !account_switch {
                                 self.show_toast(e.to_string(), true, cx);
                             }
@@ -1108,11 +1134,9 @@ impl MyNoteApp {
                 .pressable()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.guard.menu = if this.guard.menu == key { "" } else { key };
-                    this.modal_focus_pending = true;
+                    this.request_settings_focus();
                     this.guard.message.clear();
-                    for (k, h) in PRIVATE {
-                        this.guard.reset_secret_input(k, h, window, cx);
-                    }
+                    this.guard.reset_settings_passwords(window, cx);
                     if this.guard.menu == "devices" {
                         this.dispatch_security(Cmd::Devices, window, cx);
                     }
@@ -1430,9 +1454,13 @@ impl MyNoteApp {
                         .child(
                             action_btn(("conflict-note", i), "查看副本", false).on_click(
                                 cx.listener(move |this, _, window, cx| {
-                                    this.close_overlay(cx);
-                                    this.view = "all".into();
-                                    this.select_note(Some(id.clone()), window, cx);
+                                    let id = id.clone();
+                                    this.in_workspace(window, cx, move |a, w, c| {
+                                        a.dismiss_settings_window(c);
+                                        a.close_overlay(c);
+                                        a.view = "all".into();
+                                        a.select_note(Some(id), w, c);
+                                    });
                                 }),
                             ),
                         ),

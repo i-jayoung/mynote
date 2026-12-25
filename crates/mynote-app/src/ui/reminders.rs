@@ -774,7 +774,7 @@ impl MyNoteApp {
             .border_1()
             .border_color(t::line2())
             .child(
-                h_flex()
+                super::modals::panel_header()
                     .justify_between()
                     .items_center()
                     .child(
@@ -784,7 +784,7 @@ impl MyNoteApp {
                             .child(title),
                     )
                     .child(
-                        action_btn("alarm-close", "关闭", false)
+                        super::modals::panel_close("alarm-close")
                             .map(|button| {
                                 #[cfg(all(test, windows))]
                                 let button = button.track_scroll(&self.alarms.probes[1]);

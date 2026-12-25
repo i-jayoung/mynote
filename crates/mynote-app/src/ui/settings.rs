@@ -1,5 +1,8 @@
 //! Settings modal including backup and restore.
 
+mod window;
+pub(super) use window::SettingsWindow;
+
 use super::MyNoteApp;
 use super::folder_names::FolderNames;
 use super::helpers::Pressable as _;
@@ -109,7 +112,8 @@ impl MyNoteApp {
         tab: SettingsTab,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
+        let native = self.is_settings_window(window);
         let local = super::show_local_storage(&self.config);
         let tabs = visible_tabs(local);
         let tab = visible_tab(tab, local);
@@ -135,11 +139,15 @@ impl MyNoteApp {
                     .text_size(px(13.))
                     .list_feedback(active)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.overlay != ActiveOverlay::Settings(target) {
+                        if !this.settings_selected(target) {
                             this.recording_shortcut = None;
                             this.settings_tab_seq = this.settings_tab_seq.wrapping_add(1);
-                            this.overlay = ActiveOverlay::Settings(target);
-                            this.modal_focus_pending = true;
+                            if let Some(state) = this.settings_window.as_mut() {
+                                state.tab = target;
+                            } else {
+                                this.overlay = ActiveOverlay::Settings(target);
+                            }
+                            this.request_settings_focus();
                             if target == SettingsTab::Backup {
                                 this.enter_backup(cx);
                             }
@@ -230,7 +238,7 @@ impl MyNoteApp {
                             )
                             .child(action_btn("btn-pick-vault", "选择文件夹", true).on_click(
                                 cx.listener(|this, _, window, cx| {
-                                    this.pick_vault_folder(window, cx);
+                                    this.in_workspace(window, cx, Self::pick_vault_folder);
                                 }),
                             ))
                             .child(
@@ -793,21 +801,27 @@ impl MyNoteApp {
         let modal_h = (vp.height - px(48.)).min(px(580.)).max(px(260.));
 
         v_flex()
-            .w(modal_w)
-            .h(modal_h)
-            .rounded(px(12.))
+            .when(native, |s| s.size_full())
+            .when(!native, |s| {
+                s.w(modal_w)
+                    .h(modal_h)
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(t::line2())
+            })
             .bg(t::bg2())
-            .border_1()
-            .border_color(t::line2())
             .overflow_hidden()
             .child(
                 h_flex()
+                    .when(native, |s| {
+                        super::titlebar::titlebar_drag_area(s).justify_end()
+                    })
+                    .when(!native, |s| s.justify_between())
                     .h(px(46.))
                     .w_full()
                     .flex_shrink_0()
                     .px(px(18.))
                     .items_center()
-                    .justify_between()
                     .bg(t::bg1())
                     .border_b_1()
                     .border_color(t::line())
@@ -830,25 +844,27 @@ impl MyNoteApp {
                                     .child(tab_title),
                             ),
                     )
-                    .child(
-                        div()
-                            .id("btn-set-close")
-                            .w(px(28.))
-                            .h(px(28.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(6.))
-                            .text_size(px(15.))
-                            .text_color(t::fg3())
-                            .hover(|s| s.bg(t::bg3()).text_color(t::fg()))
-                            .active(|a| a.bg(t::bg4()))
-                            .pressable()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_overlay(cx);
-                            }))
-                            .child("×"),
-                    ),
+                    .when(!native, |s| {
+                        s.child(
+                            div()
+                                .id("btn-set-close")
+                                .w(px(28.))
+                                .h(px(28.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .text_size(px(15.))
+                                .text_color(t::fg3())
+                                .hover(|s| s.bg(t::bg3()).text_color(t::fg()))
+                                .active(|a| a.bg(t::bg4()))
+                                .pressable()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_overlay(cx);
+                                }))
+                                .child("×"),
+                        )
+                    }),
             )
             .child(
                 h_flex()

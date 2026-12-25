@@ -90,7 +90,7 @@ impl MyNoteApp {
             .text_color(t::fg())
             .text_size(px(13.))
             .child(
-                h_flex()
+                super::modals::panel_header()
                     .items_center()
                     .gap(px(8.))
                     .child(
@@ -98,12 +98,12 @@ impl MyNoteApp {
                             .flex_1()
                             .text_size(px(17.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .when(cfg!(target_os = "macos"), |s| s.text_right())
                             .child("同步管理中心"),
                     )
-                    .child(dot)
-                    .child(label)
+                    .child(h_flex().items_center().gap(px(8.)).child(dot).child(label))
                     .child(
-                        action_btn("sync-close", "关闭", false)
+                        super::modals::panel_close("sync-close")
                             .on_click(c.listener(|a, _, _, c| a.close_overlay(c))),
                     ),
             )

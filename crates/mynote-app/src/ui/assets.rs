@@ -455,7 +455,7 @@ impl MyNoteApp {
             .p(padding)
             .gap(gap)
             .child(
-                h_flex()
+                super::modals::panel_header()
                     .h(header)
                     .flex_shrink_0()
                     .gap(px(12.))
@@ -470,6 +470,7 @@ impl MyNoteApp {
                             .text_color(t::fg())
                             .text_size(px(15.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .when(cfg!(target_os = "macos"), |s| s.text_right())
                             .child(format!("本篇附件 · {}", browser.items.len())),
                     )
                     .when(browser.image.is_some() && width >= px(730.), |row| {
@@ -507,7 +508,7 @@ impl MyNoteApp {
                         ))
                     })
                     .child(
-                        action_btn("close-assets", "关闭", false)
+                        super::modals::panel_close("close-assets")
                             .on_click(cx.listener(|app, _, _, cx| app.close_overlay(cx))),
                     ),
             )

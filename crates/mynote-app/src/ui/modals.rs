@@ -17,6 +17,49 @@ use gpui_component::{FocusTrapElement, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName as LucideIcon;
 use std::time::Duration;
 
+// These panels are modal children of the editor. Only their close action
+// belongs here; minimizing or zooming would affect the wrong window.
+pub(super) fn panel_header() -> gpui::Div {
+    h_flex()
+        .items_center()
+        .when(cfg!(target_os = "macos"), |s| s.flex_row_reverse())
+}
+
+pub(super) fn panel_close(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    if !cfg!(target_os = "macos") {
+        return super::helpers::action_btn(id, "关闭", false);
+    }
+    div()
+        .id(id)
+        .group("panel-close")
+        .flex_shrink_0()
+        .size(px(26.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .pressable()
+        .cursor_pointer()
+        .child(
+            div()
+                .size(px(12.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::rgb(0xff5f57))
+                .border_1()
+                .border_color(gpui::rgb(0xe24a43))
+                .text_color(gpui::rgb(0x641516))
+                .child(
+                    div()
+                        .size(px(9.))
+                        .child(Icon::new(LucideIcon::X).size(px(9.)))
+                        .invisible()
+                        .group_hover("panel-close", |s| s.visible()),
+                ),
+        )
+}
+
 pub(super) fn library_modal_size(window: &Window) -> gpui::Size<gpui::Pixels> {
     let viewport = window.viewport_size();
     gpui::size(
@@ -45,7 +88,7 @@ impl MyNoteApp {
             .bg(t::bg2())
             .overflow_hidden()
             .child(
-                h_flex()
+                panel_header()
                     .px(px(18.))
                     .py(px(12.))
                     .border_b_1()
@@ -57,15 +100,19 @@ impl MyNoteApp {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(heading)
                     .child(
-                        div()
-                            .id("empty-close")
-                            .pressable()
-                            .p(px(6.))
-                            .rounded(px(6.))
-                            .text_color(t::fg2())
-                            .hover(|s| s.bg(t::bg4()))
-                            .child(Icon::new(LucideIcon::X).small())
-                            .on_click(cx.listener(|a, _, _, cx| a.close_overlay(cx))),
+                        (if cfg!(target_os = "macos") {
+                            panel_close("empty-close")
+                        } else {
+                            div()
+                                .id("empty-close")
+                                .pressable()
+                                .p(px(6.))
+                                .rounded(px(6.))
+                                .text_color(t::fg2())
+                                .hover(|s| s.bg(t::bg4()))
+                                .child(Icon::new(LucideIcon::X).small())
+                        })
+                        .on_click(cx.listener(|a, _, _, cx| a.close_overlay(cx))),
                     ),
             )
             .child(

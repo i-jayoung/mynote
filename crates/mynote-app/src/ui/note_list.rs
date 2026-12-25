@@ -18,15 +18,12 @@ use gpui_component::{Icon, IconName, InteractiveElementExt as _, Sizable as _, h
 use gpui_kit_assets::IconName as LucideIcon;
 use std::time::{Duration, Instant};
 
-fn note_accent(trash: bool, source: &str, folder: &str, title: &str) -> gpui::Hsla {
+fn note_accent(trash: bool, source: &str) -> gpui::Hsla {
     if trash {
         return t::red();
     }
     if matches!(source, "api" | "mcp") {
         return t::violet();
-    }
-    if super::list_sort::daily(folder, title) {
-        return gpui::rgb(0x77b8f5).into();
     }
     t::amber()
 }
@@ -448,7 +445,7 @@ impl MyNoteApp {
                 if self.view == "archive" {
                     t::archive_green()
                 } else {
-                    note_accent(trash, &n.source, &n.folder, &n.title)
+                    note_accent(trash, &n.source)
                 }
             })
             .unwrap_or_else(t::amber);
@@ -1261,25 +1258,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn trash_overrides_source_and_daily_colors() {
-        let folder = "每日笔记/2026/12";
-        let date = "2026-12-15";
+    fn daily_and_regular_notes_share_the_theme_accent() {
+        assert_eq!(note_accent(false, "user"), t::amber());
+        assert_eq!(note_accent(true, "user"), t::red());
         for source in ["api", "mcp"] {
-            assert_eq!(note_accent(false, source, folder, date), t::violet());
-            assert_eq!(note_accent(true, source, folder, date), t::red());
-        }
-        assert_eq!(note_accent(true, "user", folder, date), t::red());
-        assert_eq!(
-            note_accent(false, "user", folder, date),
-            gpui::Hsla::from(gpui::rgb(0x77b8f5))
-        );
-        for (path, title) in [
-            ("模板", date),
-            ("工作", date),
-            (folder, "2026-12-32"),
-            (folder, "2026-11-15"),
-        ] {
-            assert_eq!(note_accent(false, "user", path, title), t::amber());
+            assert_eq!(note_accent(false, source), t::violet());
+            assert_eq!(note_accent(true, source), t::red());
         }
     }
 

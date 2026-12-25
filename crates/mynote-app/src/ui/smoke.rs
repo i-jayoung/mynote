@@ -349,6 +349,12 @@ fn run_window(
                                     });
                                 }).unwrap();
                             });
+                            check_settings_window(&view, cx).await;
+                            cx.update(|c| {
+                                c.update_window(handle.into(), |_, w, c| {
+                                    check_relogin_transition(&view, w, c);
+                                }).unwrap();
+                            });
                             reached.store(50, Ordering::Release);
                             close_test_windows(cx).await;
                             return;
@@ -1990,6 +1996,111 @@ fn check_row_slide(
     );
     eprintln!("todo selection glides independently of row layout");
 }
+
+async fn check_settings_window(view: &Entity<MyNoteApp>, cx: &mut gpui::AsyncApp) {
+    cx.update(|c| view.update(c, |a, c| a.open_settings_window(SettingsTab::Shortcuts, c)));
+    let mut found = None;
+    for _ in 0..150 {
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+        found = cx.update(|c| view.read(c).settings_window.as_ref().and_then(|s| s.handle));
+        if found.is_some() {
+            break;
+        }
+    }
+    let settings = found.expect("native settings did not open");
+    let escape = || {
+        gpui::PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("escape").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        })
+    };
+    cx.update(|c| {
+        settings
+            .update(c, |_, w, c| {
+                w.draw(c).clear(c);
+                assert!(view.read(c).settings_selected(SettingsTab::Shortcuts));
+                view.update(c, |a, c| {
+                    a.start_recording_shortcut(ShortcutField::NewNote, w, c)
+                });
+                w.dispatch_event(escape(), c);
+                assert!(view.read(c).recording_shortcut.is_none());
+                assert!(view.read(c).is_settings_window(w));
+                view.update(c, |a, c| {
+                    a.in_workspace(w, c, |a, main, c| {
+                        assert_eq!(main.window_handle(), a.workspace_window);
+                        main.focus(&a.focus_handle, c);
+                        a.open_settings_window(SettingsTab::Privacy, c);
+                    })
+                });
+            })
+            .unwrap();
+    });
+    cx.update(|c| {
+        settings
+            .update(c, |_, w, c| {
+                w.draw(c).clear(c);
+                assert!(view.read(c).is_settings_window(w));
+                assert!(view.read(c).settings_selected(SettingsTab::Privacy));
+                for tab in [SettingsTab::Account, SettingsTab::Backup] {
+                    view.update(c, |a, c| {
+                        a.open_settings_window(tab, c);
+                        a.modal_focus_pending = false;
+                        a.request_settings_focus();
+                        assert!(!a.modal_focus_pending);
+                    });
+                    w.draw(c).clear(c);
+                    assert!(view.read(c).overlay_focus.is_focused(w));
+                    assert!(view.read(c).settings_selected(tab));
+                }
+                w.dispatch_event(escape(), c);
+                assert!(view.read(c).settings_window.is_none());
+            })
+            .unwrap();
+    });
+    cx.update(|c| assert!(settings.update(c, |_, _, _| ()).is_err()));
+    eprintln!("settings window reuse, shortcut cancellation, privacy and close passed");
+}
+
+// Exercise the expired-session UI in the disposable window. Feed the command
+// result through the normal poller without using credentials or a network.
+fn check_relogin_transition(view: &Entity<MyNoteApp>, w: &mut Window, c: &mut App) {
+    use crate::backend::sync::Command;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    view.update(c, |a, c| {
+        assert!(a.guard.running.is_none());
+        a.config.local_path = Some(a.config.vault_path.clone());
+        a.guard.locked = true;
+        assert!(a.guard.show_lock_page());
+        c.notify();
+    });
+    w.draw(c).clear(c);
+    view.update(c, |a, c| {
+        a.guard.running = Some((Command::Login, rx));
+        a.backend.set_transition_stage("正在验证账号凭据…");
+        c.notify();
+    });
+    w.draw(c).clear(c);
+    view.update(c, |a, c| {
+        assert!(a.guard.locked && a.guard.exclusive() && !a.guard.show_lock_page());
+        a.backend
+            .set_transition_stage("正在同步全部云端笔记与附件…");
+        a.poll_security(w, c);
+        assert_eq!(a.guard.last_transition_stage, "正在同步全部云端笔记与附件…");
+    });
+    w.draw(c).clear(c);
+    tx.send(Err(anyhow::anyhow!("用户名或密码不正确"))).unwrap();
+    view.update(c, |a, c| {
+        a.poll_security(w, c);
+        assert!(a.guard.locked && !a.guard.exclusive() && a.guard.show_lock_page());
+        assert!(a.guard.last_transition_stage.is_empty());
+    });
+    eprintln!("expired login, credential check, sync progress and failed retry passed");
+}
+
 async fn check_archive(
     view: &Entity<MyNoteApp>,
     handle: gpui::AnyWindowHandle,

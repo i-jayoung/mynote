@@ -17,7 +17,7 @@ use gpui_component::{Icon, IconName, Sizable as _, h_flex};
 
 // macOS ignores GPUI's window-control hitboxes. Keep native dragging and
 // zoom confined to empty titlebar space, away from the search and bell buttons.
-fn titlebar_drag_area(area: gpui::Div) -> gpui::Div {
+pub(super) fn titlebar_drag_area(area: gpui::Div) -> gpui::Div {
     if cfg!(target_os = "macos") {
         area.on_mouse_down(gpui::MouseButton::Left, |event, window, cx| {
             if window.is_fullscreen() {

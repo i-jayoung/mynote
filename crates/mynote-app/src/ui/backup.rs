@@ -293,7 +293,7 @@ impl MyNoteApp {
     }
 
     pub(super) fn poll_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay == ActiveOverlay::Settings(SettingsTab::Backup) {
+        if self.settings_selected(SettingsTab::Backup) {
             self.backup.remask = true;
         } else if self.backup.remask {
             self.backup.mask(window, cx);
@@ -338,9 +338,7 @@ impl MyNoteApp {
         let mut message = match result {
             Err(e) => format!("操作失败，{e}"),
             Ok(out) => {
-                if !self.guard.locked
-                    && self.overlay == ActiveOverlay::Settings(SettingsTab::Backup)
-                {
+                if !self.guard.locked && self.settings_selected(SettingsTab::Backup) {
                     self.backup.preview = out.preview;
                 }
                 if let Some(id) = out.recovered {
@@ -409,7 +407,7 @@ impl MyNoteApp {
             self.open_overlay(ActiveOverlay::BackupExitFailed, cx);
         } else if self.backup.quitting || self.backup.closing {
             self.continue_close(cx);
-        } else if refresh && self.overlay == ActiveOverlay::Settings(SettingsTab::Backup) {
+        } else if refresh && self.settings_selected(SettingsTab::Backup) {
             self.start_backup_job(Job::List, cx);
         }
         cx.notify();
@@ -651,7 +649,7 @@ impl MyNoteApp {
                                 cx.listener(move |this, _, window, cx| {
                                     this.backup.mask(window, cx);
                                     this.backup.draft.provider = kind;
-                                    this.modal_focus_pending = true;
+                                    this.request_settings_focus();
                                     cx.notify();
                                 }),
                             )
