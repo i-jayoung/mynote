@@ -25,9 +25,9 @@ pub use backup::{
 };
 pub use config::{
     AppConfig, BackupConfig, BackupInterval, BackupProviderKind, DesktopCardState, GitBackupConfig,
-    GitHostKind, LocalBackupConfig, S3BackupConfig, ShortcutConfig, WebDavBackupConfig,
-    config_file_path, format_shortcut_display, format_shortcut_display_for, generate_token,
-    normalize_shortcut,
+    GitHostKind, LocalBackupConfig, S3BackupConfig, ShortcutConfig, SpaceApiConfig,
+    WebDavBackupConfig, config_file_path, format_shortcut_display, format_shortcut_display_for,
+    generate_token, normalize_shortcut,
 };
 pub use crypto::{decrypt_note_body, encrypt_note_body, is_encrypted_payload};
 pub use mcp::handle_mcp_payload;
@@ -35,4 +35,5 @@ pub use models::{
     ApiLogEntry, CreateNoteInput, FolderInfo, Note, NoteSummary, SearchFilter, TagInfo,
     UpdateNoteInput, VaultEvent,
 };
+pub use todos::TodoRecord;
 pub use vault::{MigrationReport, Vault, VaultMigrationState, copy_vault_contents, migrate_vault};

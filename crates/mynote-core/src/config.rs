@@ -756,6 +756,17 @@ pub struct DesktopCardState {
     pub docked: bool,
 }
 
+/// Per-space loopback HTTP API configuration (device-local, never synced to cloud).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceApiConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub opt_in: bool,
+    pub token: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -767,6 +778,9 @@ pub struct AppConfig {
     pub api_opt_in: bool,
     pub api_port: u16,
     pub api_token: String,
+    /// Per-space isolated API enablement & Bearer tokens, keyed by `app_lock::scope`.
+    #[serde(default)]
+    pub space_api: std::collections::BTreeMap<String, SpaceApiConfig>,
     /// Derived only after an authenticated account sync. Never serialize this capability.
     #[serde(skip)]
     pub cloud_writer: String,
@@ -823,6 +837,7 @@ impl Default for AppConfig {
             api_opt_in: false,
             api_port: 7878,
             api_token: generate_token(),
+            space_api: Default::default(),
             cloud_writer: String::new(),
             local_desktop: None,
             protected_order: String::new(),
@@ -867,9 +882,43 @@ fn default_idle() -> u32 {
     5
 }
 impl AppConfig {
+    /// Returns true when the loopback HTTP API (`127.0.0.1:<api_port>`) is enabled
+    /// for the currently active space (either local vault or unlocked cloud account).
     pub fn local_api(&self) -> bool {
-        self.api_enabled && self.local_path.is_none()
+        self.api_enabled
     }
+
+    /// Saves the active space's API switch & Bearer token and loads the target space's
+    /// isolated API configuration. Never reuses a token or opt-in across spaces.
+    pub fn switch_api_space(&mut self, from_scope: &str, to_scope: &str) {
+        if from_scope == to_scope {
+            return;
+        }
+        self.space_api.insert(
+            from_scope.to_owned(),
+            SpaceApiConfig {
+                enabled: self.api_enabled,
+                opt_in: self.api_opt_in,
+                token: std::mem::take(&mut self.api_token),
+            },
+        );
+        let next = self
+            .space_api
+            .remove(to_scope)
+            .unwrap_or_else(|| SpaceApiConfig {
+                enabled: false,
+                opt_in: false,
+                token: generate_token(),
+            });
+        self.api_enabled = next.enabled && next.opt_in;
+        self.api_opt_in = next.opt_in;
+        self.api_token = if next.token.is_empty() {
+            generate_token()
+        } else {
+            next.token
+        };
+    }
+
     pub fn window_path(&self) -> PathBuf {
         if self.local_path.is_some() {
             return self.vault_path.join("window.json");
@@ -884,6 +933,9 @@ impl AppConfig {
         let mut refs = REFS.lock().unwrap_or_else(|e| e.into_inner());
         let mut changed = false;
         let mut fields = vec![&mut self.api_token, &mut self.protected_order];
+        for space in self.space_api.values_mut() {
+            fields.push(&mut space.token);
+        }
         for c in self.profiles.values_mut().chain([&mut self.backup]) {
             fields.extend([
                 &mut c.webdav.password,
@@ -917,8 +969,29 @@ impl AppConfig {
         }
         Ok(changed)
     }
-    fn enforce_api_preference(&mut self) {
+    fn enforce_api_preference(&mut self) -> bool {
         self.api_enabled &= self.api_opt_in;
+        for entry in self.space_api.values_mut() {
+            entry.enabled &= entry.opt_in;
+        }
+        // Upgrading while logged into a cloud account from a pre-isolation config:
+        // move the legacy local API switch/token back to the "local" slot and
+        // initialize this cloud space disabled with its own fresh token.
+        if self.local_path.is_some() && !self.space_api.contains_key("local") {
+            self.space_api.insert(
+                "local".into(),
+                SpaceApiConfig {
+                    enabled: self.api_enabled,
+                    opt_in: self.api_opt_in,
+                    token: std::mem::take(&mut self.api_token),
+                },
+            );
+            self.api_enabled = false;
+            self.api_opt_in = false;
+            self.api_token = generate_token();
+            return true;
+        }
+        false
     }
     pub fn load() -> Result<Self> {
         let path = config_file_path();
@@ -927,12 +1000,12 @@ impl AppConfig {
                 .with_context(|| format!("Failed to read config: {}", path.display()))?;
             let mut cfg: AppConfig = serde_json::from_str(&raw)
                 .with_context(|| format!("Failed to parse config: {}", path.display()))?;
-            cfg.enforce_api_preference();
+            let mut migrated = cfg.secrets(false)?;
+            migrated |= cfg.enforce_api_preference();
             cfg.shortcuts.normalize_all();
             if let Some((shortcuts, _, _)) = &mut cfg.local_desktop {
                 shortcuts.normalize_all();
             }
-            let migrated = cfg.secrets(false)?;
             if !cfg.protected_order.is_empty() {
                 (cfg.folder_order, cfg.local_order) = serde_json::from_str(&cfg.protected_order)?;
                 cfg.protected_order.clear();
@@ -1053,6 +1126,54 @@ mod tests {
         c.api_opt_in = true;
         c.enforce_api_preference();
         assert!(c.api_enabled);
+    }
+
+    #[test]
+    fn api_settings_and_tokens_are_isolated_per_space_and_upgrade_safely() {
+        let mut cfg = AppConfig {
+            api_enabled: true,
+            api_opt_in: true,
+            ..Default::default()
+        };
+        let local_token = cfg.api_token.clone();
+
+        // Simulate upgrading while already logged into a cloud account from a pre-isolation build.
+        cfg.local_path = Some(cfg.vault_path.clone());
+        cfg.server = "https://mynote.demoo.org".into();
+        cfg.username = "alice".into();
+        assert!(cfg.enforce_api_preference());
+        assert!(!cfg.local_api());
+        assert_ne!(cfg.api_token, local_token);
+        assert_eq!(cfg.space_api["local"].token, local_token);
+        assert!(cfg.space_api["local"].enabled);
+
+        // Enable API in Alice's cloud space with her own isolated token.
+        let alice_scope = crate::app_lock::scope(&cfg);
+        cfg.api_enabled = true;
+        cfg.api_opt_in = true;
+        let alice_token = cfg.api_token.clone();
+
+        // Switching back to local restores local token & switch, preserving Alice's settings.
+        cfg.local_path = None;
+        cfg.username.clear();
+        cfg.switch_api_space(&alice_scope, "local");
+        assert!(cfg.local_api());
+        assert_eq!(cfg.api_token, local_token);
+
+        // Switching to Bob's cloud space starts disabled with a brand-new token.
+        cfg.local_path = Some(cfg.vault_path.clone());
+        cfg.username = "bob".into();
+        let bob_scope = crate::app_lock::scope(&cfg);
+        cfg.switch_api_space("local", &bob_scope);
+        assert!(!cfg.local_api());
+        assert_ne!(cfg.api_token, local_token);
+        assert_ne!(cfg.api_token, alice_token);
+
+        // Switching back to Alice restores Alice's own API state & token.
+        cfg.username = "alice".into();
+        cfg.switch_api_space(&bob_scope, &alice_scope);
+        assert!(cfg.local_api());
+        assert_eq!(cfg.api_token, alice_token);
     }
     #[test]
     fn test_normalize_and_display_shortcuts() {

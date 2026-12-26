@@ -90,6 +90,9 @@ fn main() {
                 if r.status().as_u16() == 423 {
                     anyhow::bail!("VAULT_LOCKED")
                 }
+                if r.status().as_u16() == 401 {
+                    anyhow::bail!("UNAUTHORIZED")
+                }
                 if r.status().as_u16() == 202 {
                     return Ok(None);
                 }
@@ -99,10 +102,12 @@ fn main() {
                 Ok(Some(v)) => println!("{v}"),
                 Ok(None) => (),
                 Err(e) => {
-                    let msg = if e.to_string() == "VAULT_LOCKED" {
-                        "VAULT_LOCKED"
-                    } else {
-                        "MyNote desktop unavailable or API disabled"
+                    let msg = match e.to_string().as_str() {
+                        "VAULT_LOCKED" => "VAULT_LOCKED",
+                        "UNAUTHORIZED" => {
+                            "客户端未授权或授权已撤销，请在 MyNote 的 AI 与 MCP 设置中重新授权"
+                        }
+                        _ => "MyNote desktop unavailable or API disabled",
                     };
                     if let Some(arr) = req.as_array() {
                         let errs: Vec<Value> = arr

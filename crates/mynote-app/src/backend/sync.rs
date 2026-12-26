@@ -69,6 +69,7 @@ pub fn cache_secret(c: &AppConfig) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(std::str::from_utf8(&raw)?.to_string()))
 }
 pub(super) fn return_local(c: &mut AppConfig) {
+    let from_scope = mynote_core::app_lock::scope(c);
     let root = c.vault_path.clone();
     c.profiles.insert(root.clone(), c.backup.clone());
     c.linked.remove(&root);
@@ -86,6 +87,7 @@ pub(super) fn return_local(c: &mut AppConfig) {
     c.encrypted_backup = !c.secure && c.vault_path.join(".mynote/sync.json").exists();
     c.username.clear();
     c.account_owner = false;
+    c.switch_api_space(&from_scope, "local");
 }
 
 use zeroize::Zeroizing;
@@ -311,7 +313,9 @@ impl AppBackend {
                 let mut old = self.vault.write().unwrap();
                 ensure!(old.root() == path, "笔记目录已更改，请重新登录");
                 self.update_settings(|cfg| {
-                    if cfg.local_path.is_none() {
+                    let from_scope = mynote_core::app_lock::scope(cfg);
+                    let switching_from_local = cfg.local_path.is_none();
+                    if switching_from_local {
                         cfg.profiles.insert(path.clone(), cfg.backup.clone());
                         cfg.local_path = Some(path.clone());
                         cfg.local_order = std::mem::take(&mut cfg.folder_order);
@@ -332,10 +336,15 @@ impl AppBackend {
                     cfg.secure = true;
                     cfg.encrypted_backup = true;
                     cfg.linked.insert(cache, id);
+                    if switching_from_local {
+                        let to_scope = mynote_core::app_lock::scope(cfg);
+                        cfg.switch_api_space(&from_scope, &to_scope);
+                    }
                 })?;
                 old.lock();
                 self.clear_unlocked_passwords();
                 *old = next;
+                self.sync_app_lock_for_space(&self.config.read().unwrap().clone());
                 self.vault_signal("vault_changed");
                 drop(old);
                 self.api_log.write().unwrap().clear();
@@ -396,6 +405,7 @@ impl AppBackend {
                     old.lock();
                     self.clear_unlocked_passwords();
                     *old = next;
+                    self.sync_app_lock_for_space(&self.config.read().unwrap().clone());
                     self.vault_signal("vault_changed");
                     drop(old);
                     self.api_log.write().unwrap().clear();
@@ -884,12 +894,20 @@ fn desktop_switch() -> Result<()> {
             },
         )
     };
+    let local_token = backend.config.read().unwrap().api_token.clone();
     login(user)?;
     let sync = || backend.execute(Command::Sync(false), Form::default());
     sync()?;
+    // Cloud space starts with API disabled and its own isolated token, and can be enabled independently.
     assert!(!backend.config.read().unwrap().local_api());
-    assert!(backend.set_api_enabled(true).is_err());
-    assert!(backend.get_mcp_info().stdio_config_json.contains("--cloud"));
+    assert_ne!(backend.config.read().unwrap().api_token, local_token);
+    backend.set_api_enabled(true)?;
+    assert!(backend.config.read().unwrap().local_api());
+    let mcp_info = backend.get_mcp_info();
+    assert!(mcp_info.stdio_config_json.contains("--cloud"));
+    assert!(mcp_info.stdio_config_json.contains("MYNOTE_MCP_TOKEN"));
+    assert!(mcp_info.stdio_config_json.contains("MYNOTE_CLOUD_KEY"));
+    assert!(mcp_info.http_config_json.contains("X-MyNote-Vault"));
     desktop::check_two_devices(&backend, url, user, pw)?;
     backend.update_settings(|c| {
         assert_eq!(c.lock_minutes, 5);
@@ -957,6 +975,7 @@ fn desktop_switch() -> Result<()> {
         let local = backend.config.read().unwrap();
         assert_eq!(local.folder_order, ["local"]);
         assert!(local.local_api() && local.cloud_writer.is_empty());
+        assert_eq!(local.api_token, local_token);
         assert_eq!(local.lock_minutes, 11);
     }
     use mynote_core::key_manager::capture::Writer;

@@ -296,6 +296,11 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             {
                 return false;
             }
+            if let Some(archived) = filter.archived
+                && n.archived_at.is_some() != archived
+            {
+                return false;
+            }
             if let Some(ref f) = folder_filter
                 && !f.is_empty()
                 && n.folder != *f
@@ -337,11 +342,19 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
             true
         });
 
-        notes.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then_with(|| b.updated.cmp(&a.updated))
-        });
+        if filter.archived == Some(true) {
+            notes.sort_by(|a, b| {
+                b.archived_at
+                    .cmp(&a.archived_at)
+                    .then_with(|| b.updated.cmp(&a.updated))
+            });
+        } else {
+            notes.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| b.updated.cmp(&a.updated))
+            });
+        }
 
         if let Some(limit) = filter.limit {
             notes.truncate(limit);
@@ -979,6 +992,52 @@ curl -X POST http://127.0.0.1:7878/v1/notes \
         let fm = Frontmatter {
             kind: None,
             archived_at: at,
+            ignore_tasks: note.ignore_tasks,
+            id: note.id.clone(),
+            title: note.title.clone(),
+            created: ms_to_iso(note.created),
+            updated: ms_to_iso(note.updated),
+            pinned: note.pinned,
+            source: note.source.clone(),
+            tags: note.tags.clone(),
+            encrypted: note.encrypted,
+        };
+        self.write_markdown(
+            Path::new(&note.file_path),
+            &serialize_markdown(&fm, &note.body),
+        )?;
+        self.cache_summary(&note);
+        Ok(note)
+    }
+
+    /// Archive or unarchive a note by ID or exact title (idempotent, metadata-only).
+    pub fn archive_note(&self, id_or_title: &str, archived: bool) -> Result<Note> {
+        self.archive_note_for(id_or_title, archived, None)
+    }
+
+    pub(crate) fn archive_note_for(
+        &self,
+        id_or_title: &str,
+        archived: bool,
+        client: Option<&crate::clients::Client>,
+    ) -> Result<Note> {
+        let _guard = self.write_guard()?;
+        let mut note = self.get_note(id_or_title)?;
+        if let Some(client) = client {
+            anyhow::ensure!(client.allows(&note.folder), "找不到可访问的笔记");
+        }
+        let target = if archived {
+            Some(note.archived_at.unwrap_or_else(crate::clock::now_ms))
+        } else {
+            None
+        };
+        if note.archived_at == target {
+            return Ok(note);
+        }
+        note.archived_at = target;
+        let fm = Frontmatter {
+            kind: None,
+            archived_at: target,
             ignore_tasks: note.ignore_tasks,
             id: note.id.clone(),
             title: note.title.clone(),

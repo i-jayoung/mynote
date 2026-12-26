@@ -124,6 +124,9 @@ impl Writer {
             key: Zeroizing::new(data.as_slice().try_into()?),
         })
     }
+    pub fn vault_id(&self) -> &str {
+        &self.vault
+    }
     pub fn bearer(&self) -> String {
         B64.encode(Sha256::digest(self.key.as_slice()))
     }

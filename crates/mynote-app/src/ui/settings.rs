@@ -34,7 +34,7 @@ const LOCAL_TABS: &[TabItem] = &[
 ];
 const CLOUD_TABS: &[TabItem] = &[
     (SettingsTab::Shortcuts, "st-keys", "快捷键"),
-    (SettingsTab::Api, "st-api", "云端 API"),
+    (SettingsTab::Api, "st-api", "API 与投递"),
     (SettingsTab::Mcp, "st-mcp", "AI 与 MCP"),
     (SettingsTab::Backup, "st-backup", "备份与恢复"),
     (SettingsTab::Account, "st-account", "账号与同步"),
@@ -82,25 +82,36 @@ impl MyNoteApp {
 
     fn copy_client_config(&mut self, stdio: bool, cx: &mut Context<Self>) {
         let transport = if stdio { "Stdio" } else { "HTTP" };
+        let scope = self.client_scope();
+        let scoped = scope.is_some();
         let result = self
             .backend
             .vault
             .read()
             .unwrap()
-            .grant_mcp(transport, self.client_scope());
+            .grant_mcp(transport, scope);
         match result {
             Ok(token) => {
                 self.mcp_info = self.backend.get_mcp_info();
                 let template = if stdio {
-                    &self.mcp_info.stdio_config_json
+                    if scoped {
+                        &self.mcp_info.scoped_stdio_config_json
+                    } else {
+                        &self.mcp_info.stdio_config_json
+                    }
                 } else {
                     &self.mcp_info.http_config_json
                 };
-                self.copy_str(
-                    template.replace("<client-token>", &token),
-                    "已复制新客户端的专属配置，请妥善保管",
-                    cx,
-                );
+                let rendered = template
+                    .replace("<client-token>", &token)
+                    .replace("<cloud-writer-key>", &self.config.cloud_writer);
+                let need_api_hint = (!stdio || self.config.secure) && !self.config.local_api();
+                let toast = if need_api_hint {
+                    "已复制专属配置，请记得在 API 设置中启用本机 HTTP API 服务"
+                } else {
+                    "已复制新客户端的专属配置，请妥善保管"
+                };
+                self.copy_str(rendered, toast, cx);
             }
             Err(_) => self.show_toast("无法创建授权，请检查所选目录和本机存储", false, cx),
         }
@@ -159,35 +170,6 @@ impl MyNoteApp {
 
         let body: AnyElement = match tab {
             SettingsTab::Privacy => self.privacy_settings(cx),
-            SettingsTab::Api | SettingsTab::Mcp if self.config.local_path.is_some() => {
-                let mcp = tab == SettingsTab::Mcp;
-                v_flex().w_full().min_w(px(0.)).gap(px(12.))
-                    .child(section_h3(if mcp {"云端 MCP 与 Skill"}else{"云端 API · 始终接收"}))
-                    .child(section_hint("只可新增笔记。调用端先加密，桌面端关闭时仍可投递。下次解锁并同步后，笔记会自动合并。"))
-                    .child(code_box(if mcp {self.mcp_info.stdio_config_json.clone()}else{format!("POST {}",mynote_core::key_manager::capture::ENDPOINT)}))
-                    .child(section_hint("将投递密钥保存在调用端的 MYNOTE_CLOUD_KEY 中。请勿向服务器发送密钥或明文，也不要把密钥粘贴进对话。"))
-                    .when(self.config.cloud_writer.is_empty(),|s|s.child(section_hint("请先完成一次云端同步以获取投递凭据。")))
-                    .when(!self.config.cloud_writer.is_empty(),|s|s.child(
-                        h_flex().gap(px(8.)).child(action_btn("copy-writer",if mcp{"复制 MCP 配置"}else{"复制投递密钥"},true)
-                        .on_click(cx.listener(move |this,_,_,cx|{
-                            let key=&this.config.cloud_writer;
-                            let text=if mcp{this.mcp_info.stdio_config_json.replace("<client-token>",key)}else{key.clone()};
-                            this.copy_str(text,"已复制，请妥善保管",cx)
-                        }))).child(action_btn("rotate-writer","重置投递密钥",false).on_click(cx.listener(|this,_,window,cx|{
-                            this.dispatch_security(crate::backend::sync::Command::RotateWriter,window,cx);
-                        })))))
-                    .child(section_hint("重置成功后，所有旧凭据立即失效，请更新各调用端。已接收的笔记仍会合并。"))
-                    .child(section_h3("命令行投递"))
-                    .child(code_box("mynote-mcp --capture".to_owned()))
-                    .child(section_hint("从标准输入读取一条 JSON，支持 title、body、tags、folder 和 pinned。"))
-                    .when(mcp,|s|s.child(action_btn("cloud-skill","安装或更新 Skill",false).on_click(cx.listener(|this,_,_,cx|{
-                        match this.backend.install_ai_skill(){
-                            Ok(_)=>this.show_toast("Skill 已更新",false,cx),
-                            Err(e)=>this.show_toast(e.to_string(),true,cx),
-                        }
-                    }))))
-                    .into_any_element()
-            }
             SettingsTab::Updates => self.updates_panel(cx).into_any_element(),
             SettingsTab::Account => self.account_panel(cx).into_any_element(),
             SettingsTab::Backup => self.render_backup(cx).into_any_element(),
@@ -368,6 +350,7 @@ impl MyNoteApp {
                     .into_any_element()
             }
             SettingsTab::Api => {
+                let is_cloud = self.config.local_path.is_some();
                 let bind_addr = format!("http://127.0.0.1:{}", self.config.api_port);
                 let bind_addr_cp = bind_addr.clone();
                 let bind_error = self
@@ -413,10 +396,16 @@ impl MyNoteApp {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .gap(px(2.))
-                                    .child(section_h3("启用 HTTP API 服务"))
-                                    .child(section_hint(
-                                        "仅监听本机 127.0.0.1，需携带 Bearer Token 鉴权。",
-                                    )),
+                                    .child(section_h3(if is_cloud {
+                                        "启用当前云端空间的本机 HTTP API"
+                                    } else {
+                                        "启用 HTTP API 服务"
+                                    }))
+                                    .child(section_hint(if is_cloud {
+                                        "仅监听本机 127.0.0.1，使用当前账号专属令牌，支持完整读写、独立待办、归档与 MCP；锁定应用或退出账号后自动拦截（HTTP 423）。"
+                                    } else {
+                                        "仅监听本机 127.0.0.1，需携带当前空间专属 Bearer Token 鉴权；启用应用锁或锁库时自动拦截（HTTP 423）。"
+                                    })),
                             )
                             .child(
                                 action_btn(
@@ -651,15 +640,70 @@ impl MyNoteApp {
                                     .child(l.status.to_string()),
                             )
                     }))
+                    .when(is_cloud, |s| {
+                        s.child(div().w_full().h(px(1.)).my(px(4.)).bg(t::line()))
+                            .child(section_h3("云端离线投递 API · 桌面关闭时仍可写入"))
+                            .child(section_hint(
+                                "仅支持新增笔记。调用端本地加密后投递到云端队列，桌面端关闭或锁定时仍可接收，下次解锁并同步后自动合并。",
+                            ))
+                            .child(code_box(format!(
+                                "POST {}",
+                                mynote_core::key_manager::capture::ENDPOINT
+                            )))
+                            .child(section_hint(
+                                "将投递密钥保存在调用端的 MYNOTE_CLOUD_KEY 环境变量中，切勿发送明文或泄露密钥。",
+                            ))
+                            .when(self.config.cloud_writer.is_empty(), |s| {
+                                s.child(section_hint("请先完成一次云端同步以获取投递凭据。"))
+                            })
+                            .when(!self.config.cloud_writer.is_empty(), |s| {
+                                s.child(
+                                    h_flex()
+                                        .gap(px(8.))
+                                        .child(
+                                            action_btn("copy-writer", "复制投递密钥", true)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let key = this.config.cloud_writer.clone();
+                                                    this.copy_str(key, "已复制投递密钥，请妥善保管", cx);
+                                                })),
+                                        )
+                                        .child(
+                                            action_btn("rotate-writer", "重置投递密钥", false)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.dispatch_security(
+                                                        crate::backend::sync::Command::RotateWriter,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
+                                )
+                            })
+                            .child(section_hint(
+                                "命令行投递：echo '{\"title\":\"备忘\",\"body\":\"...\"}' | mynote-mcp --capture",
+                            ))
+                    })
                     .into_any_element()
             }
             SettingsTab::Mcp => {
-                let stdio_json = self.mcp_info.stdio_config_json.clone();
+                let is_cloud = self.config.local_path.is_some();
+                let scoped = self.client_scope().is_some();
+                let stdio_json = if scoped {
+                    self.mcp_info.scoped_stdio_config_json.clone()
+                } else {
+                    self.mcp_info.stdio_config_json.clone()
+                };
                 let http_json = self.mcp_info.http_config_json.clone();
+                let cloud_only_json = self.mcp_info.cloud_only_config_json.clone();
                 let heading =
                     client_scope_heading(self.folder_names, self.client_scope().as_deref());
-                let mut clients = v_flex().gap(px(6.)).child(section_h3(&heading))
-                    .child(section_hint("从左侧文件夹进入设置可限制访问范围。每次授权都会生成独立凭据，普通库离线访问也会检查授权。"));
+                let mut clients = v_flex().gap(px(6.)).child(section_h3(&heading)).child(
+                    section_hint(if is_cloud {
+                        "当前云端账号拥有独立的本机 MCP 授权列表（与本地库及其他账号完全隔离）。从左侧文件夹进入设置可限制访问范围，应用锁或锁库时自动拦截。"
+                    } else {
+                        "从左侧文件夹进入设置可限制访问范围。每次授权都会生成独立凭据，普通库离线访问也会检查授权。"
+                    }),
+                );
                 for (index, client) in self.mcp_info.clients.iter().enumerate() {
                     let id = client.id.clone();
                     let caption = client_caption(self.folder_names, client);
@@ -681,7 +725,24 @@ impl MyNoteApp {
                             )),
                     );
                 }
-                v_flex().w_full().min_w(px(0.)).gap(px(12.)).child(clients)
+                let stdio_heading = if is_cloud {
+                    if scoped {
+                        "方式一：Stdio MCP（限定目录，需桌面端解锁并启用 API）"
+                    } else if !self.config.cloud_writer.is_empty() {
+                        "方式一：Stdio MCP（在线全功能，离线自动降级云端投递）"
+                    } else {
+                        "方式一：Stdio MCP（需桌面端解锁并启用 API，同步后自动支持离线降级）"
+                    }
+                } else if self.config.secure {
+                    "方式一：Stdio MCP（需要打开桌面端和本地 API）"
+                } else {
+                    "方式一：Stdio MCP（无需打开桌面端）"
+                };
+                v_flex()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap(px(12.))
+                    .child(clients)
                     .child(
                         v_flex()
                             .w_full()
@@ -706,7 +767,7 @@ impl MyNoteApp {
                                             .gap(px(2.))
                                             .child(section_h3("MyNote AI Skill"))
                                             .child(section_hint(
-                                                "一键安装到本机 Agent Skills 目录，让 Antigravity / Claude Code / Codex 自动读写笔记。",
+                                                "一键安装到本机 Agent Skills 目录，让 Antigravity / Claude Code / Codex 自动读写笔记、待办与归档。",
                                             )),
                                     )
                                     .child(
@@ -763,11 +824,11 @@ impl MyNoteApp {
                                 div()
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .child(section_h3(if self.config.secure {"Stdio MCP（需要打开桌面端和本地 API）"}else{"Stdio MCP（无需打开桌面端）"})),
+                                    .child(section_h3(stdio_heading)),
                             )
-                            .child(action_btn("cp-mcp-stdio", "授权并复制配置", false).on_click(
+                            .child(action_btn("cp-mcp-stdio", "授权并复制配置", true).on_click(
                                 cx.listener(move |this, _, _, cx| {
-                                    this.copy_client_config(true,cx);
+                                    this.copy_client_config(true, cx);
                                 }),
                             )),
                     )
@@ -787,11 +848,55 @@ impl MyNoteApp {
                             )
                             .child(action_btn("cp-mcp-http", "授权并复制配置", false).on_click(
                                 cx.listener(move |this, _, _, cx| {
-                                    this.copy_client_config(false,cx);
+                                    this.copy_client_config(false, cx);
                                 }),
                             )),
                     )
                     .child(code_box(http_json))
+                    .when(is_cloud, |s| {
+                        s.child(div().w_full().h(px(1.)).my(px(2.)).bg(t::line()))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .gap(px(10.))
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .gap(px(2.))
+                                            .child(section_h3("方式三：仅离线云端投递 MCP（只写，无需打开桌面端）"))
+                                            .child(section_hint(
+                                                "仅暴露 create_note，适合远程服务器或无桌面环境。重置投递密钥后需重新复制。",
+                                            )),
+                                    )
+                                    .when(!self.config.cloud_writer.is_empty(), |h| {
+                                        h.child(
+                                            action_btn("cp-mcp-cloud-only", "复制纯投递配置", false)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let rendered = this
+                                                        .mcp_info
+                                                        .cloud_only_config_json
+                                                        .replace(
+                                                            "<cloud-writer-key>",
+                                                            &this.config.cloud_writer,
+                                                        );
+                                                    this.copy_str(
+                                                        rendered,
+                                                        "已复制纯云端投递 MCP 配置，请妥善保管",
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .when(self.config.cloud_writer.is_empty(), |s| {
+                                s.child(section_hint("请先完成一次云端同步以获取投递凭据。"))
+                            })
+                            .child(code_box(cloud_only_json))
+                    })
                     .into_any_element()
             }
         };

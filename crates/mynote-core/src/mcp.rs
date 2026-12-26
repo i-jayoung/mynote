@@ -101,7 +101,7 @@ fn handle_mcp_request(
                 .and_then(|v| v.as_str())
                 .unwrap_or("2024-11-05");
             let version = match requested {
-                "2025-03-26" | "2025-06-18" => requested,
+                "2025-03-26" | "2025-06-18" | "2025-11-25" => requested,
                 _ => "2024-11-05",
             };
             (
@@ -198,7 +198,7 @@ fn handle_mcp_request(
                             "role": "user",
                             "content": {
                                 "type": "text",
-                                "text": "Use list_notes and read_note to review my recent notes in MyNote (skip encrypted notes), extract key highlights and unfinished `- [ ]` tasks, then use create_note to save a clean Markdown summary titled 'AI 每日摘要' without specifying a folder."
+                                "text": "Use list_todos, list_tasks, list_notes, and read_note to review my independent todos and recent notes in MyNote (skip encrypted notes), extract key highlights and unfinished tasks, then use create_note to save a clean Markdown summary titled 'AI 每日摘要' without specifying a folder."
                             }
                         }]
                     })),
@@ -234,15 +234,35 @@ fn handle_mcp_request(
     (Some(response), event)
 }
 
-fn tool_definitions() -> Value {
+pub fn scoped_tool_definitions() -> Value {
+    let mut tools = tool_definitions();
+    if let Some(items) = tools.as_array_mut() {
+        items.retain(|item| Client::scoped_tool(item["name"].as_str().unwrap_or_default()));
+    }
+    tools
+}
+
+pub fn tool_definitions() -> Value {
     json!([
         {
-            "name":"search_notes", "description":"Search ordinary Markdown including code. Returns snippets and zero-based UTF-8 byte offsets.",
-            "inputSchema":{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"limit":{"type":"integer"}}}
+            "name":"search_notes", "description":"Search ordinary Markdown including code. Returns snippets and zero-based UTF-8 byte offsets. Optionally filter by archived status.",
+            "inputSchema":{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"archived":{"type":"boolean","description":"true = archived only, false = active only, omit = all"},"limit":{"type":"integer"}}}
         },
         {
-            "name":"list_tasks", "description":"List Markdown tasks outside fenced code, optionally filtered by completion.",
+            "name":"list_tasks", "description":"List in-note Markdown checkboxes outside fenced code, optionally filtered by completion. For standalone todos in _mynote_todos.md, also call list_todos.",
             "inputSchema":{"type":"object","properties":{"checked":{"type":"boolean"},"limit":{"type":"integer"}}}
+        },
+        {
+            "name":"list_todos", "description":"List independent todos stored in _mynote_todos.md. Supports filtering by done status, date (YYYY-MM-DD or 'today'), and keyword.",
+            "inputSchema":{"type":"object","properties":{"done":{"type":"boolean"},"date":{"type":"string","description":"Exact date YYYY-MM-DD or 'today'"},"query":{"type":"string","description":"Keyword filter on todo text"},"limit":{"type":"integer","default":100}}}
+        },
+        {
+            "name":"create_todo", "description":"Create a new independent todo in _mynote_todos.md. Date defaults to today if omitted.",
+            "inputSchema":{"type":"object","required":["text"],"properties":{"text":{"type":"string","description":"Single-line todo text"},"date":{"type":"string","description":"YYYY-MM-DD or 'today' (defaults to today)"}}}
+        },
+        {
+            "name":"update_todo", "description":"Update an independent todo's text, due date, or completion status in _mynote_todos.md.",
+            "inputSchema":{"type":"object","required":["id"],"properties":{"id":{"type":"string","description":"Todo ID from list_todos"},"text":{"type":"string","description":"Updated single-line text"},"date":{"type":"string","description":"Updated YYYY-MM-DD date or 'today'"},"done":{"type":"boolean","description":"Completion status"}}}
         },
         {
             "name":"get_backlinks", "description":"Find notes with Wiki links to the given note ID.",
@@ -258,7 +278,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_notes",
-            "description": "List or search notes in MyNote. Supports filtering by folder, tag, query, pinned status, source, and limit.",
+            "description": "List or search notes in MyNote. Supports filtering by folder, tag, query, pinned status, archived status, source, and limit.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -266,6 +286,7 @@ fn tool_definitions() -> Value {
                     "folder": { "type": "string", "description": "Folder path, e.g. '默认文件夹' or '工作/周报'" },
                     "tag": { "type": "string", "description": "Tag name without #" },
                     "pinned": { "type": "boolean" },
+                    "archived": { "type": "boolean", "description": "true = archived only, false = active only, omit = all" },
                     "source": { "type": "string", "enum": ["user", "api", "mcp"], "description": "Filter by note source" },
                     "limit": { "type": "integer", "default": 50 }
                 }
@@ -284,7 +305,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "create_note",
-            "description": "Create a new Markdown note in MyNote. Supports GFM tables, task lists, code blocks, and quotes.",
+            "description": "Create a new Markdown note in MyNote. Supply at least a non-empty title or body. Supports GFM tables, task lists, code blocks, and quotes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -293,8 +314,19 @@ fn tool_definitions() -> Value {
                     "folder": { "type": "string", "description": "Omit to use the granted directory or the vault's default folder" },
                     "tags": { "type": "array", "items": { "type": "string" } },
                     "pinned": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "archive_note",
+            "description": "Archive or unarchive a note (metadata-only, preserves folder, tags, and content).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Note ID or exact title" },
+                    "archived": { "type": "boolean", "default": true, "description": "true to archive, false to unarchive" }
                 },
-                "required": ["title"]
+                "required": ["id"]
             }
         },
         {
@@ -393,7 +425,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "get_vault_info",
-            "description": "Get the vault directory path, total notes, encrypted notes, trash count, folders, and tags count.",
+            "description": "Get vault path, note/archived/encrypted/trash/folder/tag counts, and independent todo counts.",
             "inputSchema": { "type": "object", "properties": {} }
         }
     ])
@@ -423,9 +455,15 @@ fn query_knowledge(
     use crate::knowledge::{Document, locate, snippet};
     let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
     let query = args["query"].as_str().unwrap_or("").trim().to_lowercase();
+    let archived = match args.get("archived") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(v)) => Some(*v),
+        Some(_) => anyhow::bail!("Parameter 'archived' must be a boolean"),
+    };
     let filter = SearchFilter {
         folder: (name == "list_templates").then(|| "模板".to_owned()),
         query: (name == "search_notes").then(|| query.clone()),
+        archived: (name == "search_notes").then_some(archived).flatten(),
         ..Default::default()
     };
     anyhow::ensure!(
@@ -457,11 +495,13 @@ fn query_knowledge(
             }
             "search_notes" => {
                 let hit = locate(&note.body, &query);
-                results.push(
-                    json!({"id":note.id, "title":note.title, "folder":note.folder,
+                let mut item = json!({"id":note.id, "title":note.title, "folder":note.folder,
                     "offset":hit.as_ref().map(|range| range.start),
-                    "snippet":hit.map(|range|snippet(&note.body,range))}),
-                );
+                    "snippet":hit.map(|range|snippet(&note.body,range))});
+                if let Some(at) = note.archived_at {
+                    item["archivedAt"] = json!(at);
+                }
+                results.push(item);
             }
             "get_backlinks" => {
                 references.push((note.id.clone(), note.title.clone(), Document::parse(note)))
@@ -522,9 +562,22 @@ fn call_tool(
             .iter()
             .any(|key| args.get(*key).is_some_and(|v| !v.is_string()))
             || args.get("pinned").is_some_and(|v| !v.is_boolean())
-            || (name == "create_note" && !args["title"].is_string())
         {
             return (tool_err("Invalid or missing note fields".into()), None);
+        }
+        if name == "create_note" {
+            let has_title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_body = args
+                .get("body")
+                .or_else(|| args.get("content"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_title && !has_body {
+                return (tool_err("标题和正文不能同时为空".into()), None);
+            }
         }
     }
     match name {
@@ -535,7 +588,98 @@ fn call_tool(
             };
             (result, None)
         }
+        "list_todos" => {
+            let done = match args.get("done") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(v)) => Some(*v),
+                Some(_) => return (tool_err("Parameter 'done' must be a boolean".into()), None),
+            };
+            let date = match args.get("date") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => return (tool_err("Parameter 'date' must be a string".into()), None),
+            };
+            let query = match args.get("query") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => return (tool_err("Parameter 'query' must be a string".into()), None),
+            };
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .or(Some(100));
+            match vault.list_todos_filtered(done, date, query, limit) {
+                Ok(todos) => (tool_ok(json!(todos)), None),
+                Err(e) => (tool_err(e.to_string()), None),
+            }
+        }
+        "create_todo" => {
+            let Some(text) = args.get("text").and_then(|v| v.as_str()) else {
+                return (tool_err("Missing required parameter: text".into()), None);
+            };
+            let date = match args.get("date") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => return (tool_err("Parameter 'date' must be a string".into()), None),
+            };
+            match vault.create_todo_item(text, date) {
+                Ok(todo) => {
+                    let ev = VaultEvent {
+                        kind: "todos_changed".to_string(),
+                        note_id: None,
+                        title: Some(todo.text.clone()),
+                        source: Some("mcp".to_string()),
+                    };
+                    (tool_ok(json!(todo)), Some(ev))
+                }
+                Err(e) => (tool_err(e.to_string()), None),
+            }
+        }
+        "update_todo" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if id.is_empty() {
+                return (tool_err("Missing required parameter: id".into()), None);
+            }
+            let text = match args.get("text") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => return (tool_err("Parameter 'text' must be a string".into()), None),
+            };
+            let date = match args.get("date") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => return (tool_err("Parameter 'date' must be a string".into()), None),
+            };
+            let done = match args.get("done") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(v)) => Some(*v),
+                Some(_) => return (tool_err("Parameter 'done' must be a boolean".into()), None),
+            };
+            match vault.update_todo_item(id, text, date, done) {
+                Ok(todo) => {
+                    let ev = VaultEvent {
+                        kind: "todos_changed".to_string(),
+                        note_id: None,
+                        title: Some(todo.text.clone()),
+                        source: Some("mcp".to_string()),
+                    };
+                    (tool_ok(json!(todo)), Some(ev))
+                }
+                Err(e) => (tool_err(e.to_string()), None),
+            }
+        }
         "list_notes" => {
+            let archived = match args.get("archived") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(v)) => Some(*v),
+                Some(_) => {
+                    return (
+                        tool_err("Parameter 'archived' must be a boolean".into()),
+                        None,
+                    );
+                }
+            };
             let mut filter = SearchFilter {
                 query: args.get("query").and_then(|v| v.as_str()).map(String::from),
                 folder: args
@@ -544,6 +688,7 @@ fn call_tool(
                     .map(String::from),
                 tag: args.get("tag").and_then(|v| v.as_str()).map(String::from),
                 pinned: args.get("pinned").and_then(|v| v.as_bool()),
+                archived,
                 source: args
                     .get("source")
                     .and_then(|v| v.as_str())
@@ -624,6 +769,34 @@ fn call_tool(
                         source: Some("mcp".to_string()),
                     };
                     (tool_ok(json!(n)), Some(ev))
+                }
+                Err(e) => (tool_err(e.to_string()), None),
+            }
+        }
+        "archive_note" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if id.is_empty() {
+                return (tool_err("Missing required parameter: id".into()), None);
+            }
+            let archived = match args.get("archived") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(v)) => *v,
+                Some(_) => {
+                    return (
+                        tool_err("Parameter 'archived' must be a boolean".into()),
+                        None,
+                    );
+                }
+            };
+            match vault.archive_note_for(id, archived, Some(client)) {
+                Ok(n) => {
+                    let ev = VaultEvent {
+                        kind: "updated".to_string(),
+                        note_id: Some(n.id.clone()),
+                        title: Some(n.title.clone()),
+                        source: Some("mcp".to_string()),
+                    };
+                    (tool_ok(json!(sanitize_note_for_external(n))), Some(ev))
                 }
                 Err(e) => (tool_err(e.to_string()), None),
             }
@@ -718,7 +891,7 @@ fn call_tool(
                 Err(e) => (tool_err(e.to_string()), None),
             }
         }
-        "delete_note" | "delete_folder" | "delete_tag" => {
+        "delete_note" | "delete_folder" | "delete_tag" | "delete_todo" => {
             (tool_err("外部删除已禁用，请在 MyNote 中操作".into()), None)
         }
         "list_trash" => match vault.list_trash() {
@@ -817,9 +990,12 @@ fn call_tool(
         "get_vault_info" => {
             let info = (|| -> anyhow::Result<Value> {
                 let notes = vault.list_notes(&SearchFilter::default())?;
+                let archived_count = notes.iter().filter(|n| n.archived_at.is_some()).count();
                 let encrypted_count = notes.iter().filter(|n| n.encrypted).count();
                 let trash = vault.list_trash()?;
                 let folders = vault.list_folders()?;
+                let todos = vault.load_todos()?.items;
+                let pending_todo_count = todos.iter().filter(|t| !t.done).count();
                 let tag_count = notes
                     .iter()
                     .flat_map(|note| &note.tags)
@@ -828,10 +1004,13 @@ fn call_tool(
                 Ok(json!({
                     "vaultPath": vault.root().to_string_lossy(),
                     "noteCount": notes.len(),
+                    "archivedCount": archived_count,
                     "encryptedCount": encrypted_count,
                     "trashCount": trash.len(),
                     "folderCount": folders.len(),
-                    "tagCount": tag_count
+                    "tagCount": tag_count,
+                    "todoCount": todos.len(),
+                    "pendingTodoCount": pending_todo_count
                 }))
             })();
             match info {
@@ -994,5 +1173,185 @@ mod tests {
         assert_eq!(arr.as_array().unwrap().len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_supports_independent_todos_and_archived_notes_with_scope_isolation() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path().into())?;
+        let active = vault.create_note(CreateNoteInput {
+            folder: Some("工作".into()),
+            title: Some("季度复盘".into()),
+            body: Some("关键词ALPHA".into()),
+            ..Default::default()
+        })?;
+        let outside = vault.create_note(CreateNoteInput {
+            folder: Some("私人".into()),
+            title: Some("个人备忘".into()),
+            body: Some("关键词ALPHA".into()),
+            ..Default::default()
+        })?;
+        let secret = vault.create_note(CreateNoteInput {
+            folder: Some("工作".into()),
+            title: Some("密文归档测试".into()),
+            body: Some("绝密正文999".into()),
+            ..Default::default()
+        })?;
+        vault.encrypt_note(&secret.id, "secret-pass")?;
+
+        let full_token = vault.grant_mcp("HTTP", None)?;
+        let scoped_token = vault.grant_mcp("Stdio", Some("工作".into()))?;
+        let call =
+            |token: &str, name: &str, args: Value| -> anyhow::Result<(Value, Vec<VaultEvent>)> {
+                let req = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": args }
+                });
+                let (resp, evs) = handle_mcp_payload(&vault, &req, token)?;
+                Ok((resp.unwrap(), evs))
+            };
+
+        // 1. Independent todos: create, list, update, delete rejected
+        let (created_resp, evs) = call(
+            &full_token,
+            "create_todo",
+            json!({"text": "提交季度总结", "date": "2026-12-30"}),
+        )?;
+        assert_eq!(created_resp["result"]["isError"], false);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].kind, "todos_changed");
+        let created_todo: Value = serde_json::from_str(
+            created_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )?;
+        let todo_id = created_todo["id"].as_str().unwrap().to_owned();
+        assert_eq!(created_todo["text"], "提交季度总结");
+        assert_eq!(created_todo["date"], "2026-12-30");
+        assert_eq!(created_todo["done"], false);
+
+        let (updated_resp, evs) = call(
+            &full_token,
+            "update_todo",
+            json!({"id": todo_id, "done": true, "text": "已提交季度总结"}),
+        )?;
+        assert_eq!(updated_resp["result"]["isError"], false);
+        assert_eq!(evs[0].kind, "todos_changed");
+        let updated_todo: Value = serde_json::from_str(
+            updated_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )?;
+        assert_eq!(updated_todo["done"], true);
+        assert!(updated_todo["completedAt"].as_i64().is_some());
+
+        let (list_done, _) = call(
+            &full_token,
+            "list_todos",
+            json!({"done": true, "query": "季度"}),
+        )?;
+        let todos: Vec<Value> =
+            serde_json::from_str(list_done["result"]["content"][0]["text"].as_str().unwrap())?;
+        assert_eq!(todos.len(), 1);
+        assert_eq!(todos[0]["text"], "已提交季度总结");
+
+        // Folder-scoped client cannot access vault-wide independent todos
+        let (scoped_todos, _) = call(&scoped_token, "list_todos", json!({}))?;
+        assert_eq!(scoped_todos["result"]["isError"], true);
+        let (scoped_create, _) = call(&scoped_token, "create_todo", json!({"text": "越权"}))?;
+        assert_eq!(scoped_create["result"]["isError"], true);
+
+        // External todo deletion is disabled
+        let (del_todo, _) = call(&full_token, "delete_todo", json!({"id": todo_id}))?;
+        assert_eq!(del_todo["result"]["isError"], true);
+
+        // 2. Archiving notes: scoped client can archive in scope, denied outside scope
+        let (arch_ok, evs) = call(&scoped_token, "archive_note", json!({"id": active.id}))?;
+        assert_eq!(arch_ok["result"]["isError"], false);
+        assert_eq!(evs.len(), 1);
+        let arch_note: Value =
+            serde_json::from_str(arch_ok["result"]["content"][0]["text"].as_str().unwrap())?;
+        assert!(arch_note["archivedAt"].as_i64().is_some());
+
+        let (arch_denied, _) = call(&scoped_token, "archive_note", json!({"id": outside.id}))?;
+        assert_eq!(arch_denied["result"]["isError"], true);
+        assert!(vault.get_note(&outside.id)?.archived_at.is_none());
+
+        // Archiving an encrypted note preserves ciphertext and never leaks plaintext
+        let (arch_enc, _) = call(&full_token, "archive_note", json!({"id": secret.id}))?;
+        assert_eq!(arch_enc["result"]["isError"], false);
+        let enc_text = arch_enc["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!enc_text.contains("绝密正文999"));
+        assert!(vault.get_note(&secret.id)?.archived_at.is_some());
+        assert_eq!(
+            vault
+                .decrypt_note_content(&secret.id, "secret-pass", false)?
+                .body
+                .trim(),
+            "绝密正文999"
+        );
+
+        // list_notes & search_notes archived filtering
+        let (only_archived, _) = call(&full_token, "list_notes", json!({"archived": true}))?;
+        let archived_items: Vec<Value> = serde_json::from_str(
+            only_archived["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )?;
+        assert_eq!(archived_items.len(), 2);
+
+        let (only_active, _) = call(&full_token, "list_notes", json!({"archived": false}))?;
+        let active_items: Vec<Value> = serde_json::from_str(
+            only_active["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )?;
+        assert!(active_items.iter().any(|n| n["id"] == outside.id));
+        assert!(
+            active_items
+                .iter()
+                .all(|n| n["id"] != active.id && n["id"] != secret.id)
+        );
+
+        let (search_archived, _) = call(
+            &full_token,
+            "search_notes",
+            json!({"query": "ALPHA", "archived": true}),
+        )?;
+        let hits: Vec<Value> = serde_json::from_str(
+            search_archived["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["id"], active.id);
+        assert!(hits[0]["archivedAt"].as_i64().is_some());
+
+        // Unarchive restores active state
+        let (unarch, _) = call(
+            &full_token,
+            "archive_note",
+            json!({"id": active.id, "archived": false}),
+        )?;
+        assert_eq!(unarch["result"]["isError"], false);
+        assert!(vault.get_note(&active.id)?.archived_at.is_none());
+
+        // get_vault_info reports archivedCount & todo counts
+        let (info_resp, _) = call(&full_token, "get_vault_info", json!({}))?;
+        let info: Value =
+            serde_json::from_str(info_resp["result"]["content"][0]["text"].as_str().unwrap())?;
+        assert_eq!(info["archivedCount"], 1);
+        assert_eq!(info["todoCount"], 1);
+        assert_eq!(info["pendingTodoCount"], 0);
+
+        // create_note allows body-only notes (consistent with cloud capture)
+        let (body_only, _) = call(&full_token, "create_note", json!({"body": "一条快速记录"}))?;
+        assert_eq!(body_only["result"]["isError"], false);
+        let (empty_note, _) = call(&full_token, "create_note", json!({}))?;
+        assert_eq!(empty_note["result"]["isError"], true);
+        Ok(())
     }
 }

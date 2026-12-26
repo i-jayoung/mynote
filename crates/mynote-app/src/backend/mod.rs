@@ -177,6 +177,8 @@ pub struct McpClientInfo {
 pub struct McpInfo {
     pub clients: Vec<McpClientInfo>,
     pub stdio_config_json: String,
+    pub scoped_stdio_config_json: String,
+    pub cloud_only_config_json: String,
     pub http_config_json: String,
     pub skill_target_path: String,
     pub skill_installed: bool,
@@ -191,6 +193,7 @@ pub struct AppBackend {
     pub api_log: RwLock<Vec<ApiLogEntry>>,
     pub api_port_tx: Mutex<Option<tokio::sync::watch::Sender<u16>>>,
     pub api_bind_error: RwLock<Option<String>>,
+    pub app_locked: AtomicBool,
     pub hotkey_rx: Mutex<Option<mpsc::Receiver<HotkeySignal>>>,
     pub hotkey_reload_tx: Mutex<Option<mpsc::Sender<hotkeys::Bindings>>>,
     pub hotkey_failures: RwLock<Vec<String>>,
@@ -243,6 +246,10 @@ impl AppBackend {
                 }
             });
         let backend = Arc::new(Self::new(config, vault));
+        {
+            let cfg = backend.config.read().unwrap().clone();
+            backend.sync_app_lock_for_space(&cfg);
+        }
         api::spawn_api_server(backend.clone());
         watcher::spawn_vault_watcher(backend.clone());
         #[cfg(not(target_os = "macos"))]
@@ -264,6 +271,7 @@ impl AppBackend {
             api_log: RwLock::new(Vec::new()),
             api_port_tx: Mutex::new(None),
             api_bind_error: RwLock::new(None),
+            app_locked: AtomicBool::new(false),
             hotkey_rx: Mutex::new(None),
             hotkey_reload_tx: Mutex::new(None),
             hotkey_failures: RwLock::new(Vec::new()),
@@ -287,6 +295,36 @@ impl AppBackend {
 
     pub fn emit_event(&self, ev: VaultEvent) {
         let _ = self.events.send(ev);
+    }
+
+    pub fn set_app_locked(&self, locked: bool) {
+        self.app_locked.store(locked, Ordering::Release);
+    }
+
+    pub fn is_app_locked(&self) -> bool {
+        self.app_locked.load(Ordering::Acquire)
+    }
+
+    /// Returns true if external API / MCP access must be blocked with HTTP 423.
+    pub fn api_locked(&self) -> bool {
+        self.is_app_locked() || self.vault.read().unwrap().locked()
+    }
+
+    /// Initializes the backend's app-lock gate for `cfg`'s space before serving requests.
+    pub fn sync_app_lock_for_space(&self, cfg: &AppConfig) {
+        let scope = mynote_core::app_lock::scope(cfg);
+        #[cfg(test)]
+        let path = self
+            .card_config_dir
+            .path()
+            .join(format!("app-lock-{scope}.json"));
+        #[cfg(not(test))]
+        let path = mynote_core::config_file_path().with_file_name(format!("app-lock-{scope}.json"));
+        let locked = match mynote_core::app_lock::Profile::load(&path) {
+            Ok(profile) => profile.enabled() && profile.options.startup,
+            Err(_) => true,
+        };
+        self.set_app_locked(locked);
     }
 
     pub fn unlocked_password(&self, note_id: &str) -> Option<String> {
@@ -504,7 +542,6 @@ impl AppBackend {
     fn configure_api(&self, port: Option<u16>, enabled: Option<bool>) -> anyhow::Result<AppConfig> {
         let mut cfg = self.config.write().unwrap();
         let mut next = cfg.clone();
-        anyhow::ensure!(cfg.local_path.is_none(), "云端空间不开放本地 API");
         if let Some(port) = port {
             anyhow::ensure!(port > 0, "端口号必须在 1 ~ 65535 之间");
             next.api_port = port;
@@ -517,7 +554,7 @@ impl AppBackend {
             std::net::TcpListener::bind(("127.0.0.1", next.api_port))
                 .map_err(|_| anyhow::anyhow!("本机端口 {} 不可用，请换一个端口", next.api_port))?;
         }
-        next.save()?;
+        self.save_config(&next)?;
         let changed = next.api_enabled != cfg.api_enabled || cfg.api_port != next.api_port;
         *cfg = next.clone();
         if changed {
@@ -543,9 +580,8 @@ impl AppBackend {
     pub fn regenerate_token(&self) -> anyhow::Result<AppConfig> {
         let mut cfg = self.config.write().unwrap();
         let mut next = cfg.clone();
-        anyhow::ensure!(cfg.local_path.is_none(), "已切换到云端空间");
         next.api_token = generate_token();
-        next.save()?;
+        self.save_config(&next)?;
         *cfg = next.clone();
         self.vault_signal("api_token_changed");
         Ok(next)
@@ -594,35 +630,85 @@ impl AppBackend {
         let cfg = self.config.read().unwrap().clone();
         let stdio_bin = resolve_mcp_binary();
         let http_url = format!("http://127.0.0.1:{}/mcp", cfg.api_port);
-        let mut args = vec![
-            "--vault".to_owned(),
-            cfg.vault_path.to_string_lossy().into_owned(),
-        ];
-        if cfg.secure {
-            // The cache can disappear on logout. Never recreate it as a plaintext vault.
-            args.push("--secure".to_owned());
-        }
-        let stdio_config = json!({
+        let vault_id = cfg.linked.get(&cfg.vault_path).cloned().or_else(|| {
+            cfg.secure
+                .then(|| mynote_core::secure_vault::header(&cfg.vault_path).ok())
+                .flatten()
+                .map(|h| h.id)
+        });
+        let cloud_only_config = json!({
             "mcpServers": {
                 "mynote": {
                     "command": stdio_bin,
-                    "args": args,
-                    "env":{"MYNOTE_MCP_TOKEN":"<client-token>"}
+                    "args": ["--cloud"],
+                    "env": { "MYNOTE_CLOUD_KEY": "<cloud-writer-key>" }
                 }
             }
         });
-        let stdio_config = if cfg.local_path.is_some() {
-            json!({"mcpServers":{"mynote":{"command":stdio_bin,"args":["--cloud"],"env":{"MYNOTE_CLOUD_KEY":"<client-token>"}}}})
+        let (stdio_config, scoped_stdio_config) = if cfg.local_path.is_some() {
+            let mut cloud_args = vec!["--cloud".to_owned()];
+            if let Some(id) = vault_id.as_deref() {
+                cloud_args.push("--vault-id".to_owned());
+                cloud_args.push(id.to_owned());
+            }
+            let scoped = json!({
+                "mcpServers": {
+                    "mynote": {
+                        "command": stdio_bin,
+                        "args": cloud_args,
+                        "env": { "MYNOTE_MCP_TOKEN": "<client-token>" }
+                    }
+                }
+            });
+            let full = if !cfg.cloud_writer.is_empty() {
+                json!({
+                    "mcpServers": {
+                        "mynote": {
+                            "command": stdio_bin,
+                            "args": cloud_args,
+                            "env": {
+                                "MYNOTE_MCP_TOKEN": "<client-token>",
+                                "MYNOTE_CLOUD_KEY": "<cloud-writer-key>"
+                            }
+                        }
+                    }
+                })
+            } else {
+                scoped.clone()
+            };
+            (full, scoped)
         } else {
-            stdio_config
+            let mut args = vec![
+                "--vault".to_owned(),
+                cfg.vault_path.to_string_lossy().into_owned(),
+            ];
+            if cfg.secure {
+                // The cache can disappear on logout. Never recreate it as a plaintext vault.
+                args.push("--secure".to_owned());
+            }
+            let local = json!({
+                "mcpServers": {
+                    "mynote": {
+                        "command": stdio_bin,
+                        "args": args,
+                        "env": { "MYNOTE_MCP_TOKEN": "<client-token>" }
+                    }
+                }
+            });
+            (local.clone(), local)
         };
+        let mut http_headers = serde_json::Map::new();
+        http_headers.insert("Authorization".into(), json!("Bearer <client-token>"));
+        if cfg.secure
+            && let Some(id) = vault_id
+        {
+            http_headers.insert("X-MyNote-Vault".into(), json!(id));
+        }
         let http_config = json!({
             "mcpServers": {
                 "mynote": {
                     "url": http_url,
-                    "headers": {
-                        "Authorization": "Bearer <client-token>"
-                    }
+                    "headers": http_headers
                 }
             }
         });
@@ -643,6 +729,10 @@ impl AppBackend {
                 })
                 .collect(),
             stdio_config_json: serde_json::to_string_pretty(&stdio_config).unwrap_or_default(),
+            scoped_stdio_config_json: serde_json::to_string_pretty(&scoped_stdio_config)
+                .unwrap_or_default(),
+            cloud_only_config_json: serde_json::to_string_pretty(&cloud_only_config)
+                .unwrap_or_default(),
             http_config_json: serde_json::to_string_pretty(&http_config).unwrap_or_default(),
             skill_installed: skill_path.exists(),
             skill_target_path: skill_path.to_string_lossy().to_string(),
@@ -670,7 +760,11 @@ impl AppBackend {
     }
 
     pub fn simulate_api_write(&self) -> anyhow::Result<Note> {
-        anyhow::ensure!(self.config.read().unwrap().local_api(), "请先开启本地 API");
+        anyhow::ensure!(
+            self.config.read().unwrap().local_api(),
+            "请先开启当前空间的本机 API 服务"
+        );
+        anyhow::ensure!(!self.api_locked(), "当前空间已锁定，请先解锁");
         let now = mynote_core::clock::local_now()
             .strftime("%m月%d日 %H:%M")
             .to_string();

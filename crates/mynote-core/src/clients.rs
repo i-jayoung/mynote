@@ -28,21 +28,25 @@ impl Client {
         })
     }
 
+    pub(crate) fn scoped_tool(name: &str) -> bool {
+        matches!(
+            name,
+            "list_notes"
+                | "read_note"
+                | "create_note"
+                | "append_to_note"
+                | "update_note"
+                | "archive_note"
+                | "get_proposal_status"
+                | "search_notes"
+                | "list_tasks"
+                | "list_templates"
+                | "get_backlinks"
+        )
+    }
+
     pub(crate) fn tool(&self, name: &str) -> bool {
-        self.scope.is_none()
-            || matches!(
-                name,
-                "list_notes"
-                    | "read_note"
-                    | "create_note"
-                    | "append_to_note"
-                    | "update_note"
-                    | "get_proposal_status"
-                    | "search_notes"
-                    | "list_tasks"
-                    | "list_templates"
-                    | "get_backlinks"
-            )
+        self.scope.is_none() || Self::scoped_tool(name)
     }
 }
 

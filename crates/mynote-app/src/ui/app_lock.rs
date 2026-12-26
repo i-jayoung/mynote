@@ -197,6 +197,7 @@ impl AppLock {
     pub(super) fn new(
         config: &mynote_core::AppConfig,
         config_path: std::path::PathBuf,
+        backend: &crate::backend::AppBackend,
         cx: &mut App,
     ) -> Self {
         let scope = scope(config);
@@ -210,6 +211,7 @@ impl AppLock {
         let previous = cx.try_global::<Activity>().filter(|a| a.scope == scope);
         let locked =
             unavailable || (enabled && previous.map_or(profile.options.startup, |a| a.locked));
+        backend.set_app_locked(locked);
         cx.set_global(Activity {
             scope: scope.clone(),
             shortcut: config.shortcuts.lock_app.clone(),
@@ -310,6 +312,8 @@ impl MyNoteApp {
         }
         let clock = cx.global_mut::<Activity>();
         clock.locked = true;
+        self.backend.set_app_locked(true);
+        self.backend.vault_signal("vault_locked");
         self.undo = None;
         self.toast = None;
         self.toast_task = None;
@@ -350,6 +354,7 @@ impl MyNoteApp {
         } else {
             self.app_lock.message.clear();
             cx.global_mut::<Activity>().locked = false;
+            self.backend.set_app_locked(false);
             self.workspace_reveal_seq = self.workspace_reveal_seq.wrapping_add(1).max(1);
             touch(cx);
             self.guard.activity = Instant::now();
@@ -536,6 +541,10 @@ impl MyNoteApp {
             .map_err(|_| "无法写入应用锁设置，请检查本机配置目录".to_string())?;
         p.reset_form();
         cx.global_mut::<Activity>().enabled = p.enabled();
+        if disable {
+            cx.global_mut::<Activity>().locked = false;
+            self.backend.set_app_locked(false);
+        }
         touch(cx);
         self.show_toast(
             if disable {

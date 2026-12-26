@@ -137,6 +137,8 @@ pub struct SearchFilter {
     pub folder: Option<String>,
     pub tag: Option<String>,
     pub pinned: Option<bool>,
+    #[serde(default)]
+    pub archived: Option<bool>,
     pub source: Option<String>,
     pub limit: Option<usize>,
 }

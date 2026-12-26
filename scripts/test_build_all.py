@@ -91,6 +91,7 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(set(build_all.platforms('0.6.7')), {'windows-x64', 'macos-arm64'})
         self.assertEqual(set(build_all.platforms('0.6.8')), {'windows-x64', 'macos-arm64'})
         self.assertEqual(set(build_all.platforms('0.7.0')), {'windows-x64', 'macos-arm64'})
+        self.assertEqual(set(build_all.platforms('0.7.3')), {'windows-x64', 'macos-arm64'})
         self.assertEqual(set(build_all.platforms('0.7.2')), {'windows-x64', 'macos-arm64'})
         self.assertEqual(set(build_all.platforms('0.7.1')), {'windows-x64', 'macos-arm64'})
         self.assertEqual(set(build_all.platforms('0.6.9')), {'windows-x64', 'macos-arm64'})

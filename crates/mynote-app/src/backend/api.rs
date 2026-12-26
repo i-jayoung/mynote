@@ -114,6 +114,15 @@ fn build_router(state: Arc<AppBackend>) -> Router {
             "/v1/notes/{id}",
             get(get_note).patch(update_note).delete(deny_delete),
         )
+        .route("/v1/notes/{id}/archive", post(archive_note))
+        .route("/v1/archive", get(list_archived))
+        .route("/v1/proposals/{id}", get(get_proposal_status))
+        .route("/v1/tasks", get(list_tasks))
+        .route("/v1/todos", get(list_todos).post(create_todo))
+        .route(
+            "/v1/todos/{id}",
+            axum::routing::patch(update_todo).delete(deny_delete),
+        )
         .route("/v1/trash", get(list_trash))
         .route("/v1/trash/{id}/restore", post(restore_trash_note))
         .route(
@@ -271,7 +280,7 @@ fn apply_cors_headers(headers: &mut HeaderMap, origin: HeaderValue) {
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static(
-            "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version",
+            "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, X-MyNote-Vault",
         ),
     );
 }
@@ -307,7 +316,7 @@ fn check_auth(
         && ct_eq(tok, &cfg.api_token)
     {
         drop(cfg);
-        if state.vault.read().unwrap().locked() {
+        if state.api_locked() {
             return Err((StatusCode::LOCKED, "VAULT_LOCKED"));
         }
         return Ok(());
@@ -326,15 +335,17 @@ fn auth_err_resp(
 }
 
 async fn health(State(state): State<Arc<AppBackend>>) -> impl IntoResponse {
-    let (enabled, port) = state
+    let (enabled, port, is_cloud) = state
         .config
         .read()
-        .map(|c| (c.local_api(), c.api_port))
-        .unwrap_or((false, 7878));
+        .map(|c| (c.local_api(), c.api_port, c.local_path.is_some()))
+        .unwrap_or((false, 7878, false));
     Json(json!({
         "ok": true,
         "app": "MyNote",
         "engine": "gpui",
+        "space": if is_cloud { "cloud" } else { "local" },
+        "locked": state.api_locked(),
         "apiEnabled": enabled,
         "host": "127.0.0.1",
         "port": port,
@@ -348,17 +359,21 @@ struct ListQuery {
     folder: Option<String>,
     tag: Option<String>,
     pinned: Option<bool>,
+    archived: Option<bool>,
     source: Option<String>,
     limit: Option<usize>,
 }
 
-// Check the active space again under the vault guard. A login can finish
-// between authenticating an HTTP request and acquiring the data lock.
+// Check the active space and lock state again under the vault guard. A login or
+// lock can finish between authenticating an HTTP request and acquiring the lock.
 macro_rules! local_vault {
     ($state:expr, $access:ident) => {{
         let guard = $state.vault.$access().unwrap();
         if !$state.config.read().unwrap().local_api() {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        if $state.is_app_locked() || guard.locked() {
+            return (StatusCode::LOCKED, Json(json!({ "error": "VAULT_LOCKED" }))).into_response();
         }
         guard
     }};
@@ -378,6 +393,7 @@ async fn list_notes(
         folder: q.folder,
         tag: q.tag,
         pinned: q.pinned,
+        archived: q.archived,
         source: q.source,
         limit: q.limit,
     };
@@ -568,6 +584,283 @@ async fn list_trash(State(state): State<Arc<AppBackend>>, headers: HeaderMap) ->
                 Json(json!({ "error": e.to_string() })),
             )
                 .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ArchiveBody {
+    archived: Option<bool>,
+}
+
+async fn archive_note(
+    State(state): State<Arc<AppBackend>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let log_path = "/v1/notes/{id}/archive";
+    if let Err(err) = check_auth(&state, &headers, None) {
+        return auth_err_resp(&state, "POST", log_path, err);
+    }
+    let archived = if body.is_empty() {
+        true
+    } else {
+        match serde_json::from_slice::<ArchiveBody>(&body) {
+            Ok(parsed) => parsed.archived.unwrap_or(true),
+            Err(e) => {
+                state.record_api_log("POST", log_path, 400);
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("Invalid JSON body: {e}") })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    match local_vault!(state, write).archive_note(&id, archived) {
+        Ok(note) => {
+            state.record_api_log("POST", log_path, 200);
+            state.emit_event(VaultEvent {
+                kind: "updated".into(),
+                note_id: Some(note.id.clone()),
+                title: Some(note.title.clone()),
+                source: Some("api".into()),
+            });
+            (StatusCode::OK, Json(json!(sanitize_note(note)))).into_response()
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let code = if msg.contains("not found") || msg.contains("Not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            state.record_api_log("POST", log_path, code.as_u16());
+            (code, Json(json!({ "error": msg }))).into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct LimitQuery {
+    limit: Option<usize>,
+}
+
+async fn list_archived(
+    State(state): State<Arc<AppBackend>>,
+    headers: HeaderMap,
+    Query(q): Query<LimitQuery>,
+) -> impl IntoResponse {
+    if let Err(err) = check_auth(&state, &headers, None) {
+        return auth_err_resp(&state, "GET", "/v1/archive", err);
+    }
+    let filter = SearchFilter {
+        archived: Some(true),
+        limit: q.limit,
+        ..Default::default()
+    };
+    match local_vault!(state, read).list_notes(&filter) {
+        Ok(notes) => {
+            state.record_api_log("GET", "/v1/archive", 200);
+            (StatusCode::OK, Json(json!({ "notes": notes }))).into_response()
+        }
+        Err(e) => {
+            state.record_api_log("GET", "/v1/archive", 500);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn get_proposal_status(
+    State(state): State<Arc<AppBackend>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let log_path = "/v1/proposals/{id}";
+    if let Err(err) = check_auth(&state, &headers, None) {
+        return auth_err_resp(&state, "GET", log_path, err);
+    }
+    match local_vault!(state, read).review_status(&id) {
+        Ok(status) => {
+            state.record_api_log("GET", log_path, 200);
+            (StatusCode::OK, Json(json!({ "id": id, "status": status }))).into_response()
+        }
+        Err(e) => {
+            state.record_api_log("GET", log_path, 404);
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TaskQuery {
+    checked: Option<bool>,
+    limit: Option<usize>,
+}
+
+async fn list_tasks(
+    State(state): State<Arc<AppBackend>>,
+    headers: HeaderMap,
+    Query(q): Query<TaskQuery>,
+) -> impl IntoResponse {
+    if let Err(err) = check_auth(&state, &headers, None) {
+        return auth_err_resp(&state, "GET", "/v1/tasks", err);
+    }
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let mut results = Vec::new();
+    let res = local_vault!(state, read).list_with_visitor(&SearchFilter::default(), |note| {
+        if note.encrypted || results.len() >= limit {
+            return;
+        }
+        for task in mynote_core::knowledge::Document::parse(note).tasks {
+            if q.checked.is_none_or(|c| task.checked == c) {
+                results.push(json!({"id": note.id, "title": note.title, "task": task}));
+                if results.len() >= limit {
+                    break;
+                }
+            }
+        }
+    });
+    match res {
+        Ok(_) => {
+            state.record_api_log("GET", "/v1/tasks", 200);
+            (StatusCode::OK, Json(json!({ "tasks": results }))).into_response()
+        }
+        Err(e) => {
+            state.record_api_log("GET", "/v1/tasks", 500);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TodoQuery {
+    done: Option<bool>,
+    date: Option<String>,
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn list_todos(
+    State(state): State<Arc<AppBackend>>,
+    headers: HeaderMap,
+    Query(q): Query<TodoQuery>,
+) -> impl IntoResponse {
+    if let Err(err) = check_auth(&state, &headers, None) {
+        return auth_err_resp(&state, "GET", "/v1/todos", err);
+    }
+    match local_vault!(state, read).list_todos_filtered(
+        q.done,
+        q.date.as_deref(),
+        q.q.as_deref(),
+        q.limit.or(Some(100)),
+    ) {
+        Ok(todos) => {
+            state.record_api_log("GET", "/v1/todos", 200);
+            (StatusCode::OK, Json(json!({ "todos": todos }))).into_response()
+        }
+        Err(e) => {
+            state.record_api_log("GET", "/v1/todos", 400);
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ApiCreateTodo {
+    text: String,
+    date: Option<String>,
+}
+
+async fn create_todo(
+    State(state): State<Arc<AppBackend>>,
+    headers: HeaderMap,
+    Json(p): Json<ApiCreateTodo>,
+) -> impl IntoResponse {
+    if let Err(err) = check_auth(&state, &headers, None) {
+        return auth_err_resp(&state, "POST", "/v1/todos", err);
+    }
+    match local_vault!(state, write).create_todo_item(&p.text, p.date.as_deref()) {
+        Ok(todo) => {
+            state.record_api_log("POST", "/v1/todos", 201);
+            state.emit_event(VaultEvent {
+                kind: "todos_changed".into(),
+                note_id: None,
+                title: Some(todo.text.clone()),
+                source: Some("api".into()),
+            });
+            (StatusCode::CREATED, Json(json!(todo))).into_response()
+        }
+        Err(e) => {
+            state.record_api_log("POST", "/v1/todos", 400);
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ApiUpdateTodo {
+    text: Option<String>,
+    date: Option<String>,
+    done: Option<bool>,
+}
+
+async fn update_todo(
+    State(state): State<Arc<AppBackend>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(p): Json<ApiUpdateTodo>,
+) -> impl IntoResponse {
+    let log_path = "/v1/todos/{id}";
+    if let Err(err) = check_auth(&state, &headers, None) {
+        return auth_err_resp(&state, "PATCH", log_path, err);
+    }
+    match local_vault!(state, write).update_todo_item(
+        &id,
+        p.text.as_deref(),
+        p.date.as_deref(),
+        p.done,
+    ) {
+        Ok(todo) => {
+            state.record_api_log("PATCH", log_path, 200);
+            state.emit_event(VaultEvent {
+                kind: "todos_changed".into(),
+                note_id: None,
+                title: Some(todo.text.clone()),
+                source: Some("api".into()),
+            });
+            (StatusCode::OK, Json(json!(todo))).into_response()
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let code = if msg.contains("找不到") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            state.record_api_log("PATCH", log_path, code.as_u16());
+            (code, Json(json!({ "error": msg }))).into_response()
         }
     }
 }
@@ -809,7 +1102,7 @@ async fn mcp_delete(State(state): State<Arc<AppBackend>>, headers: HeaderMap) ->
     if !state.config.read().unwrap().local_api() {
         return StatusCode::SERVICE_UNAVAILABLE;
     }
-    if vault.locked() {
+    if state.is_app_locked() || vault.locked() {
         return StatusCode::LOCKED;
     }
     if vault.authorize_mcp(mcp_bearer(&headers)).is_err() {
@@ -827,7 +1120,8 @@ async fn mcp_endpoint(
     if !state.config.read().unwrap().local_api() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    if v.locked()
+    if state.is_app_locked()
+        || v.locked()
         || headers.get("X-MyNote-Vault").is_some_and(|expected| {
             !mynote_core::secure_vault::header(v.root())
                 .is_ok_and(|h| Some(h.id.as_str()) == expected.to_str().ok())
@@ -1156,7 +1450,180 @@ mod lock_tests {
         ));
         state.vault.read().unwrap().unlock("test-password")?;
         assert!(mcp().is_success());
+        // App Lock blocks REST API, SSE, and MCP with 423 even when the underlying vault stays unlocked (cloud space).
+        state.set_app_locked(true);
+        assert_eq!(mcp(), StatusCode::LOCKED);
+        assert_eq!(
+            check_auth(&state, &headers, None).unwrap_err().0,
+            StatusCode::LOCKED
+        );
+        assert!(matches!(
+            rt.block_on(sse_events(
+                State(state.clone()),
+                headers.clone(),
+                Query(TokenQuery { token: None })
+            )),
+            Err(StatusCode::LOCKED)
+        ));
+        state.set_app_locked(false);
+        assert!(mcp().is_success());
         assert!(check_auth(&state, &HeaderMap::new(), None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn http_api_supports_todos_archive_tasks_proposals_and_cloud_vault_pinning()
+    -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (key, _) = KeyManager::create(VaultMode::Secure, "cloud-pass")?;
+        let vault_id = key.header.id.clone();
+        let vault = Vault::create_secure(&tmp.path().join("cloud"), key, &Default::default())?;
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
+            .local_addr()?
+            .port();
+        let cfg = AppConfig {
+            api_enabled: true,
+            api_opt_in: true,
+            api_port: port,
+            vault_path: vault.root().to_owned(),
+            local_path: Some(tmp.path().to_owned()),
+            secure: true,
+            ..Default::default()
+        };
+        let token = cfg.api_token.clone();
+        let state = Arc::new(AppBackend::new(cfg, vault));
+        spawn_api_server(state.clone());
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()?;
+        let url = format!("http://127.0.0.1:{port}");
+        let request = |method, path: &str| {
+            client
+                .request(method, format!("{url}{path}"))
+                .bearer_auth(&token)
+        };
+        for _ in 0..100 {
+            if client.get(format!("{url}/v1/health")).send().is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let health: Value = client.get(format!("{url}/v1/health")).send()?.json()?;
+        assert_eq!(health["space"], "cloud");
+        assert_eq!(health["locked"], false);
+        assert_eq!(health["apiEnabled"], true);
+
+        // Create a note with a Markdown task, archive it, query archived & active lists, check tasks & proposals.
+        let note: Value = request(Method::POST, "/v1/notes")
+            .json(&json!({"title": "云端周报", "body": "- [ ] 跟进云端 MCP"}))
+            .send()?
+            .error_for_status()?
+            .json()?;
+        let note_id = note["id"].as_str().unwrap();
+
+        let tasks: Value = request(Method::GET, "/v1/tasks?checked=false")
+            .send()?
+            .error_for_status()?
+            .json()?;
+        assert_eq!(tasks["tasks"].as_array().unwrap().len(), 1);
+
+        let proposal: Value = request(Method::PATCH, &format!("/v1/notes/{note_id}"))
+            .json(&json!({"pinned": true}))
+            .send()?
+            .json()?;
+        let prop_id = proposal["id"].as_str().unwrap();
+        let prop_status: Value = request(Method::GET, &format!("/v1/proposals/{prop_id}"))
+            .send()?
+            .error_for_status()?
+            .json()?;
+        assert_eq!(prop_status["status"], "pending");
+
+        let archived: Value = request(Method::POST, &format!("/v1/notes/{note_id}/archive"))
+            .send()?
+            .error_for_status()?
+            .json()?;
+        assert!(archived["archivedAt"].as_i64().is_some());
+
+        let only_archived: Value = request(Method::GET, "/v1/archive")
+            .send()?
+            .error_for_status()?
+            .json()?;
+        assert_eq!(only_archived["notes"].as_array().unwrap().len(), 1);
+        let only_active: Value = request(Method::GET, "/v1/notes?archived=false")
+            .send()?
+            .error_for_status()?
+            .json()?;
+        assert!(only_active["notes"].as_array().unwrap().is_empty());
+
+        // Independent todos CRUD via REST API
+        let created_todo: Value = request(Method::POST, "/v1/todos")
+            .json(&json!({"text": "验证云端独立待办", "date": "2026-12-31"}))
+            .send()?
+            .error_for_status()?
+            .json()?;
+        let todo_id = created_todo["id"].as_str().unwrap();
+        assert_eq!(created_todo["done"], false);
+
+        let patched_todo: Value = request(Method::PATCH, &format!("/v1/todos/{todo_id}"))
+            .json(&json!({"done": true}))
+            .send()?
+            .error_for_status()?
+            .json()?;
+        assert_eq!(patched_todo["done"], true);
+
+        let listed_todos: Value = request(Method::GET, "/v1/todos?done=true")
+            .send()?
+            .error_for_status()?
+            .json()?;
+        assert_eq!(listed_todos["todos"].as_array().unwrap().len(), 1);
+
+        assert_eq!(
+            request(Method::DELETE, &format!("/v1/todos/{todo_id}"))
+                .send()?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Cloud MCP with X-MyNote-Vault pinning works for matching vault & rejects mismatched vault with 423.
+        let mcp_token = state.vault.read().unwrap().grant_mcp("HTTP", None)?;
+        let mcp_ok = client
+            .post(format!("{url}/mcp"))
+            .bearer_auth(&mcp_token)
+            .header("X-MyNote-Vault", &vault_id)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "list_todos", "arguments": {"done": true}}
+            }))
+            .send()?;
+        assert_eq!(mcp_ok.status(), StatusCode::OK);
+        let mcp_wrong_vault = client
+            .post(format!("{url}/mcp"))
+            .bearer_auth(&mcp_token)
+            .header("X-MyNote-Vault", "00000000000000000000000000000000")
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+            .send()?;
+        assert_eq!(mcp_wrong_vault.status(), StatusCode::LOCKED);
+
+        // App lock immediately blocks both REST & MCP with 423
+        state.set_app_locked(true);
+        assert_eq!(
+            request(Method::GET, "/v1/todos").send()?.status(),
+            StatusCode::LOCKED
+        );
+        assert_eq!(
+            client
+                .post(format!("{url}/mcp"))
+                .bearer_auth(&mcp_token)
+                .header("X-MyNote-Vault", &vault_id)
+                .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+                .send()?
+                .status(),
+            StatusCode::LOCKED
+        );
+
+        state.api_port_tx.lock().unwrap().take().unwrap().send(0)?;
         Ok(())
     }
 

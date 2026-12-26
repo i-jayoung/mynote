@@ -1061,20 +1061,25 @@ impl MyNoteApp {
                                 // Single-file watcher events also send VaultMutated,
                                 // which falls back to a scan when a patch is unsafe.
                                 need_async_refresh |= src != "fs" || ev.note_id.is_none();
-                                if !locked
-                                    && (src == "api" || src == "mcp")
-                                    && ev.kind == "created"
-                                    && let Some(title) = ev.title
-                                {
-                                    this.show_toast(
-                                        format!(
-                                            "{} 写入了「{}」",
-                                            if src == "mcp" { "MCP" } else { "API" },
-                                            title
-                                        ),
-                                        true,
-                                        cx,
-                                    );
+                                if !locked && (src == "api" || src == "mcp") {
+                                    let actor = if src == "mcp" { "MCP" } else { "API" };
+                                    if ev.kind == "created"
+                                        && let Some(title) = ev.title
+                                    {
+                                        this.show_toast(
+                                            format!("{actor} 写入了「{title}」"),
+                                            true,
+                                            cx,
+                                        );
+                                    } else if ev.kind == "todos_changed"
+                                        && let Some(title) = ev.title
+                                    {
+                                        this.show_toast(
+                                            format!("{actor} 更新了待办「{title}」"),
+                                            true,
+                                            cx,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1098,6 +1103,7 @@ impl MyNoteApp {
         let config_path = backend.card_config_dir.path().join("config.json");
         #[cfg(not(test))]
         let config_path = mynote_core::config_file_path();
+        let app_lock = app_lock::AppLock::new(&config, config_path, &backend, cx);
         let mut app = Self {
             todos: Default::default(),
             list_focus: cx.focus_handle(),
@@ -1108,7 +1114,7 @@ impl MyNoteApp {
             focus_handle,
             overlay_focus: cx.focus_handle(),
             guard: security::Guard::new(&config, window, cx),
-            app_lock: app_lock::AppLock::new(&config, config_path, cx),
+            app_lock,
             backup: backup::Panel::new(&config.backup, window, cx, &mut subs),
             config,
             notes: Vec::new(),
@@ -4801,7 +4807,7 @@ impl MyNoteApp {
                 let message = if self.config.api_enabled {
                     format!("API 已切换到 127.0.0.1:{port}")
                 } else {
-                    format!("端口已保存为 {port}，本地 API 仍关闭")
+                    format!("端口已保存为 {port}，当前空间的 API 服务仍关闭")
                 };
                 self.show_toast(message, false, cx);
             }

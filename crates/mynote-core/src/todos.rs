@@ -50,6 +50,60 @@ pub fn dates(text: &str) -> impl Iterator<Item = Date> + '_ {
 pub fn next_monday(today: Date) -> Date {
     today.saturating_add(Span::new().days(7 - today.weekday().to_monday_zero_offset()))
 }
+/// Full JSON-serializable view of an independent todo for API / MCP responses.
+/// (`TodoItem` skips `text` and `done` during serialization for inline Markdown storage.)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoRecord {
+    pub id: String,
+    pub text: String,
+    pub date: String,
+    pub done: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<i64>,
+}
+
+impl From<TodoItem> for TodoRecord {
+    fn from(item: TodoItem) -> Self {
+        Self {
+            id: item.id,
+            text: item.text,
+            date: item.date,
+            done: item.done,
+            created_at: item.created_at,
+            updated_at: item.updated_at,
+            completed_at: item.completed_at,
+        }
+    }
+}
+
+impl From<&TodoItem> for TodoRecord {
+    fn from(item: &TodoItem) -> Self {
+        Self {
+            id: item.id.clone(),
+            text: item.text.clone(),
+            date: item.date.clone(),
+            done: item.done,
+            created_at: item.created_at,
+            updated_at: item.updated_at,
+            completed_at: item.completed_at,
+        }
+    }
+}
+
+fn resolve_todo_date(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if s.eq_ignore_ascii_case("today") {
+        return Ok(Some(crate::clock::local_now().date().to_string()));
+    }
+    ensure!(valid_date(s).is_some(), "日期格式必须为 YYYY-MM-DD");
+    Ok(Some(s.to_owned()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodoItem {
     pub id: String,
@@ -213,6 +267,109 @@ impl Vault {
             .map(TodoStore::decode)
             .transpose()
             .map(Option::unwrap_or_default)
+    }
+
+    pub fn list_todos_filtered(
+        &self,
+        done: Option<bool>,
+        date: Option<&str>,
+        query: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<TodoRecord>> {
+        let date_filter = resolve_todo_date(date)?;
+        let q = query
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let mut items = self.load_todos()?.items;
+        items.retain(|item| {
+            if let Some(flag) = done
+                && item.done != flag
+            {
+                return false;
+            }
+            if let Some(ref d) = date_filter
+                && item.date != *d
+            {
+                return false;
+            }
+            if let Some(ref needle) = q
+                && !item.text.to_lowercase().contains(needle)
+            {
+                return false;
+            }
+            true
+        });
+        items.sort_by(|a, b| {
+            a.done
+                .cmp(&b.done)
+                .then_with(|| a.date.cmp(&b.date))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        if let Some(max) = limit {
+            items.truncate(max.clamp(1, 500));
+        }
+        Ok(items.into_iter().map(TodoRecord::from).collect())
+    }
+
+    pub fn create_todo_item(&self, text: &str, date: Option<&str>) -> Result<TodoRecord> {
+        let trimmed = text.trim();
+        ensure!(
+            !trimmed.is_empty() && !trimmed.contains(['\n', '\r']),
+            "请输入单行待办内容"
+        );
+        let date = resolve_todo_date(date)?
+            .unwrap_or_else(|| crate::clock::local_now().date().to_string());
+        let item = TodoItem::new(trimmed.to_owned(), date);
+        item.validate()?;
+        self.change_todos(&[(None, Some(item.clone()))])?;
+        Ok(TodoRecord::from(item))
+    }
+
+    pub fn update_todo_item(
+        &self,
+        id: &str,
+        text: Option<&str>,
+        date: Option<&str>,
+        done: Option<bool>,
+    ) -> Result<TodoRecord> {
+        let key = id.trim();
+        ensure!(!key.is_empty(), "缺少待办编号");
+        ensure!(
+            text.is_some() || date.is_some() || done.is_some(),
+            "请至少提供一个待修改字段（text、date 或 done）"
+        );
+        let before = self
+            .load_todos()?
+            .items
+            .into_iter()
+            .find(|item| item.id == key)
+            .context("找不到指定的待办事项")?;
+        let mut after = before.clone();
+        if let Some(new_text) = text {
+            let trimmed = new_text.trim();
+            ensure!(
+                !trimmed.is_empty() && !trimmed.contains(['\n', '\r']),
+                "请输入单行待办内容"
+            );
+            after.text = trimmed.to_owned();
+        }
+        if let Some(new_date) = date {
+            after.date = resolve_todo_date(Some(new_date))?.context("日期格式必须为 YYYY-MM-DD")?;
+        }
+        let now = crate::clock::now_ms();
+        if let Some(flag) = done {
+            after.done = flag;
+            after.completed_at = if flag {
+                before.completed_at.or(Some(now))
+            } else {
+                None
+            };
+        }
+        after.updated_at = now;
+        after.validate()?;
+        self.change_todos(&[(Some(before), Some(after.clone()))])?;
+        Ok(TodoRecord::from(after))
     }
     pub fn change_todos(&self, changes: &[Delta]) -> Result<TodoStore> {
         let _lock = self.write_guard()?;
